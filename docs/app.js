@@ -5,6 +5,7 @@
 import * as P from './protocol.js';
 import { MqttWsClient } from './mqtt.js';
 import qrcode from './qrcode.js'; // مولّد QR محلي (MIT) — بلا أي CDN خارجي
+import jsQR from './jsqr.js'; // قارئ QR محلي (Apache-2.0) لمسح سفاري/آيفون
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -1666,46 +1667,104 @@ window.addEventListener('hashchange', () => {
   if (add) { pendingAdd = add; processPendingAdd(); }
 });
 
-// مسح بالكاميرا: BarcodeDetector إن توفر، وإلا كاميرا الجوال نفسها على الباركود
-let scanStream = null, scanTimer = null;
+// مسح بالكاميرا داخل التطبيق: BarcodeDetector مسار سريع إن توفر،
+// وإلا jsQR المحلي على إطارات الكاميرا (سفاري/آيفون غالبًا بلا
+// BarcodeDetector) — فلا حاجة لكاميرا الجوال الخارجية بعد الآن.
+let scanStream = null, scanTimer = null, scanRaf = null, scanSeq = 0;
 function stopScan() {
+  scanSeq++;
   clearTimeout(scanTimer); scanTimer = null;
+  if (scanRaf) cancelAnimationFrame(scanRaf); scanRaf = null;
   scanStream?.getTracks().forEach(t => t.stop()); scanStream = null;
   const v = $('#scanVideo'); if (v) v.srcObject = null;
   $('#scanner').hidden = true;
 }
+function scanCameraError(e) {
+  const name = e?.name || '';
+  if (name === 'NotAllowedError' || name === 'SecurityError')
+    return 'رُفض إذن الكاميرا. اسمح بالكاميرا لـ«اتصالنا» من إعدادات آيفون ← سفاري ← الكاميرا (أو إعدادات التطبيق)، ثم حاول مرة أخرى.';
+  if (name === 'NotFoundError' || name === 'OverconstrainedError')
+    return 'لا توجد كاميرا متاحة على هذا الجهاز للمسح.';
+  if (name === 'NotReadableError' || name === 'AbortError')
+    return 'الكاميرا مشغولة بتطبيق آخر. أغلقه ثم حاول مرة أخرى.';
+  return 'تعذّر فتح الكاميرا. تأكد من إذن الكاميرا ثم حاول مرة أخرى.';
+}
 async function startScan() {
-  if (!('BarcodeDetector' in window) || !navigator.mediaDevices?.getUserMedia) {
-    alert('المسح داخل التطبيق غير متاح في هذا المتصفح.\nاستخدم كاميرا جوالك نفسها وامسح باركود صديقك، وسيفتح رابط الإضافة هنا مباشرة.');
+  if (!navigator.mediaDevices?.getUserMedia) {
+    alert('الكاميرا غير متاحة في هذا المتصفح.\nاستخدم كاميرا جوالك نفسها وامسح باركود صديقك، وسيفتح رابط الإضافة هنا مباشرة.');
     return;
   }
-  let detector;
-  try { detector = new BarcodeDetector({ formats:['qr_code'] }); }
-  catch (_) { alert('المسح غير متاح هنا. استخدم كاميرا جوالك على باركود صديقك وسيفتح رابط الإضافة.'); return; }
+  stopScan(); // إنهاء أي مسح سابق قبل البدء من جديد
+  const seq = ++scanSeq;
+  let detector = null; // المسار السريع إن دعمه المتصفح فعلًا
+  if ('BarcodeDetector' in window) {
+    try { detector = new BarcodeDetector({ formats:['qr_code'] }); }
+    catch (_) { detector = null; } // غير مدعوم فعليًا: نكمل بـjsQR
+  }
   $('#scanner').hidden = false;
   $('#scanNote').textContent = 'وجّه الكاميرا إلى باركود «اتصالنا» عند صديقك.';
   try {
     scanStream = await navigator.mediaDevices.getUserMedia(
-      { video:{ facingMode:'environment' }, audio:false });
-  } catch (_) {
-    $('#scanNote').textContent = 'تعذّر فتح الكاميرا. اسمح بالكاميرا، أو امسح الباركود بكاميرا جوالك نفسها.';
+      { video:{ facingMode:'environment', width:{ ideal:1280 }, height:{ ideal:720 } },
+        audio:false });
+  } catch (e) {
+    if (seq === scanSeq) $('#scanNote').textContent = scanCameraError(e);
     return;
+  }
+  if (seq !== scanSeq) { // أُغلق المسح أثناء انتظار الإذن
+    scanStream.getTracks().forEach(t => t.stop()); scanStream = null; return;
   }
   const video = $('#scanVideo'); video.srcObject = scanStream;
   try { await video.play(); } catch (_) {}
-  const tick = async () => {
-    if (!scanStream) return;
-    try {
-      const codes = await detector.detect(video);
-      for (const c of codes) {
-        const add = P.parseAddLink(c.rawValue || '');
-        if (add) { stopScan(); promptAddFriend(add); return; }
-      }
-      if (codes.length) $('#scanNote').textContent = 'هذا ليس باركود «اتصالنا». جرّب باركود صديقك من قسم الجهات عنده.';
-    } catch (_) {}
-    scanTimer = setTimeout(tick, 250);
+  let notedForeign = false;
+  const onDecoded = raw => { // يعيد true إن انتهى المسح
+    const add = P.parseScannedQr(raw || '');
+    if (add) { stopScan(); promptAddFriend(add); return true; }
+    if (raw && !notedForeign) {
+      notedForeign = true;
+      $('#scanNote').textContent = 'هذا ليس باركود «اتصالنا». جرّب باركود صديقك من قسم الجهات عنده.';
+    }
+    return false;
   };
-  tick();
+  if (detector) {
+    const tick = async () => {
+      if (seq !== scanSeq || !scanStream) return;
+      if (video.readyState < 2) { scanTimer = setTimeout(tick, 250); return; }
+      try {
+        for (const c of await detector.detect(video))
+          if (onDecoded(c.rawValue)) return;
+      } catch (_) { detector = null; } // فشل المسار السريع: أكمل بـjsQR
+      if (seq !== scanSeq || !scanStream) return;
+      if (detector) { scanTimer = setTimeout(tick, 250); return; }
+      jsQrLoop();
+    };
+    tick();
+    return;
+  }
+  jsQrLoop();
+  function jsQrLoop() {
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently:true });
+    let last = 0;
+    const frame = now => {
+      if (seq !== scanSeq || !scanStream) return;
+      scanRaf = requestAnimationFrame(frame);
+      if (now - last < 120) return; // خنق الإطارات توفيرًا للبطارية
+      if (video.readyState < 2 || !video.videoWidth) return;
+      last = now;
+      // تصغير الإطار إلى 640px كحد أقصى: يكفي لفك QR وأسرع بكثير
+      const scale = Math.min(1, 640 / Math.max(video.videoWidth, video.videoHeight));
+      canvas.width = Math.round(video.videoWidth * scale);
+      canvas.height = Math.round(video.videoHeight * scale);
+      try {
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const found = jsQR(img.data, img.width, img.height);
+        if (found) onDecoded(found.data);
+      } catch (_) {}
+    };
+    scanRaf = requestAnimationFrame(frame);
+  }
 }
 $('#scanClose').onclick = stopScan;
 

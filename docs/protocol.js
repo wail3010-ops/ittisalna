@@ -191,6 +191,19 @@ export function parseAddLink(input) {
   const name = String(params.get('name') || '').trim().slice(0, 60);
   return { code, name };
 }
+/** نتيجة مسح باركود داخل التطبيق: رابط الإضافة المشترك، أو رمز دعوة عادي
+ * وحده (كما يقبل ماسح أندرويد). يعيد {code,name} أو null لغير «اتصالنا». */
+export function parseScannedQr(input) {
+  const link = parseAddLink(input);
+  if (link) return link;
+  const s = String(input ?? '').trim().toUpperCase();
+  // رمز عادي فقط: أبجدية الرموز (بلا I/O/0/1) وشرطات/مسافات اختيارية،
+  // حتى لا يُقبل أي نص/رابط آخر بالصدفة بعد نزع محارفه.
+  if (!/^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789][ABCDEFGHJKLMNPQRSTUVWXYZ23456789 -]*$/.test(s)) return null;
+  const code = normalizeCode(s);
+  if (code.length < 8 || code.length > 16) return null;
+  return { code, name: '' };
+}
 
 // قناة التحكم DataChannel — نفس صيغة أندرويد النصية حرفيًا:
 // "ping <callId>" نبضة، و"bye <callId>" إنهاء داخل قناة الوسائط.
