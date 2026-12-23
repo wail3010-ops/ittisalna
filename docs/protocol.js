@@ -1003,5 +1003,475 @@ export function directorySuggestions({ members, contacts, blocked,
 export const DIRECTORY_PRIVACY_TEXT =
   '⚠️ عند التفعيل يظهر اسمك ورمز دعوتك لكل مستخدمي «اتصالنا» '
   + 'المفعّلين للدليل، ويستطيع أيٌّ منهم إرسال طلب إضافة إليك '
-  + '(لك حرية القبول أو التجاهل أو الحظر). لا تفعّله إن لم ترد أن '
-  + 'يجدك من لا يعرف رمزك. إيقافه يمسح بطاقتك من الدليل.';
+  + '(لك حرية القبول أو التجاهل أو الحظر). وسيُفعَّل وضع «جهاتي فقط» '
+  + 'تلقائيًا حتى لا يتصل بك أو يراسلك مباشرة من ليس في جهاتك. '
+  + 'لا تفعّله إن لم ترد أن يجدك من لا يعرف رمزك. إيقافه يمسح بطاقتك من الدليل.';
+
+// وضع «جهاتي فقط»: حماية محلية (لا بروتوكول جديد) تُفعَّل تلقائيًا عند
+// تشغيل دليل المسجلين، لأن الدليل يعرض الاسم ورمز الدعوة فيستطيع أي
+// مفعّل للدليل الاتصال/المراسلة مباشرة دون قبول طلب إضافته. عند
+// التفعيل: مكالمات ورسائل (نص/صوت) ووسائط وبطاقات من ليس في جهاتي
+// لا ترنّ ولا تظهر ولا تُشعِر ولا تُؤكَّد (لا ringing/chat ack/read)،
+// والمكالمة تُرفض تلقائيًا، وتتحول المحاولة إلى طلب إضافة معلّق في
+// الجهات (قبول/تجاهل/حظر) بلا إشعار. طلبات الإضافة نفسها تظهر
+// وتُشعِر كالمعتاد، والجهات لا تتأثر، والإيقاف يعيد التواصل المفتوح
+// (المحاولات المحجوبة قبل القبول لا تُعاد: الرسالة/المكالمة نفسها
+// لا تظهر بعد القبول، بل يستطيع الطرف التواصل من جديد).
+export const CONTACTS_ONLY_TEXT =
+  '🛡️ عند التفعيل لا يتصل بك ولا يراسلك إلا من في جهاتك: مكالمات '
+  + 'ورسائل ووسائط وبطاقات غير الجهات لا ترنّ ولا تظهر ولا يصلك '
+  + 'عنها إشعار، بل تتحول إلى طلب إضافة معلّق هنا تقبله أو تتجاهله '
+  + 'أو تحظر صاحبه. طلبات الإضافة تظهر كالمعتاد، وجهاتك لا تتأثر.';
+export const CONTACTS_ONLY_OFF_WARNING =
+  '⚠️ إيقاف «جهاتي فقط» ودليل المسجلين مفعّل؟\n'
+  + 'اسمك ورمز دعوتك ظاهران في الدليل، فسيستطيع أي مستخدم مفعّل '
+  + 'للدليل الاتصال بك ومراسلتك مباشرة دون قبول طلب إضافته، '
+  + 'وسيُحفظ عندك تلقائيًا. أبقِه مفعّلًا إن أردت أن يمرّ الجميع '
+  + 'بطلب إضافة تقبله أو تتجاهله أو تحظر صاحبه.';
+/** حالة «جهاتي فقط» عند التحميل: صريحة محفوظة كما هي؛ وغيابها (نسخة
+ * قبل الوضع) مع دليل مفعّل يعني تفعيلًا تلقائيًا لحماية صاحبه. */
+export function contactsOnlyInitialState(stored, directoryEnabled) {
+  if (typeof stored === 'boolean') return stored;
+  return directoryEnabled === true;
+}
+export function isContactCode(contacts, code) {
+  const c = normalizeCode(code);
+  return c.length >= 8 && (Array.isArray(contacts) ? contacts : [])
+    .some(x => normalizeCode(x && x.code) === c);
+}
+const CONTACTS_ONLY_REQUEST_TYPES = ['offer', 'chat', 'chat_chunk', 'contact', 'media', 'group_msg', 'group_offer'];
+const CONTACTS_ONLY_IGNORE_TYPES = ['typing', 'media_req'];
+/**
+ * قرار وارد في وضع «جهاتي فقط»: 'allow' يمر كالمعتاد (مطفأ/جهة/أنا/
+ * طلب إضافة/إشارة مكالمة جارية يتحقق منها التطبيق بسياقها)،
+ * 'request' محاولة تواصل من غير جهة تتحول لطلب إضافة معلّق صامت،
+ * 'ignore' تُتجاهل بصمت (يكتب/طلب أجزاء وسائط: لا طلب منهما وحدهما).
+ */
+export function incomingContactsOnlyAction({ enabled, contacts, myCode, from, msg }) {
+  if (!enabled || !msg || !msg.type) return 'allow';
+  const f = normalizeCode(from);
+  if (!f || f === normalizeCode(myCode) || isContactCode(contacts, f))
+    return 'allow';
+  if (CONTACTS_ONLY_REQUEST_TYPES.includes(msg.type)) return 'request';
+  if (CONTACTS_ONLY_IGNORE_TYPES.includes(msg.type)) return 'ignore';
+  return 'allow'; // add_request يظهر كالمعتاد، وبقية الإشارات بسياقها
+}
+/** سبب طلب الإضافة المعلّق لعرضه في الجهات. */
+export function contactsOnlyVia(msg) {
+  if (!msg) return 'add';
+  if (msg.type === 'offer') return 'call';
+  if (msg.type === 'media') return 'media';
+  if (msg.type === 'contact') return 'card';
+  if (msg.type === 'chat_chunk' || (msg.type === 'chat' && msg.kind === 'voice'))
+    return 'voice';
+  if (msg.type === 'chat') return 'message';
+  if (msg.type === 'group_msg' || msg.type === 'group_offer') return 'group';
+  return 'add';
+}
+export const ADD_REQUEST_VIA_LABELS = {
+  add:'أضافك ويريد التواصل معك',
+  call:'حاول الاتصال بك',
+  message:'حاول مراسلتك',
+  voice:'حاول إرسال رسالة صوتية إليك',
+  media:'حاول إرسال صورة/فيديو/مستند إليك',
+  card:'حاول إرسال بطاقة جهة إليك',
+  group:'دعاك إلى مجموعة أو حاول مراسلتك فيها',
+};
+/** قائمة طلبات إضافة معلّقة نظيفة [{name,code,ts,via}] بلا تكرار. */
+export function normalizeAddRequests(list, myCode = '') {
+  const mine = normalizeCode(myCode), seen = new Set(), out = [];
+  for (const r of Array.isArray(list) ? list : []) {
+    const code = normalizeCode(r && r.code);
+    if (code.length < 8 || code.length > 16 || code === mine || seen.has(code))
+      continue;
+    seen.add(code);
+    out.push({ name: String((r && r.name) || '').trim().slice(0, 60)
+        || 'متصل جديد',
+      code, ts: Number(r && r.ts) || 0,
+      via: ADD_REQUEST_VIA_LABELS[r && r.via] ? r.via : 'add' });
+  }
+  return out;
+}
+/**
+ * إدخال/تحديث طلب معلّق: ما عولج (قُبل/تُجاهل) عند ts أو قبله لا يعود،
+ * ومحاولة أحدث تحدّث الطلب المعلّق نفسه بلا تكرار. يعيد
+ * {list, created, updated} — الإشعار قرار التطبيق (طلب الإضافة
+ * الحقيقي يُشعِر، والمحوَّل من محاولة محجوبة صامت).
+ */
+export function upsertPendingAddRequest(list, entry, handledAdds = {}, myCode = '') {
+  const clean = normalizeAddRequests(list, myCode);
+  const code = normalizeCode(entry && entry.code);
+  const ts = Number(entry && entry.ts) || 0;
+  if (code.length < 8 || code === normalizeCode(myCode)
+      || ts <= (Number(handledAdds && handledAdds[code]) || 0))
+    return { list: clean, created:false, updated:false };
+  const old = clean.find(r => r.code === code);
+  const via = ADD_REQUEST_VIA_LABELS[entry.via] ? entry.via : 'add';
+  if (old) {
+    const before = JSON.stringify(old);
+    if (entry.name) old.name = String(entry.name).trim().slice(0, 60);
+    old.ts = Math.max(old.ts, ts);
+    if (via === 'add') old.via = 'add';
+    else if (old.via !== 'add') old.via = via;
+    return { list: clean, created:false, updated: JSON.stringify(old) !== before };
+  }
+  clean.push({ name: String(entry.name || '').trim().slice(0, 60)
+      || 'متصل جديد', code, ts, via });
+  return { list: clean, created:true, updated:false };
+}
+
+// المجموعات (دردشة + مكالمة جماعية mesh) — بروتوكول مشترك حرفيًا مع
+// أندرويد: لا موضوع MQTT جديد ولا خادم؛ كل رسالة مجموعة تُنسخ (fan-out)
+// مشفرة AES-GCM لرمز كل عضو على موضوع دردشته المحفوظة retained نفسه
+// familycall/v1/<sha256(المستقبِل)>/<sha256(المُرسِل)>/chat/<msgId>
+// فتصل غير المتصل عند فتحه، وتأكيدها group_ack في البريد المشفر.
+// المجموعة {groupId (uuid), name, members:[{code,name}], createdBy, ts}
+// بحد أقصى 20 عضوًا. مغلف الرسالة:
+// {type:'group_msg', msgId, groupId, groupName, members, createdBy,
+//  from, fromName, kind:'text'|'voice'|'media'|'system', ts, ...}
+// وحقول المحتوى كما في 1:1 تمامًا: النص body (وtext مرادف له)،
+// والصوت duration/chunks/size وأجزاؤه رسائل chat_chunk نفسها
+// (مع groupId إضافي)، والوسائط mediaId/mediaKind/mime/size/chunks/
+// chunkSize/width/height/durationMs/caption/thumb/name وأجزاؤها الخام
+// على مواضيع media/<mediaId>/<index> لكل مستقبِل كما في 1:1،
+// وطلب الناقص media_req نفسه. رسائل النظام kind:'system' مع
+// event:'create'|'join'|'add'|'remove'|'leave'|'rename' وtarget/
+// targetName وbody نص عربي جاهز للعرض، وقائمة members المحدّثة دائمًا
+// فهي مصدر الحقيقة للعضوية عند المستقبِل.
+// «جهاتي فقط»: دعوة مجموعة من غير جهة لا تُنشئ المجموعة تلقائيًا بل
+// طلب مجموعة معلّق يقبله المستخدم أو يتجاهله؛ أما عضو مجموعة معروفة
+// مقبولة فيمرّ ولو لم يكن في الجهات. المحظور يُخفى دائمًا بلا تأكيد.
+export const GROUP_MAX_MEMBERS = 20;
+export const GROUP_CALL_MAX = 6; // أنا + 5 آخرين كحد أقصى (mesh)
+export const GROUP_CALL_MAX_OTHERS = GROUP_CALL_MAX - 1;
+export const GROUP_RING_TIMEOUT_MS = 45000;
+export const GROUP_LATE_JOIN_TTL_MS = 5 * 60 * 1000;
+export function generateGroupId() {
+  if (globalThis.crypto && globalThis.crypto.randomUUID)
+    return globalThis.crypto.randomUUID();
+  const b = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(b);
+  b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+  const h = [...b].map(x => x.toString(16).padStart(2, '0')).join('');
+  return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16)
+    + '-' + h.slice(16, 20) + '-' + h.slice(20);
+}
+export const isValidGroupId = id =>
+  typeof id === 'string'
+  && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
+/** أعضاء نظيفون [{code,name}] بلا تكرار وبحد 20، ورموز صالحة فقط. */
+export function normalizeGroupMembers(members) {
+  const seen = new Set(), out = [];
+  for (const m of Array.isArray(members) ? members : []) {
+    const code = normalizeCode(m && m.code);
+    if (code.length < 8 || code.length > 16 || seen.has(code)) continue;
+    seen.add(code);
+    out.push({ code,
+      name: String((m && m.name) || '').trim().slice(0, 60) || 'متصل جديد' });
+    if (out.length >= GROUP_MAX_MEMBERS) break;
+  }
+  return out;
+}
+/** مجموعة نظيفة أو null إن لم يكن groupId صالحًا أو بلا أعضاء. */
+export function normalizeGroup(g) {
+  if (!g || !isValidGroupId(g.groupId)) return null;
+  const members = normalizeGroupMembers(g.members);
+  if (!members.length) return null;
+  return { groupId: String(g.groupId).toLowerCase(),
+    name: String(g.name || '').trim().slice(0, 60) || 'مجموعة',
+    members,
+    createdBy: normalizeCode(g.createdBy),
+    ts: Number(g.ts) || 0,
+    removed: g.removed === true };
+}
+export function normalizeGroups(list) {
+  const seen = new Set(), out = [];
+  for (const g of Array.isArray(list) ? list : []) {
+    const clean = normalizeGroup(g);
+    if (!clean || seen.has(clean.groupId)) continue;
+    seen.add(clean.groupId); out.push(clean);
+  }
+  return out;
+}
+/** إنشاء مجموعة: المنشئ عضو دائمًا، والأعضاء من الجهات بحد 20 إجمالًا. */
+export function createGroup({ groupId, name, members, createdBy,
+    createdByName, ts }) {
+  const creator = normalizeCode(createdBy);
+  const all = normalizeGroupMembers([
+    { code: creator, name: createdByName || '' },
+    ...(Array.isArray(members) ? members : [])]);
+  return normalizeGroup({ groupId: groupId || generateGroupId(),
+    name, members: all, createdBy: creator, ts: ts || 0 });
+}
+export const groupMember = (group, code) =>
+  !!group && normalizeGroupMembers(group.members)
+    .some(m => m.code === normalizeCode(code));
+/** من أرسل إليهم نسخة الرسالة: كل الأعضاء عداي وعدا المحظورين. */
+export function groupFanoutRecipients(group, myCode, blocked) {
+  const mine = normalizeCode(myCode);
+  return normalizeGroupMembers(group && group.members)
+    .filter(m => m.code !== mine && !isBlockedCode(blocked, m.code))
+    .map(m => m.code);
+}
+const GROUP_KINDS = ['text', 'voice', 'media', 'system'];
+export const GROUP_SYSTEM_EVENTS =
+  ['create', 'join', 'add', 'remove', 'leave', 'rename'];
+/** نص رسالة نظام عربي جاهز للعرض عند كل الأعضاء. */
+export function groupSystemText(event, { fromName, targetName, groupName } = {}) {
+  const who = targetName || fromName || 'عضو';
+  switch (event) {
+    case 'create': return '👥 أُنشئت مجموعة «' + (groupName || 'مجموعة') + '»';
+    case 'join': return '👋 انضم ' + who + ' إلى المجموعة';
+    case 'add': return '➕ أضاف ' + (fromName || 'عضو') + ' ' + who + ' إلى المجموعة';
+    case 'remove': return '➖ أزال ' + (fromName || 'عضو') + ' ' + who + ' من المجموعة';
+    case 'leave': return '👋 غادر ' + who + ' المجموعة';
+    case 'rename': return '✏️ غيّر ' + (fromName || 'عضو')
+      + ' اسم المجموعة إلى «' + (groupName || 'مجموعة') + '»';
+    default: return '👥 تحديث في المجموعة';
+  }
+}
+/**
+ * مغلف رسالة مجموعة واحد يُرسل لكل عضو (fan-out). الحقول الزائدة عن
+ * نوع الرسالة تُحذف، وقائمة members والاسم والمنشئ تُرفق دائمًا حتى
+ * يستطيع عضو جديد/غير متصل بناء المجموعة من أي رسالة تصل إليه.
+ */
+export function groupMsgMessage({ msgId, group, groupId, groupName, members,
+    createdBy, from, fromName, kind, body, text, event, target, targetName,
+    duration, chunks, size, mediaId, mediaKind, mime, width, height,
+    durationMs, caption, thumb, name, ts }) {
+  const g = group ? normalizeGroup(group) : null;
+  const m = { type:'group_msg', msgId:String(msgId || ''),
+    groupId: String((g && g.groupId) || groupId || '').toLowerCase(),
+    groupName: String((g && g.name) || groupName || '').slice(0, 60),
+    members: normalizeGroupMembers((g && g.members) || members),
+    createdBy: normalizeCode((g && g.createdBy) || createdBy),
+    from: normalizeCode(from), fromName: fromName || '',
+    kind: GROUP_KINDS.includes(kind) ? kind : 'text',
+    ts: ts || 0, callId:'' };
+  if (m.kind === 'text' || m.kind === 'system') {
+    m.body = String(body ?? text ?? '').slice(0, 4000);
+    m.text = m.body; // مرادف صريح لاسم الحقل في المواصفة
+  }
+  if (m.kind === 'system') {
+    m.event = GROUP_SYSTEM_EVENTS.includes(event) ? event : 'join';
+    if (target) m.target = normalizeCode(target);
+    if (targetName) m.targetName = String(targetName).slice(0, 60);
+    if (!m.body) { m.body = groupSystemText(m.event,
+      { fromName:m.fromName, targetName:m.targetName, groupName:m.groupName });
+      m.text = m.body; }
+  }
+  if (m.kind === 'voice') {
+    m.duration = Number(duration) || 0;
+    m.chunks = Number(chunks) || 0;
+    m.size = Number(size) || 0;
+  }
+  if (m.kind === 'media') {
+    m.mediaId = String(mediaId || '');
+    m.mediaKind = ['video', 'document'].includes(mediaKind)
+      ? mediaKind : 'photo';
+    m.name = m.mediaKind === 'document' ? sanitizeFilename(name) : '';
+    m.mime = String(mime || (m.mediaKind === 'video' ? 'video/mp4'
+      : m.mediaKind === 'document' ? 'application/octet-stream'
+      : 'image/jpeg'));
+    m.size = Number(size) || 0;
+    m.chunks = Number(chunks) || mediaChunkCount(size);
+    m.chunkSize = MEDIA_CHUNK_BYTES;
+    m.width = Number(width) || 0; m.height = Number(height) || 0;
+    m.durationMs = Number(durationMs) || 0;
+    m.caption = String(caption || '').slice(0, 500);
+    m.thumb = typeof thumb === 'string'
+      && thumb.length <= MEDIA_THUMB_MAX_B64 ? thumb : '';
+  }
+  return m;
+}
+export function isGroupMsg(msg) {
+  if (!msg || msg.type !== 'group_msg' || !msg.msgId
+      || !isValidGroupId(msg.groupId) || !GROUP_KINDS.includes(msg.kind))
+    return false;
+  const members = normalizeGroupMembers(msg.members);
+  const senderIn = members.some(m => m.code === normalizeCode(msg.from));
+  const isLeave = msg.kind === 'system' && msg.event === 'leave'
+    && normalizeCode(msg.target) === normalizeCode(msg.from);
+  if (!members.length || (!senderIn && !isLeave))
+    return false; // المُرسِل عضو في القائمة، عدا المغادر (قائمته محدّثة بدونه)
+  if (msg.kind === 'media') {
+    // نفس حدود وسائط 1:1 (isMediaMessage تتوقع kind=photo/video/document)
+    return isMediaMessage({ ...msg, type:'media', kind:msg.mediaKind });
+  }
+  if (msg.kind === 'voice')
+    return Number(msg.chunks) > 0 && Number(msg.chunks) <= 512;
+  if (msg.kind === 'system')
+    return GROUP_SYSTEM_EVENTS.includes(msg.event);
+  return typeof (msg.body ?? msg.text) === 'string';
+}
+/**
+ * تطبيق رسالة نظام على نسختي من المجموعة: القائمة المرفقة والاسم هما
+ * الحقيقة. يعيد مجموعة محدّثة (removed=true إن أُزلتُ أنا) أو null
+ * إن لم تكن الرسالة لنفس المجموعة.
+ */
+export function applyGroupSystem(group, msg, myCode) {
+  const g = normalizeGroup(group);
+  if (!g || !isGroupMsg(msg) || msg.kind !== 'system'
+      || String(msg.groupId).toLowerCase() !== g.groupId) return null;
+  const members = normalizeGroupMembers(msg.members);
+  const mine = normalizeCode(myCode);
+  return { ...g,
+    name: String(msg.groupName || g.name).slice(0, 60) || g.name,
+    members: members.length ? members : g.members,
+    createdBy: g.createdBy || normalizeCode(msg.createdBy),
+    removed: !!mine && members.length > 0
+      && !members.some(m => m.code === mine) };
+}
+/** تأكيد استلام/قراءة رسالة مجموعة (علامات بسيطة: ✓ ثم ✓✓). */
+export function groupAckMessage({ msgId, groupId, from, fromName, read, ts }) {
+  return { type:'group_ack', msgId:String(msgId || ''),
+    groupId:String(groupId || '').toLowerCase(),
+    from:normalizeCode(from), fromName:fromName || '',
+    read: read === true, ts: ts || 0, callId:'' };
+}
+export const isGroupAck = msg => !!msg && msg.type === 'group_ack'
+  && !!msg.msgId && isValidGroupId(msg.groupId);
+/** حالة علامات رسالتي: delivered/read عند أول تأكيد (علامات بسيطة). */
+export function groupMsgStatus(m) {
+  if (!m || !m.mine) return '';
+  if (Array.isArray(m.readBy) && m.readBy.length) return 'read';
+  if (Array.isArray(m.ackedBy) && m.ackedBy.length) return 'delivered';
+  return m.status || 'pending';
+}
+export function groupStatusLabel(m) {
+  if (!m || !m.mine) return '';
+  const acked = Array.isArray(m.ackedBy) ? m.ackedBy.length : 0;
+  switch (groupMsgStatus(m)) {
+    case 'read': return '✓✓ قُرئت';
+    case 'delivered': return '✓✓ تم الاستلام' + (acked > 1 ? ' (' + acked + ')' : '');
+    case 'sent': return '✓ أُرسلت — بانتظار الاستلام';
+    case 'failed': return '⚠️ تعذّر الإرسال';
+    case 'cancelled': return '🚫 أُلغي الإرسال';
+    default: return '⏳ جارٍ الإرسال…';
+  }
+}
+/**
+ * قرار رسالة/دعوة مجموعة واردة: 'allow' تمر، 'pending' دعوة من غير
+ * جهة في «جهاتي فقط» تتحول لطلب مجموعة معلّق (لا انضمام تلقائي)،
+ * 'ignore' محظور أو لستُ عضوًا في القائمة المرفقة.
+ * عضو مجموعة معروفة مقبولة يمر ولو لم يكن في الجهات.
+ */
+export function incomingGroupAction({ contactsOnly, contacts, blocked,
+    myCode, from, msg, knownGroup }) {
+  const f = normalizeCode(from), mine = normalizeCode(myCode);
+  if (!f || f === mine || isBlockedCode(blocked, f)) return 'ignore';
+  const members = normalizeGroupMembers(msg && msg.members);
+  const iAmMember = members.some(m => m.code === mine);
+  const isSystemRemoveMe = msg && msg.kind === 'system'
+    && msg.event === 'remove' && normalizeCode(msg.target) === mine;
+  if (!iAmMember && !isSystemRemoveMe) return 'ignore';
+  if (knownGroup && groupMember(knownGroup, f)) return 'allow';
+  if (knownGroup && isSystemRemoveMe) return 'allow';
+  if (contactsOnly && !isContactCode(contacts, f)) return 'pending';
+  return 'allow';
+}
+/** طلبات مجموعة معلّقة نظيفة (دعوة غير جهة في «جهاتي فقط»). */
+export function normalizeGroupInvites(list, myCode = '') {
+  const mine = normalizeCode(myCode), seen = new Set(), out = [];
+  for (const inv of Array.isArray(list) ? list : []) {
+    if (!inv || !isValidGroupId(inv.groupId)) continue;
+    const groupId = String(inv.groupId).toLowerCase();
+    const from = normalizeCode(inv.from);
+    if (seen.has(groupId) || from.length < 8 || from === mine) continue;
+    const members = normalizeGroupMembers(inv.members);
+    if (!members.some(m => m.code === mine)) continue;
+    seen.add(groupId);
+    out.push({ groupId,
+      groupName: String(inv.groupName || '').trim().slice(0, 60) || 'مجموعة',
+      members, createdBy: normalizeCode(inv.createdBy),
+      from, fromName: String(inv.fromName || '').trim().slice(0, 60),
+      ts: Number(inv.ts) || 0 });
+  }
+  return out;
+}
+export function upsertGroupInvite(list, invite, myCode = '') {
+  const clean = normalizeGroupInvites(list, myCode);
+  const next = normalizeGroupInvites([invite], myCode)[0];
+  if (!next) return { list: clean, created:false };
+  const old = clean.find(i => i.groupId === next.groupId);
+  if (old) { Object.assign(old, next); return { list: clean, created:false }; }
+  clean.push(next);
+  return { list: clean, created:true };
+}
+
+// مكالمة جماعية mesh: كل مشارك يتصل بكل مشارك آخر مباشرة (WebRTC
+// زوجي لكل زوج، بلا خادم وسيط)، بحد أقصى 6 مشاركين (أنا + 5). إن
+// كانت المجموعة أكبر يُختار حتى 5 آخرين للمكالمة. الإشارة في البريد
+// المشفر نفسه: group_offer/group_answer/group_ice/group_bye/
+// group_reject {groupId,callId,from,sdp/candidate,video:bool} مع
+// groupName/members/participants وinvite (عرض رنين من البادئ) أو
+// join/renegotiate (عرض انضمام متأخر/تفعيل كاميرا يُردّ عليه تلقائيًا
+// ممن هم داخل المكالمة نفسها). الصوت Opus ~12kbps والفيديو 320x240
+// بسقف ~250kbps لكل زوج كما في 1:1 (mungeSdp).
+export const GROUP_CALL_SIGNAL_TYPES =
+  ['group_offer', 'group_answer', 'group_ice', 'group_bye', 'group_reject'];
+export function groupCallSignal(type, { groupId, callId, from, fromName,
+    groupName, members, participants, sdp, candidate, mid, mline,
+    video, invite, join, renegotiate, reason, createdBy, cameraOff, ts }) {
+  const m = { type, groupId:String(groupId || '').toLowerCase(),
+    callId:String(callId || ''), from:normalizeCode(from),
+    fromName:fromName || '', groupName:String(groupName || '').slice(0, 60),
+    members: normalizeGroupMembers(members),
+    participants: normalizeGroupMembers(participants),
+    video: video === true, ts: ts || 0 };
+  if (sdp != null) m.sdp = String(sdp);
+  if (candidate != null) { m.candidate = String(candidate);
+    m.mid = mid ?? null; m.mline = typeof mline === 'number' ? mline : null; }
+  if (invite) m.invite = true;
+  if (join) m.join = true;
+  if (renegotiate) m.renegotiate = true;
+  if (reason) m.reason = String(reason);
+  if (createdBy) m.createdBy = normalizeCode(createdBy);
+  if (cameraOff) m.cameraOff = true;
+  return m;
+}
+export function isGroupCallSignal(msg) {
+  if (!msg || !GROUP_CALL_SIGNAL_TYPES.includes(msg.type)
+      || !isValidGroupId(msg.groupId) || !msg.callId) return false;
+  if (msg.type === 'group_offer' || msg.type === 'group_answer')
+    return typeof msg.sdp === 'string' && msg.sdp.includes('m=audio');
+  if (msg.type === 'group_ice') return typeof msg.candidate === 'string';
+  return true;
+}
+/**
+ * اختيار مشاركي مكالمة جماعية: حتى 5 آخرين من أعضاء المجموعة،
+ * بلا أنا وبلا المحظورين (المحظور مخفي ولا يُدعى).
+ */
+export function selectGroupCallParticipants(group, selectedCodes,
+    myCode, blocked) {
+  const mine = normalizeCode(myCode);
+  const wanted = selectedCodes == null ? null
+    : new Set((Array.isArray(selectedCodes) ? selectedCodes : [])
+        .map(normalizeCode));
+  return normalizeGroupMembers(group && group.members)
+    .filter(m => m.code !== mine && !isBlockedCode(blocked, m.code)
+      && (!wanted || wanted.has(m.code)))
+    .slice(0, GROUP_CALL_MAX_OTHERS);
+}
+/** تنتهي المكالمة الجماعية عندي إن بقيت وحدي (أقل من مشاركين). */
+export const shouldEndGroupCall = activeCount => Number(activeCount) < 2;
+export const GROUP_MEMBER_STATUS_LABELS = {
+  ringing:'يرن… 🔔', joined:'انضم ✓', connecting:'جارٍ الاتصال…',
+  rejected:'رفض 🚫', left:'غادر', failed:'تعذّر الاتصال', invited:'مدعو',
+};
+export const groupMemberStatusLabel = status =>
+  GROUP_MEMBER_STATUS_LABELS[status] || status || '';
+export const GROUP_CALL_LIMITS_TEXT =
+  'مكالمة جماعية مباشرة (mesh) بحد أقصى 6 مشاركين: كل مشارك يرسل '
+  + 'صوته (وفيديوه إن فعّله) لكل مشارك آخر على حدة، لذا تستهلك '
+  + 'البيانات والبطارية أضعاف المكالمة الثنائية كلما زاد العدد '
+  + '(الصوت ~12kbps والفيديو حتى ~250kbps لكل مشارك آخر). بعض '
+  + 'الشبكات الصارمة (NAT) قد تمنع الاتصال المباشر بين زوجين من '
+  + 'المشاركين دون TURN غير المتوفر مجانًا، فيفشل ذلك الزوج وحده '
+  + 'وتستمر المكالمة مع الباقين. على آيفون ترنّ المكالمة و«اتصالنا» '
+  + 'مفتوح في الواجهة فقط؛ إن كان مغلقًا يصل تنبيه عام (إشعارات '
+  + 'الويب/ntfy) فتفتح التطبيق وتنضم من شريط «مكالمة جارية».';
+export const GROUP_LIMITS_TEXT =
+  'مجموعة حتى 20 عضوًا: كل رسالة تُرسل نسخة مشفرة لكل عضو، فالصوت '
+  + 'والصور والمستندات تستهلك بيانات بعدد الأعضاء. الأعضاء المحظورون '
+  + 'عندك مخفيون ولا تصلك رسائلهم.';

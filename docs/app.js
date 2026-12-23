@@ -20,7 +20,8 @@ let S = JSON.parse(localStorage.getItem(LS) || 'null') || {
   familyKnown:{}, familyAlerts:[],
   directoryEnabled:false, directoryNotifyNew:true, directoryMembers:[],
   directoryDismissed:[], directoryKnown:{ codes:[], initialDone:false },
-  directoryAlerts:[], directoryPendingClear:false
+  directoryAlerts:[], directoryPendingClear:false, contactsOnly:false,
+  groups:[], groupChats:{}, groupInvites:[], groupHandled:{}, groupOutbox:[]
 };
 const save = () => localStorage.setItem(LS, JSON.stringify(S));
 if (!S.code) { S.code = P.generateCode(); save(); }
@@ -50,6 +51,8 @@ function setBlocked(code, name, block) {
       sendInbox(code, { type:'reject', callId:w.callId, reason:'declined' });
     }
     if (call.peer === code && call.state !== 'idle') hangupCall(); // إنهاء أي مكالمة جارية معه
+    if (typeof gcall !== 'undefined' && gcall.state !== 'idle'
+        && gcall.peers.has(code)) dropGroupPeer(code, 'left'); // حظر أثناء مكالمة جماعية: اقطع زوجه فقط
   }
   if (!block) subscribePresence(code); // عودة الحضور بعد إلغاء الحظر
   save(); render();
@@ -101,6 +104,22 @@ S.directoryDismissed = P.normalizeDirectoryDismissed(S.directoryDismissed);
 S.directoryAlerts = (Array.isArray(S.directoryAlerts) ? S.directoryAlerts : [])
   .filter(a => a && P.normalizeCode(a.code).length >= 8);
 S.directoryPendingClear = S.directoryPendingClear === true;
+// «جهاتي فقط»: يُفعَّل تلقائيًا عند تشغيل الدليل؛ ومن كان الدليل
+// مفعّلًا عنده قبل وجود الوضع يُفعَّل له عند أول فتح بعد التحديث.
+S.contactsOnly = P.contactsOnlyInitialState(S.contactsOnly, S.directoryEnabled);
+S.addRequests = P.normalizeAddRequests(S.addRequests, myCode());
+// المجموعات (دردشة جماعية حتى 20 + مكالمة mesh حتى 6): محلية،
+// والرسائل fan-out مشفرة لكل عضو على موضوع دردشته retained نفسه.
+S.groups = P.normalizeGroups(S.groups);
+if (!S.groupChats || typeof S.groupChats !== 'object') S.groupChats = {};
+for (const g of S.groups)
+  if (!Array.isArray(S.groupChats[g.groupId])) S.groupChats[g.groupId] = [];
+S.groupInvites = P.normalizeGroupInvites(S.groupInvites, myCode())
+  .filter(inv => !S.groups.some(g => g.groupId === inv.groupId));
+if (!S.groupHandled || typeof S.groupHandled !== 'object') S.groupHandled = {};
+if (!Array.isArray(S.groupOutbox)) S.groupOutbox = [];
+if (!S.handledAdds || typeof S.handledAdds !== 'object') S.handledAdds = {};
+const isContact = code => P.isContactCode(S.contacts, code);
 const contactName = code => (S.contacts.find(c => c.code === P.normalizeCode(code)) || {}).name || 'متصل جديد';
 function upsertContact(name, code) {
   code = P.normalizeCode(code); if (!code || code === myCode()) return;
@@ -108,8 +127,9 @@ function upsertContact(name, code) {
   if (c) { if (name) c.name = name; } else S.contacts.push({ name: name || 'متصل جديد', code });
   save(); subscribePresence(code);
 }
-function addHistory(name, code, kind, dur=0) {
-  S.history.unshift({ name, code: P.normalizeCode(code), kind, time: Date.now(), dur });
+function addHistory(name, code, kind, dur=0, groupId='') {
+  S.history.unshift({ name, code: P.normalizeCode(code), kind, time: Date.now(), dur,
+    ...(groupId ? { groupId } : {}) });
   S.history = S.history.slice(0, 200); save();
 }
 
@@ -140,7 +160,7 @@ async function ensureMediaUrl(m) {
   const blob = await mediaGet(m.mediaId);
   if (!blob) return '';
   mediaUrls[m.mediaId] = URL.createObjectURL(blob);
-  if (ui.chatPeer === m.peer) renderChat();
+  if (ui.chatPeer === m.peer || (m.groupId && ui.chatGroup === m.groupId)) renderChat();
   return mediaUrls[m.mediaId];
 }
 
@@ -348,6 +368,7 @@ function addFamilySuggestion(name, code) {
 // اختياري ومطفأ افتراضيًا: لا اشتراك ولا نشر إلا عند التفعيل الصريح.
 // الإضافة من الاقتراح ترسل طلب إضافة عاديًا، وللطرف الآخر قبول/تجاهل.
 const directoryHashToCode = new Map(); // sha256(memberCode) -> memberCode
+const gatedMediaIds = new Set(); // وسائط حجبها «جهاتي فقط»: أجزاؤها تُمسح ولا تُحفظ
 let directorySyncTimer = null;
 function beginDirectoryInitialSync() {
   if (!S.directoryEnabled || S.directoryKnown.initialDone
@@ -395,6 +416,9 @@ async function setDirectoryEnabled(on) {
     return;
   S.directoryEnabled = !!on;
   if (on) {
+    // الدليل يعرض اسمي ورمزي: «جهاتي فقط» يُفعَّل تلقائيًا معه حتى
+    // لا يتصل بي أو يراسلني مباشرة من لم أقبل إضافته.
+    S.contactsOnly = true;
     S.directoryPendingClear = false; save();
     await subscribeDirectory();
   } else {
@@ -403,6 +427,31 @@ async function setDirectoryEnabled(on) {
     await clearDirectoryCard();
   }
   save(); renderContacts();
+}
+// ---------- وضع «جهاتي فقط» ----------
+// مفتاحه في الجهات؛ إيقافه والدليل مفعّل يحتاج تأكيدًا بتحذير صريح،
+// وإيقافه يعيد التواصل المفتوح كما كان (المحاولات المحجوبة لا تُعاد).
+function setContactsOnly(on) {
+  if (!on && S.contactsOnly && S.directoryEnabled
+      && !confirm(P.CONTACTS_ONLY_OFF_WARNING)) return;
+  S.contactsOnly = !!on; save();
+  if (on) {
+    // رنين/انتظار جارٍ من غير جهة لحظة التفعيل: يُرفض بصمت ويتحول
+    // لطلب معلّق، حتى لا يستمر رنين من ليس في الجهات والوضع مفعّل.
+    if (waiting && !isContact(waiting.peer)) {
+      const w = clearWaiting(null);
+      queuePendingAddRequest(w.peer, w.peerName, Date.now(), 'call', false);
+      const m = { type:'reject', callId:w.callId, reason:'declined' };
+      sendInbox(w.peer, { ...m });
+      P.byeTopicFor(w.peer, myCode()).then(t => sendEncrypted(w.peer, { ...m }, t, true));
+    }
+    if (call.state === 'ringing' && !isContact(call.peer)) {
+      queuePendingAddRequest(call.peer, call.peerName, Date.now(), 'call', false);
+      sendHangupRepeated(call.peer, call.callId, 'reject', 'declined');
+      endCallLocal('', null, false); // بلا سجل: لم ترنّ فعليًا بعد التفعيل
+    }
+  }
+  render();
 }
 async function handleDirectoryMember(topic, payload) {
   const parsed = P.parseDirectoryMemberTopic(topic);
@@ -524,8 +573,17 @@ async function handleMqttMessage(topic, payload, retained) {
   const msg = await P.decryptMessage(myCode(), payload);
   if (!msg) return;
   const from = P.normalizeCode(msg.from), fromName = msg.fromName || 'متصل جديد';
+  // المجموعات أولًا: قرارها الخاص (محظور مخفي، دعوة غير جهة في
+  // «جهاتي فقط» طلب معلّق، عضو مجموعة مقبولة يمر ولو لم يكن جهة).
+  if (msg.type === 'group_msg') { await handleGroupMsg(msg, from, fromName); return; }
+  if (msg.type === 'group_ack') { handleGroupAck(msg, from); return; }
+  if (P.GROUP_CALL_SIGNAL_TYPES.includes(msg.type)) {
+    await handleGroupCallSignal(msg, from, fromName); return; }
+  if ((msg.type === 'chat_chunk' || msg.type === 'media_req') && msg.groupId) {
+    if (!isBlocked(from)) handleChat(msg, from, fromName);
+    return; }
   if (P.incomingBlockedAction(S.blocked, from) === 'ignore'
-      && ['offer','add_request','typing','contact','media','media_req'].includes(msg.type)
+      && ['offer','add_request','typing','contact','media','media_req','group_msg','group_offer'].includes(msg.type)
       || isBlocked(from) && msg.type && msg.type.startsWith('chat')) {
     // محظور: مكالمة تُرفض تلقائيًا بصمت (لا رنين/إشعار/سجل)، ورسائل/
     // وسائط/طلب إضافة تُتجاهل بلا إشعار ولا تأكيد استلام/قراءة.
@@ -552,19 +610,63 @@ async function handleMqttMessage(topic, payload, retained) {
     }
     return;
   }
+  // «جهاتي فقط»: محاولة تواصل من غير جهة لا ترنّ ولا تظهر ولا
+  // تُشعِر ولا تُؤكَّد، بل تتحول لطلب إضافة معلّق صامت في الجهات.
+  // طلبات الإضافة نفسها تمر وتظهر كالمعتاد، والجهات لا تتأثر.
+  const coAction = P.incomingContactsOnlyAction({ enabled:S.contactsOnly,
+    contacts:S.contacts, myCode:myCode(), from, msg });
+  if (coAction !== 'allow') {
+    await handleContactsOnlyBlocked(msg, from, fromName, coAction); return;
+  }
   if (msg.type === 'typing') handleTyping(from, msg);
   else if (msg.type === 'contact' || msg.type === 'media' || msg.type === 'media_req'
       || (msg.type && msg.type.startsWith('chat'))) handleChat(msg, from, fromName);
   else if (msg.type === 'add_request') handleAddRequest(from, fromName, msg.ts || Date.now());
   else if (msg.type === 'offer') onOffer(msg, from, fromName);
   else if (msg.type === 'ringing') onRinging(msg, from);
-  else if (msg.type === 'answer') onAnswer(msg);
+  else if (msg.type === 'answer') onAnswer(msg, from);
   else if (msg.type === 'video_offer') onVideoOffer(msg, from);
   else if (msg.type === 'video_answer') onVideoAnswer(msg, from);
   else if (msg.type === 'video_off') onVideoOff(msg, from);
-  else if (msg.type === 'ice') onIce(msg);
+  else if (msg.type === 'ice') onIce(msg, from);
   else if (msg.type === 'reject' || msg.type === 'bye') onByeReject(msg, from, fromName);
   else if (msg.type === 'bye_ack') onByeAck(msg);
+}
+
+// محاولة محجوبة بـ«جهاتي فقط»: طلب معلّق صامت + رفض تلقائي للمكالمة
+// + مسح النسخ المحفوظة retained حتى لا تظهر لاحقًا، وبلا أي تأكيد
+// استلام/قراءة/رنين وبلا حفظ المُرسِل في الجهات وبلا سجل مكالمات.
+async function handleContactsOnlyBlocked(msg, from, fromName, action) {
+  if (action === 'ignore') return; // يكتب/طلب أجزاء: صمت تام، لا طلب منهما
+  queuePendingAddRequest(from, fromName, msg.ts || Date.now(),
+    P.contactsOnlyVia(msg), false);
+  if (msg.type === 'offer' && msg.callId) {
+    if (waiting && waiting.callId === msg.callId) clearWaiting(null);
+    if (call.callId === msg.callId && call.state === 'ringing') {
+      sendHangupRepeated(from, msg.callId, 'reject', 'declined');
+      endCallLocal('', null, false);
+      return;
+    }
+    if (!endedCalls.has(msg.callId)) {
+      endedCalls.add(msg.callId); earlyIce.delete(msg.callId);
+      const m = { type:'reject', callId:msg.callId, reason:'declined' };
+      sendInbox(from, { ...m });
+      P.byeTopicFor(from, myCode()).then(t => sendEncrypted(from, { ...m }, t, true));
+    }
+  } else if (msg.type === 'media' && P.isMediaMessage(msg)) {
+    gatedMediaIds.add(msg.mediaId);
+    clearRetained(await P.chatTopicFor(myCode(), from, msg.msgId));
+    for (let i = 0; i < msg.chunks; i++)
+      clearRetained(await P.mediaTopicFor(myCode(), msg.mediaId, i));
+    const p = pendingMedia[msg.mediaId];
+    if (p) { clearTimeout(p.reqTimer); delete pendingMedia[msg.mediaId]; }
+  } else if (msg.type === 'chat' || msg.type === 'contact'
+      || msg.type === 'chat_chunk') {
+    const id = msg.msgId || msg.id;
+    if (id) clearRetained(await P.chatTopicFor(myCode(), from,
+      msg.type === 'chat_chunk' ? id + '-' + msg.idx : id));
+    if (msg.type === 'chat_chunk') delete pendingChunks[msg.msgId];
+  }
 }
 
 // ---------- طلبات الإضافة ----------
@@ -576,22 +678,36 @@ async function sendAddRequest(code) {
   if (!ok && !S.outgoingAdds.includes(code)) { S.outgoingAdds.push(code); save(); }
 }
 async function clearAddRequest(code) { clearRetained(await P.addTopicFor(myCode(), code)); }
-function handleAddRequest(from, fromName, ts) {
-  if (!from || from === myCode() || isBlocked(from)) return;
-  if (ts <= (S.handledAdds[from] || 0)) { clearAddRequest(from); return; }
-  if (S.contacts.some(c => c.code === from)) {
-    upsertContact(fromName, from); S.handledAdds[from] = ts; save(); clearAddRequest(from); render(); return;
+// طلب معلّق واحد لكل شخص: طلب الإضافة الحقيقي يُشعِر كالمعتاد،
+// والمحوَّل من محاولة حجبها «جهاتي فقط» صامت يظهر في الجهات فقط.
+// إن وصل طلب حقيقي بعد محاولة محجوبة أُشعِر عندها كطلب إضافة عادي.
+function queuePendingAddRequest(from, fromName, ts, via = 'add', notifyUser = true) {
+  from = P.normalizeCode(from);
+  if (!from || from === myCode() || isBlocked(from)) return false;
+  if (isContact(from)) {
+    upsertContact(fromName, from);
+    S.handledAdds[from] = Math.max(S.handledAdds[from] || 0, ts || 0);
+    S.addRequests = S.addRequests.filter(r => r.code !== from);
+    save(); clearAddRequest(from); render(); return false;
   }
-  if (!S.addRequests.some(r => r.code === from)) {
-    S.addRequests.push({ name: fromName, code: from, ts }); save();
+  const old = S.addRequests.find(r => r.code === from);
+  const res = P.upsertPendingAddRequest(S.addRequests,
+    { name:fromName, code:from, ts, via }, S.handledAdds, myCode());
+  S.addRequests = res.list; save();
+  if (!res.created && !res.updated && via === 'add') clearAddRequest(from);
+  if (notifyUser && (res.created || (old && old.via !== 'add' && via === 'add')))
     notify('طلب إضافة', `أضافك ${fromName}`, { tag:'add-' + from, peer:from, kind:'add' });
-  }
-  render();
+  if (res.created || res.updated) render();
+  return res.created || res.updated;
+}
+function handleAddRequest(from, fromName, ts) {
+  queuePendingAddRequest(from, fromName, ts, 'add', true);
 }
 
 // ---------- الحضور ----------
 let heartbeat = null;
-const effectivelyOnline = () => document.visibilityState === 'visible' || call.state !== 'idle';
+const effectivelyOnline = () => document.visibilityState === 'visible'
+  || call.state !== 'idle' || (typeof gcall !== 'undefined' && gcall.state !== 'idle');
 async function publishPresence() {
   if (!mqtt || !connected) return;
   const online = effectivelyOnline();
@@ -658,6 +774,7 @@ function presenceLabel(code) {
 }
 function handleTyping(from, msg) {
   if (isBlocked(from)) return;
+  if (S.contactsOnly && !isContact(from)) return; // «يكتب» غير الجهة مخفي
   const r = presence[from] || (presence[from] = { known:false });
   r.typingKind = msg.kind || ''; r.typingUntil = r.typingKind ? Date.now() + 4000 : 0;
   renderPresence();
@@ -867,11 +984,15 @@ async function publishMedia(m, onlyIndices=null) {
   return ok;
 }
 function onMediaChunk(mediaId, index, bytes) {
+  if (gatedMediaIds.has(mediaId)) { // وسائط حجبها «جهاتي فقط»: امسح ولا تحفظ
+    P.mediaTopicFor(myCode(), mediaId, index).then(clearRetained); return;
+  }
   const p = pendingMedia[mediaId]
     || (pendingMedia[mediaId] = { parts:{}, from:'', reqs:0 });
   p.parts[index] = bytes;
   if (p.meta) {
-    const m = chatOf(p.from).find(x => x.mediaId === mediaId);
+    const m = (p.groupId ? groupChatOf(p.groupId) : chatOf(p.from))
+      .find(x => x.mediaId === mediaId);
     if (m && m.status === 'receiving') {
       m.received = Object.keys(p.parts).length; save(); renderChat();
     }
@@ -886,8 +1007,9 @@ function scheduleMediaReq(mediaId) {
     p.reqTimer = null; p.reqs++;
     const missing = P.missingMediaChunks(p.parts, p.meta.chunks);
     if (missing.length && p.from)
-      sendInbox(p.from, P.mediaReqMessage({ mediaId, missing,
-        ts:Date.now(), from:myCode(), fromName:S.name || '' }));
+      sendInbox(p.from, { ...P.mediaReqMessage({ mediaId, missing,
+        ts:Date.now(), from:myCode(), fromName:S.name || '' }),
+        ...(p.groupId ? { groupId:p.groupId } : {}) });
     scheduleMediaReq(mediaId);
   }, 4000);
 }
@@ -906,18 +1028,29 @@ async function tryCompleteMedia(mediaId) {
   const blob = new Blob([data.subarray(0, p.meta.size)],
     { type:p.meta.mime || 'application/octet-stream' });
   await mediaPut(mediaId, blob);
-  const m = chatOf(p.from).find(x => x.mediaId === mediaId);
+  const isGroup = !!p.groupId;
+  const m = (isGroup ? groupChatOf(p.groupId) : chatOf(p.from))
+    .find(x => x.mediaId === mediaId);
+  const isOpen = isGroup ? ui.chatGroup === p.groupId : ui.chatPeer === p.from;
   if (m) { m.status = 'done'; m.received = p.meta.chunks;
-    m.read = ui.chatPeer === p.from; save(); }
+    m.read = isOpen; save(); }
   delete pendingMedia[mediaId];
-  ackChat(p.from, p.meta.msgId); // المُرسِل يمسح الأجزاء المحفوظة عند التأكيد
+  if (isGroup) sendGroupAck(p.from, p.groupId, p.meta.msgId, isOpen);
+  else ackChat(p.from, p.meta.msgId); // المُرسِل يمسح الأجزاء المحفوظة عند التأكيد
   clearRetained(await P.chatTopicFor(myCode(), p.from, p.meta.msgId));
-  if (ui.chatPeer !== p.from)
-    notify(contactName(p.from),
-      p.meta.kind === 'photo' ? '📷 صورة' : p.meta.kind === 'video'
-        ? '🎥 مقطع فيديو' : '📄 مستند: ' + (p.meta.name || ''),
+  const mediaKind = isGroup ? p.meta.mediaKind : p.meta.kind;
+  if (!isOpen) {
+    const label = mediaKind === 'photo' ? '📷 صورة' : mediaKind === 'video'
+      ? '🎥 مقطع فيديو' : '📄 مستند: ' + (p.meta.name || '');
+    if (isGroup) {
+      const g = groupById(p.groupId);
+      notify('👥 ' + (g ? g.name : 'مجموعة'),
+        (p.meta.fromName || contactName(p.from)) + ': ' + label,
+        { tag:'group-' + p.groupId, group:p.groupId, kind:'message' });
+    } else notify(contactName(p.from), label,
       { tag:'chat-' + p.from, peer:p.from, kind:'message' });
-  if (ui.chatPeer === p.from) sendReadReceipt(p.from);
+  }
+  if (!isGroup && ui.chatPeer === p.from) sendReadReceipt(p.from);
   renderChat(); renderTabs(); renderChatList();
 }
 async function sendMedia(peer, prep) {
@@ -1005,7 +1138,8 @@ async function prepareVideo(file) {
   } finally { URL.revokeObjectURL(url); }
 }
 async function attachFile(file, asDocument) {
-  if (!file || !ui.chatPeer || isBlocked(ui.chatPeer)) return;
+  if (!file || (!ui.chatPeer && !ui.chatGroup)
+      || (ui.chatPeer && isBlocked(ui.chatPeer))) return;
   try {
     let prep;
     if (asDocument) {
@@ -1021,7 +1155,10 @@ async function attachFile(file, asDocument) {
     const caption = prompt('تعليق اختياري — اتركه فارغًا واضغط موافق للإرسال دون تعليق، أو إلغاء لعدم الإرسال');
     if (caption === null) return;
     prep.caption = caption.trim().slice(0, 500);
-    await sendMedia(ui.chatPeer, prep);
+    if (ui.chatGroup) {
+      const g = groupById(ui.chatGroup);
+      if (g && !g.removed) await sendGroupMedia(g, prep);
+    } else await sendMedia(ui.chatPeer, prep);
   } catch (e) { alert(e.message || 'تعذّر تجهيز الملف'); }
 }
 function flushOutbox() {
@@ -1030,6 +1167,10 @@ function flushOutbox() {
   // استلمها الطرف ومسحها إن ضاع تأكيد الاستلام.
   for (const list of Object.values(S.chats))
     for (const m of list) if (P.shouldRepublishChat(m)) publishChatMessage(m);
+  for (const list of Object.values(S.groupChats))
+    for (const m of list) if (P.shouldRepublishChat(m)) publishGroupMessage(m);
+  for (const m of [...S.groupOutbox])
+    if (P.shouldRepublishChat(m)) publishGroupMessage(m);
 }
 function sendContactCard(peer, cardName, cardCode) {
   if (isBlocked(peer)) return; // محظور: لا مراسلة حتى إلغاء الحظر
@@ -1054,6 +1195,7 @@ async function sendVoice(peer, blob, duration) {
 }
 async function ackChat(from, msgId) {
   if (isBlocked(from)) return; // لا تأكيد استلام للمحظور
+  if (S.contactsOnly && !isContact(from)) return; // ولا لغير جهة في «جهاتي فقط»
   sendInbox(from, { type:'chat_ack', msgId });
 }
 async function handleChat(msg, from, fromName) {
@@ -1065,10 +1207,17 @@ async function handleChat(msg, from, fromName) {
   }
   if (msg.type === 'media_req' && P.isMediaReq(msg)) {
     // الطرف ينقصه أجزاء: أعد نشرها من نسختي المحلية
+    let done = false;
     for (const list of Object.values(S.chats)) {
       const m = list.find(x => x.mine && x.kind === 'media'
         && x.mediaId === msg.mediaId);
-      if (m) { publishMedia(m, msg.missing.filter(i => i < m.chunks)); break; }
+      if (m) { publishMedia(m, msg.missing.filter(i => i < m.chunks)); done = true; break; }
+    }
+    if (!done) for (const list of Object.values(S.groupChats)) {
+      const m = list.find(x => x.mine && x.kind === 'media'
+        && x.mediaId === msg.mediaId);
+      if (m) { publishGroupMediaChunksTo(m, from,
+        msg.missing.filter(i => i < m.chunks)); break; }
     }
     return;
   }
@@ -1079,10 +1228,11 @@ async function handleChat(msg, from, fromName) {
     }
     save(); clearRetained(await P.readTopicFor(myCode(), from)); renderChat(); return;
   }
-  upsertContact(fromName, from);
+  if (!msg.groupId) upsertContact(fromName, from); // عضو مجموعة لا يُضاف للجهات تلقائيًا
   if (msg.type === 'chat_chunk') {
     const p = pendingChunks[msg.msgId] || (pendingChunks[msg.msgId] = { parts:{}, from });
     p.parts[msg.idx] = b64decode(msg.data); p.total = msg.total;
+    if (msg.groupId) { p.groupId = String(msg.groupId).toLowerCase(); p.from = from; }
     clearRetained(await P.chatTopicFor(myCode(), from, msg.msgId + '-' + msg.idx));
     tryCompleteVoice(msg.msgId); return;
   }
@@ -1157,21 +1307,435 @@ async function tryCompleteVoice(msgId) {
   for (let i=0;i<total;i++) { data.set(p.parts[i], off); off += p.parts[i].length; }
   // أندرويد يرسل AAC داخل MP4 (.m4a) — سفاري يشغّله مباشرة
   await voicePut(msgId, new Blob([data], { type:'audio/mp4' }));
-  const m = chatOf(p.from).find(x => x.id === msgId);
-  if (m) { m.status = 'done'; m.read = ui.chatPeer === p.from; save(); }
+  const isGroup = !!p.groupId;
+  const m = (isGroup ? groupChatOf(p.groupId) : chatOf(p.from))
+    .find(x => x.id === msgId);
+  const isOpen = isGroup ? ui.chatGroup === p.groupId : ui.chatPeer === p.from;
+  if (m) { m.status = 'done'; m.read = isOpen; save(); }
   delete pendingChunks[msgId];
-  ackChat(p.from, msgId);
+  if (isGroup) sendGroupAck(p.from, p.groupId, msgId, isOpen);
+  else ackChat(p.from, msgId);
   clearRetained(await P.chatTopicFor(myCode(), p.from, msgId));
-  if (ui.chatPeer !== p.from) notify(contactName(p.from), '🎤 رسالة صوتية', { tag:'chat-' + p.from, peer:p.from, kind:'message' });
-  if (ui.chatPeer === p.from) sendReadReceipt(p.from);
+  if (!isOpen) {
+    if (isGroup) {
+      const g = groupById(p.groupId);
+      notify('👥 ' + (g ? g.name : 'مجموعة'),
+        ((p.meta && p.meta.fromName) || contactName(p.from)) + ': 🎤 رسالة صوتية',
+        { tag:'group-' + p.groupId, group:p.groupId, kind:'message' });
+    } else notify(contactName(p.from), '🎤 رسالة صوتية',
+      { tag:'chat-' + p.from, peer:p.from, kind:'message' });
+  }
+  if (!isGroup && ui.chatPeer === p.from) sendReadReceipt(p.from);
   renderChat(); renderTabs(); renderChatList();
 }
 async function sendReadReceipt(peer) {
   if (isBlocked(peer)) return; // لا تأكيد قراءة للمحظور
+  if (S.contactsOnly && !isContact(peer)) return; // ولا لغير جهة في «جهاتي فقط»
   const list = chatOf(peer).filter(m => !m.mine);
   if (!list.length) return;
   const upTo = Math.max(...list.map(m => m.time));
   await sendEncrypted(peer, { type:'chat_read', upTo }, await P.readTopicFor(peer, myCode()), true);
+}
+
+
+// ---------- المجموعات: دردشة جماعية (fan-out) ----------
+// كل رسالة تُنسخ مشفرة لكل عضو على موضوع دردشته retained نفسه
+// chat/<msgId>، فتصل غير المتصل عند فتحه. الصوت أجزاؤه chat_chunk
+// نفسها والوسائط أجزاؤها media/<mediaId>/<index> لكل مستقبِل،
+// والتأكيد group_ack بعلامات بسيطة (✓ أُرسلت ثم ✓✓ عند أول تأكيد).
+const groupById = id => S.groups.find(g => g.groupId === String(id || '').toLowerCase()) || null;
+const groupChatOf = id => S.groupChats[id] || (S.groupChats[id] = []);
+const groupUnread = id => groupChatOf(id)
+  .filter(m => !m.mine && !m.read && !isBlocked(m.from)).length;
+const totalGroupUnread = () => S.groups.reduce((n, g) => n + groupUnread(g.groupId), 0);
+const groupMemberName = (group, code) =>
+  ((group && group.members.find(m => m.code === P.normalizeCode(code))) || {}).name
+  || contactName(code);
+function upsertGroup(group) {
+  const clean = P.normalizeGroup(group);
+  if (!clean) return null;
+  const old = groupById(clean.groupId);
+  if (old) Object.assign(old, clean); else S.groups.push(clean);
+  groupChatOf(clean.groupId);
+  S.groupInvites = S.groupInvites.filter(i => i.groupId !== clean.groupId);
+  save();
+  return groupById(clean.groupId);
+}
+async function clearGroupRetained(from, msgId) {
+  clearRetained(await P.chatTopicFor(myCode(), from, msgId));
+}
+function sendGroupAck(to, groupId, msgId, read) {
+  if (isBlocked(to)) return; // لا تأكيد للمحظور
+  sendInbox(to, P.groupAckMessage({ msgId, groupId, from:myCode(),
+    fromName:S.name || 'مستخدم آيفون', read:!!read, ts:Date.now() }));
+}
+function handleGroupAck(msg, from) {
+  if (!P.isGroupAck(msg) || isBlocked(from)) return;
+  const m = groupChatOf(msg.groupId).find(x => x.id === msg.msgId && x.mine);
+  if (!m) return;
+  m.ackedBy = [...new Set([...(m.ackedBy || []), from])];
+  if (msg.read) m.readBy = [...new Set([...(m.readBy || []), from])];
+  if (m.kind === 'media') { // وصلت هذا العضو: امسح أجزاءه المحفوظة وحده
+    for (let i = 0; i < (m.chunks || 0); i++)
+      P.mediaTopicFor(from, m.mediaId, i).then(clearRetained);
+  }
+  save(); renderChat();
+}
+function sendGroupReadReceipts(groupId) {
+  for (const m of groupChatOf(groupId))
+    if (!m.mine && !m.read && m.from && m.kind !== 'system')
+      sendGroupAck(m.from, groupId, m.id, true);
+}
+// نشر رسالة مجموعة لكل مستقبِل؛ الحالة sent إن نُشرت للجميع retained
+async function publishGroupMessage(m) {
+  const group = groupById(m.groupId) || m.groupSnapshot;
+  if (!group || group.removed) return;
+  const key = 'g:' + m.groupId + ':' + m.id;
+  if (publishing.has(key)) return;
+  publishing.add(key);
+  try {
+    const recipients = (m.recipients && m.recipients.length
+      ? m.recipients : P.groupFanoutRecipients(group, myCode(), S.blocked))
+      .filter(c => !isBlocked(c));
+    m.recipients = recipients;
+    let allOk = recipients.length > 0;
+    for (const to of recipients) {
+      let ok = true;
+      if (m.kind === 'voice') ok = await publishGroupVoiceTo(m, group, to);
+      else if (m.kind === 'media') ok = await publishGroupMediaTo(m, group, to);
+      else ok = await sendEncrypted(to, P.groupMsgMessage({
+          msgId:m.id, group, from:myCode(), fromName:S.name || 'مستخدم آيفون',
+          kind:m.kind, body:m.body, event:m.event, target:m.target,
+          targetName:m.targetName, ts:m.time }),
+        await P.chatTopicFor(to, myCode(), m.id), true);
+      if (!ok) allOk = false;
+      if (m.status === 'cancelled') break;
+    }
+    if (m.status !== 'cancelled') {
+      m.progress = null;
+      if (m.status === 'pending' || m.status === 'failed')
+        m.status = P.chatStatusAfterPublish(allOk, connected);
+    }
+    if (m.status === 'sent' && S.groupOutbox.some(x => x.id === m.id)) {
+      S.groupOutbox = S.groupOutbox.filter(x => x.id !== m.id);
+    }
+    save(); renderChat(); renderChatList();
+  } finally { publishing.delete(key); }
+}
+async function publishGroupVoiceTo(m, group, to) {
+  const blob = await voiceGet(m.id);
+  if (!blob) return false;
+  const data = new Uint8Array(await blob.arrayBuffer());
+  const total = Math.max(1, Math.ceil(data.length / P.CHUNK_BYTES));
+  m.chunks = total; m.size = data.length;
+  if (!await sendEncrypted(to, P.groupMsgMessage({
+      msgId:m.id, group, from:myCode(), fromName:S.name || 'مستخدم آيفون',
+      kind:'voice', duration:m.duration, chunks:total, size:data.length,
+      ts:m.time }), await P.chatTopicFor(to, myCode(), m.id), true))
+    return false;
+  for (let i = 0; i < total; i++) {
+    const part = data.subarray(i * P.CHUNK_BYTES, (i + 1) * P.CHUNK_BYTES);
+    if (!await sendEncrypted(to, { type:'chat_chunk', msgId:m.id,
+        groupId:m.groupId, idx:i, total, ts:m.time, data:b64encode(part) },
+        await P.chatTopicFor(to, myCode(), m.id + '-' + i), true))
+      return false;
+    m.progress = Math.round((i + 1) / total * 100); renderChat();
+  }
+  return true;
+}
+async function publishGroupMediaChunksTo(m, to, indices) {
+  const blob = await mediaGet(m.mediaId);
+  if (!blob) return false;
+  const data = new Uint8Array(await blob.arrayBuffer());
+  m.size = data.length; m.chunks = P.mediaChunkCount(data.length);
+  for (const i of indices) {
+    if (mediaCancels.has(m.id)) return false;
+    const part = data.subarray(i * P.MEDIA_CHUNK_BYTES,
+      (i + 1) * P.MEDIA_CHUNK_BYTES);
+    if (!await sendRawEncrypted(to, part,
+        await P.mediaTopicFor(to, m.mediaId, i))) return false;
+  }
+  return true;
+}
+async function publishGroupMediaTo(m, group, to) {
+  const blob = await mediaGet(m.mediaId);
+  if (!blob) return false;
+  m.size = blob.size; m.chunks = P.mediaChunkCount(blob.size);
+  if (!await publishGroupMediaChunksTo(m, to,
+      [...Array(m.chunks).keys()])) {
+    if (mediaCancels.has(m.id)) { // إلغاء: امسح ما نُشر لهذا العضو
+      mediaCancels.delete(m.id); m.status = 'cancelled'; m.progress = null;
+      for (let i = 0; i < m.chunks; i++)
+        clearRetained(await P.mediaTopicFor(to, m.mediaId, i));
+      save(); renderChat();
+    }
+    return false;
+  }
+  m.progress = 100; renderChat();
+  // الوصف أخيرًا retained كما في 1:1، لكن بمغلف group_msg
+  return sendEncrypted(to, P.groupMsgMessage({
+      msgId:m.id, group, from:myCode(), fromName:S.name || 'مستخدم آيفون',
+      kind:'media', mediaId:m.mediaId, mediaKind:m.mediaKind, mime:m.mime,
+      size:m.size, chunks:m.chunks, width:m.width, height:m.height,
+      durationMs:m.durationMs, caption:m.caption, thumb:m.thumb,
+      name:m.name, ts:m.time }),
+    await P.chatTopicFor(to, myCode(), m.id), true);
+}
+function queueGroupMessage(group, fields) {
+  const m = { id:newMsgId(), groupId:group.groupId, mine:true,
+    from:myCode(), fromName:S.name || '', time:Date.now(),
+    status:'pending', ackedBy:[], readBy:[],
+    recipients:P.groupFanoutRecipients(group, myCode(), S.blocked),
+    ...fields };
+  groupChatOf(group.groupId).push(m); save();
+  publishGroupMessage(m);
+  for (const to of m.recipients) maybeClosedAppPush(to, 'message');
+  renderChat(); renderChatList();
+  return m;
+}
+const sendGroupText = (group, body) =>
+  queueGroupMessage(group, { kind:'text', body });
+async function sendGroupVoice(group, blob, duration) {
+  const m = { id:newMsgId(), groupId:group.groupId, mine:true, kind:'voice',
+    from:myCode(), fromName:S.name || '', duration, time:Date.now(),
+    status:'pending', progress:0, ackedBy:[], readBy:[],
+    recipients:P.groupFanoutRecipients(group, myCode(), S.blocked) };
+  await voicePut(m.id, blob);
+  groupChatOf(group.groupId).push(m); save(); publishGroupMessage(m);
+  for (const to of m.recipients) maybeClosedAppPush(to, 'message');
+  renderChat(); renderChatList();
+}
+async function sendGroupMedia(group, prep) {
+  const m = { id:newMsgId(), mediaId:newMsgId() + newMsgId(),
+    groupId:group.groupId, mine:true, kind:'media', mediaKind:prep.kind,
+    mime:prep.blob.type || prep.mime, name:prep.name || '',
+    width:prep.width || 0, height:prep.height || 0,
+    durationMs:prep.durationMs || 0, caption:prep.caption || '',
+    thumb:prep.thumb || '', size:prep.blob.size,
+    chunks:P.mediaChunkCount(prep.blob.size),
+    from:myCode(), fromName:S.name || '', time:Date.now(),
+    status:'pending', progress:0, ackedBy:[], readBy:[],
+    recipients:P.groupFanoutRecipients(group, myCode(), S.blocked) };
+  await mediaPut(m.mediaId, prep.blob);
+  mediaUrls[m.mediaId] = URL.createObjectURL(prep.blob);
+  groupChatOf(group.groupId).push(m); save(); publishGroupMessage(m);
+  for (const to of m.recipients) maybeClosedAppPush(to, 'message');
+  renderChat(); renderChatList();
+}
+// رسالة نظام مني (إنشاء/إضافة/إزالة/مغادرة/إعادة تسمية) تُحفظ عندي
+// وتُنسخ للأعضاء؛ recipientsOverride لإبلاغ المُزال نفسه قبل حذفه.
+function sendGroupSystem(group, event, target, targetName, recipientsOverride) {
+  const body = P.groupSystemText(event, { fromName:S.name,
+    targetName, groupName:group.name });
+  return queueGroupMessage(group, { kind:'system', event,
+    target:target || '', targetName:targetName || '', body,
+    ...(recipientsOverride ? { recipients: recipientsOverride
+      .filter(c => c !== myCode() && !isBlocked(c)) } : {}) });
+}
+// إنشاء مجموعة من الجهات (اختيار متعدد، حد 20 معي)
+function createChatGroup(name, memberCodes) {
+  const members = S.contacts
+    .filter(c => memberCodes.includes(c.code) && !isBlocked(c.code));
+  const group = P.createGroup({ name:name.trim(), members,
+    createdBy:myCode(), createdByName:S.name, ts:Date.now() });
+  if (!group || group.members.length < 2) return null;
+  upsertGroup(group);
+  sendGroupSystem(group, 'create');
+  return group;
+}
+function renameChatGroup(group, name) {
+  if (!group || group.createdBy !== myCode() || !name.trim()) return;
+  group.name = name.trim().slice(0, 60); save();
+  sendGroupSystem(group, 'rename');
+  render();
+}
+function addGroupMembers(group, memberCodes) {
+  if (!group || group.createdBy !== myCode()) return;
+  const added = S.contacts.filter(c => memberCodes.includes(c.code)
+    && !isBlocked(c.code) && !P.groupMember(group, c.code));
+  for (const c of added) {
+    if (group.members.length >= P.GROUP_MAX_MEMBERS) break;
+    group.members.push({ code:c.code, name:c.name });
+    save();
+    sendGroupSystem(group, 'add', c.code, c.name);
+  }
+  render();
+}
+function removeGroupMember(group, code) {
+  if (!group || group.createdBy !== myCode() || code === myCode()) return;
+  const name = groupMemberName(group, code);
+  const before = group.members.map(m => m.code);
+  group.members = group.members.filter(m => m.code !== code);
+  save();
+  // أبلغ الجميع بمن فيهم المُزال (القائمة الجديدة في المغلف)
+  sendGroupSystem(group, 'remove', code, name, before);
+  render();
+}
+function leaveChatGroup(group) {
+  if (!group) return;
+  const before = group.members.map(m => m.code);
+  group.members = group.members.filter(m => m.code !== myCode());
+  save();
+  // أبلغ الباقين ثم احذف محليًا (سجلّي يبقى؟ لا: مغادرة = حذف عندي)
+  const m = { id:newMsgId(), groupId:group.groupId, mine:true,
+    kind:'system', event:'leave', target:myCode(), targetName:S.name,
+    body:P.groupSystemText('leave', { targetName:S.name }),
+    from:myCode(), fromName:S.name || '', time:Date.now(),
+    status:'pending', ackedBy:[], readBy:[],
+    recipients:before.filter(c => c !== myCode() && !isBlocked(c)) };
+  m.groupSnapshot = { ...group, members:[...group.members] };
+  S.groupOutbox.push(m); save();
+  publishGroupMessage(m); // يُحذف من الصادر عند نجاح النشر، أو عند إعادة الاتصال
+  S.groups = S.groups.filter(g => g.groupId !== group.groupId);
+  delete S.groupChats[group.groupId];
+  if (ui.chatGroup === group.groupId) ui.chatGroup = null;
+  save(); render();
+}
+function deleteChatGroupLocal(group) {
+  if (!group) return;
+  S.groups = S.groups.filter(g => g.groupId !== group.groupId);
+  delete S.groupChats[group.groupId];
+  S.groupHandled[group.groupId] = Date.now(); // لا تُعاد من رسائل قديمة
+  if (ui.chatGroup === group.groupId) ui.chatGroup = null;
+  save(); render();
+}
+function acceptGroupInvite(invite) {
+  const group = upsertGroup({ groupId:invite.groupId, name:invite.groupName,
+    members:invite.members, createdBy:invite.createdBy, ts:invite.ts });
+  if (!group) return;
+  // أعلم الأعضاء بانضمامي (رسالة نظام join)
+  sendGroupSystem(group, 'join', myCode(), S.name);
+  ui.tab = 'chat'; render(); openGroup(group.groupId);
+}
+function declineGroupInvite(invite) {
+  S.groupInvites = S.groupInvites.filter(i => i.groupId !== invite.groupId);
+  S.groupHandled[invite.groupId] = Date.now();
+  save(); render();
+}
+// وارد مجموعة: محظور مخفي، دعوة غير جهة في «جهاتي فقط» طلب معلّق،
+// وغير ذلك انضمام/تحديث تلقائي من قائمة الأعضاء المرفقة.
+async function handleGroupMsg(msg, from, fromName) {
+  if (!P.isGroupMsg(msg) || from === myCode()) return;
+  const groupId = String(msg.groupId).toLowerCase();
+  const known = groupById(groupId);
+  const action = P.incomingGroupAction({ contactsOnly:S.contactsOnly,
+    contacts:S.contacts, blocked:S.blocked, myCode:myCode(), from, msg,
+    knownGroup:known });
+  if (action === 'ignore') {
+    // محظور/لست عضوًا: امسح النسخة المحفوظة، بلا إشعار ولا تأكيد.
+    // استثناء: رسالة نظام من محظور في مجموعة معروفة تحدّث العضوية صامتًا.
+    if (known && msg.kind === 'system' && isBlocked(from)) {
+      const updated = P.applyGroupSystem(known, msg, myCode());
+      if (updated) { upsertGroup(updated); render(); }
+    }
+    await clearGroupRetained(from, msg.msgId);
+    if (msg.kind === 'media' && msg.mediaId)
+      for (let i = 0; i < (msg.chunks || 0); i++)
+        clearRetained(await P.mediaTopicFor(myCode(), msg.mediaId, i));
+    return;
+  }
+  if (action === 'pending') {
+    // دعوة من غير جهة: طلب مجموعة معلّق، لا انضمام ولا رسالة ولا تأكيد
+    if ((S.groupHandled[groupId] || 0) < (msg.ts || 0)) {
+      const res = P.upsertGroupInvite(S.groupInvites, {
+        groupId, groupName:msg.groupName, members:msg.members,
+        createdBy:msg.createdBy, from, fromName, ts:msg.ts || Date.now() },
+        myCode());
+      S.groupInvites = res.list; save();
+      if (res.created) notify('👥 دعوة مجموعة',
+        fromName + ' دعاك إلى مجموعة «' + (msg.groupName || 'مجموعة') + '»',
+        { tag:'group-invite-' + groupId, kind:'add' });
+      render();
+    }
+    await clearGroupRetained(from, msg.msgId);
+    return;
+  }
+  // إدارة المجموعة للمنشئ فقط: إضافة/إزالة/تسمية منه وحده،
+  // وانضمام/مغادرة من صاحبها وحده؛ غير ذلك يُتجاهل بلا فقاعة.
+  if (known && msg.kind === 'system') {
+    const creatorOnly = ['add', 'remove', 'rename'].includes(msg.event);
+    const selfOnly = ['join', 'leave'].includes(msg.event);
+    if ((creatorOnly && from !== known.createdBy)
+        || (selfOnly && P.normalizeCode(msg.target) !== from)) {
+      await clearGroupRetained(from, msg.msgId); return;
+    }
+  }
+  // مقبولة: أنشئ/حدّث المجموعة من المغلف (الاسم والأعضاء والمنشئ)
+  let group = known;
+  if (msg.kind === 'system' && known) {
+    group = upsertGroup(P.applyGroupSystem(known, msg, myCode()) || known);
+  } else if (!known) {
+    if ((S.groupHandled[groupId] || 0) >= (msg.ts || 0)) {
+      await clearGroupRetained(from, msg.msgId); return; // حذفتها محليًا
+    }
+    group = upsertGroup({ groupId, name:msg.groupName,
+      members:msg.members, createdBy:msg.createdBy, ts:msg.ts });
+  }
+  // رسالة عادية لا تغيّر العضوية/الاسم: التغيير برسائل النظام فقط
+  if (!group) return;
+  const list = groupChatOf(groupId);
+  const isOpen = ui.chatGroup === groupId;
+  const senderName = fromName || groupMemberName(group, from);
+  const preview = msg.kind === 'voice' ? '🎤 رسالة صوتية'
+    : msg.kind === 'media' ? (msg.mediaKind === 'photo' ? '📷 صورة'
+      : msg.mediaKind === 'video' ? '🎥 مقطع فيديو'
+      : '📄 مستند: ' + (msg.name || ''))
+    : (msg.body ?? msg.text ?? '');
+  const notifyGroup = () => {
+    if (!isOpen && msg.kind !== 'system')
+      notify('👥 ' + group.name, senderName + ': ' + preview,
+        { tag:'group-' + groupId, group:groupId, kind:'message' });
+  };
+  if (msg.kind === 'media') {
+    const p = pendingMedia[msg.mediaId]
+      || (pendingMedia[msg.mediaId] = { parts:{}, from, reqs:0 });
+    p.meta = msg; p.from = from; p.groupId = groupId;
+    if (!list.some(x => x.id === msg.msgId)) {
+      list.push({ id:msg.msgId, mediaId:msg.mediaId, groupId, mine:false,
+        kind:'media', mediaKind:msg.mediaKind, mime:msg.mime,
+        name:msg.name || '', size:msg.size, chunks:msg.chunks,
+        width:msg.width, height:msg.height, durationMs:msg.durationMs,
+        caption:msg.caption || '', thumb:msg.thumb || '',
+        received:Object.keys(p.parts).length, from, fromName:senderName,
+        time:msg.ts, status:'receiving', read:isOpen });
+      list.sort((a, b) => a.time - b.time); save();
+      renderChat(); renderTabs(); renderChatList();
+    }
+    if (await mediaGet(msg.mediaId)) {
+      const m = list.find(x => x.id === msg.msgId);
+      if (m && m.status === 'receiving') { m.status = 'done'; save(); renderChat(); }
+      sendGroupAck(from, groupId, msg.msgId, isOpen);
+      await clearGroupRetained(from, msg.msgId);
+      return;
+    }
+    tryCompleteMedia(msg.mediaId); return;
+  }
+  if (msg.kind === 'voice') {
+    const p = pendingChunks[msg.msgId]
+      || (pendingChunks[msg.msgId] = { parts:{}, from });
+    p.meta = msg; p.total = msg.chunks; p.from = from; p.groupId = groupId;
+    if (!list.some(x => x.id === msg.msgId)) {
+      list.push({ id:msg.msgId, groupId, mine:false, kind:'voice',
+        duration:msg.duration, from, fromName:senderName, time:msg.ts,
+        status:'receiving', read:isOpen });
+      list.sort((a, b) => a.time - b.time); save();
+      renderChat(); renderTabs(); renderChatList();
+    }
+    tryCompleteVoice(msg.msgId); return;
+  }
+  // نص/نظام
+  if (!list.some(x => x.id === msg.msgId)) {
+    list.push({ id:msg.msgId, groupId, mine:false, kind:msg.kind,
+      body:msg.body ?? msg.text ?? '', event:msg.event || '',
+      target:msg.target || '', targetName:msg.targetName || '',
+      from, fromName:senderName, time:msg.ts, read:isOpen || msg.kind === 'system' });
+    list.sort((a, b) => a.time - b.time); save();
+    notifyGroup();
+    renderChat(); renderTabs(); renderChatList();
+  }
+  if (msg.kind !== 'system') sendGroupAck(from, groupId, msg.msgId, isOpen);
+  await clearGroupRetained(from, msg.msgId);
+  if (group.removed) render(); // أُزلت: المحادثة للقراءة فقط
 }
 
 // ---------- المكالمات (WebRTC) ----------
@@ -1518,6 +2082,8 @@ function onVideoOff(msg, from) {
 
 async function startCall(code, name) {
   if (call.state !== 'idle') return;
+  if (gcall.state !== 'idle') { ui.callMessage = 'أنت في مكالمة جماعية الآن';
+    renderCall(); setTimeout(() => { ui.callMessage=''; renderCall(); }, 4000); return; }
   if (isBlocked(code)) { ui.callMessage = '🚫 هذا الشخص محظور — ألغِ الحظر أولًا للمكالمة';
     renderCall(); setTimeout(() => { ui.callMessage=''; renderCall(); }, 4000); return; }
   unlockAudio();
@@ -1565,6 +2131,11 @@ function onRinging(msg, from) {
 }
 function onOffer(msg, from, fromName) {
   const cid = msg.callId;
+  if (gcall.state !== 'idle') { // مشغول بمكالمة جماعية
+    sendInbox(from, { type:'reject', callId:cid, reason:'busy' });
+    endedCalls.add(cid); earlyIce.delete(cid);
+    addHistory(fromName, from, 'missed'); render(); return;
+  }
   if (endedCalls.has(cid)) { sendAck(from, cid); return; }
   if (cid === call.callId && call.state === 'ringing') { sendRingingAck(from, cid); return; } // تكرار: التأكيد الأول قد ضاع
   if (cid === call.callId && call.state !== 'idle') return; // تكرار عرض المكالمة الحالية
@@ -1672,8 +2243,9 @@ async function acceptCall() {
     setTimeout(() => { ui.callMessage=''; renderCall(); }, 6000);
   }
 }
-async function onAnswer(msg) {
-  if (call.state !== 'calling' || msg.callId !== call.callId || !call.pc) return;
+async function onAnswer(msg, from) {
+  if (call.state !== 'calling' || msg.callId !== call.callId || !call.pc
+      || (from && from !== call.peer)) return;
   try {
     await call.pc.setRemoteDescription({ type:'answer', sdp:msg.sdp });
   } catch (e) { endCallLocal('تعذّر إكمال الاتصال (' + (e.name || e) + ')'); return; }
@@ -1686,9 +2258,11 @@ async function onAnswer(msg) {
 }
 // مرشحات ICE قد تسبق العرض/الجواب: احفظها برقم المكالمة بدل حذفها
 const earlyIce = new Map();
-function onIce(msg) {
+function onIce(msg, from) {
   const c = P.iceCandidateFromMsg(msg);
   if (!c || !msg.callId || endedCalls.has(msg.callId)) return;
+  // «جهاتي فقط»: مرشحات غير جهة لا تُحفظ إلا لمكالمة أنا بدأتها معه
+  if (S.contactsOnly && from && !isContact(from) && from !== call.peer) return;
   if (msg.callId === call.callId && call.state !== 'idle') {
     // أثناء إعادة تفاوض الفيديو تُحفظ المرشحات حتى يُثبَّت الوصف الجديد،
     // وإلا رفضها المتصفح لأن قسم الفيديو لم يُعرف بعد.
@@ -1708,6 +2282,16 @@ function adoptEarlyIce() {
 function flushIce() { if (!call.pc) return; for (const c of call.pendingIce) call.pc.addIceCandidate(c).catch(()=>{}); call.pendingIce = []; }
 function sendAck(to, cid) { sendInbox(to, { type:'bye_ack', callId:cid }); }
 function onByeReject(msg, from, fromName) {
+  // «جهاتي فقط»: إنهاء/رفض من غير جهة لا علاقة له بمكالمة جارية أو
+  // منتظرة عندي (كمكالمة رفضناها تلقائيًا) — بلا تأكيد ولا سجل ولا
+  // حفظ في الجهات. مكالمة أنا بدأتها معه تُعالج كالمعتاد.
+  if (S.contactsOnly && !isContact(from) && from !== myCode()
+      && !(msg.callId === call.callId && call.state !== 'idle')
+      && !(waiting && msg.callId === waiting.callId)) {
+    if (msg.callId) endedCalls.add(msg.callId);
+    P.byeTopicFor(myCode(), from).then(clearRetained);
+    return;
+  }
   sendAck(from, msg.callId);
   P.byeTopicFor(myCode(), from).then(clearRetained);
   if (isBlocked(from) && !(msg.callId === call.callId && call.state !== 'idle'))
@@ -1768,11 +2352,11 @@ function rejectCall() {
   sendHangupRepeated(peer, callId, 'reject', 'declined');
   endCallLocal('رفضت المكالمة', 'rejected');
 }
-function endCallLocal(message, forceKind) {
+function endCallLocal(message, forceKind, record = true) {
   if (call.state === 'idle') { renderCall(); return; }
   const dur = call.startedAt ? Math.round((Date.now() - call.startedAt) / 1000) : 0;
   const kind = forceKind || (call.outgoing ? 'outgoing' : (dur ? 'incoming' : 'missed'));
-  addHistory(call.peerName, call.peer, kind, dur);
+  if (record) addHistory(call.peerName, call.peer, kind, dur);
   endedCalls.add(call.callId);
   stopRingtone(); clearTimeout(call.timer); clearTimeout(call.ackTimer); call.ringingAck = false;
   clearVideo(); ui.videoMessage = '';
@@ -1827,15 +2411,594 @@ function startWaitingBeep() {
   navigator.vibrate?.([80]);
 }
 function stopWaitingBeep() { if (waitingBeep) { clearInterval(waitingBeep); waitingBeep = null; } }
+
+// ---------- مكالمة جماعية mesh (حتى 6 مشاركين) ----------
+// كل مشارك متصل بكل مشارك آخر باتصال WebRTC زوجي مباشر (بلا خادم):
+// البادئ يرسل group_offer دعوة (invite) لكل مدعو فيرنّ عنده، ومن
+// يقبل يرد group_answer على البادئ ثم يرسل group_offer انضمام
+// (join) لبقية المشاركين فيردّون تلقائيًا، فتكتمل الشبكة. من رفض
+// أو كان مشغولًا يبقى عنده شريط «مكالمة جارية — انضم» فيرسل عروض
+// join للمشاركين عند ضغطه. مغادرة أي مشارك group_bye للباقين،
+// وتنتهي المكالمة عندي إن بقيت وحدي. الصوت Opus ~12kbps والفيديو
+// 320x240 بسقف ~250kbps لكل زوج (mungeSdp + معلمات المُرسِل).
+const gcall = { state:'idle', groupId:'', groupName:'', callId:'',
+  initiator:'', video:false, peers:new Map(), localStream:null,
+  videoStream:null, videoFacing:'user', muted:false, speaker:false,
+  startedAt:0, ringTimer:null, joinTimer:null, pendingOffer:null,
+  outgoing:false };
+const knownGroupCalls = {}; // groupId -> {callId,groupName,from,fromName,participants,video,ts}
+const gEarlyIce = new Map(); // callId:from -> [candidate]
+const gcallParticipants = () => [{ code:myCode(), name:S.name || '' },
+  ...[...gcall.peers.values()].map(p => ({ code:p.code, name:p.name }))];
+function sendGroupSignal(to, type, extra = {}) {
+  const group = groupById(gcall.groupId);
+  return sendInbox(to, P.groupCallSignal(type, {
+    groupId:gcall.groupId, callId:gcall.callId, from:myCode(),
+    fromName:S.name || 'مستخدم آيفون', groupName:gcall.groupName,
+    members: group ? group.members : [],
+    participants: gcallParticipants(),
+    createdBy: group ? group.createdBy : '',
+    video:gcall.video, ts:Date.now(), ...extra }));
+}
+function groupPeerEntry(code, name, status) {
+  code = P.normalizeCode(code);
+  let peer = gcall.peers.get(code);
+  if (!peer) {
+    peer = { code, name:name || contactName(code), status:status || 'invited',
+      pc:null, pendingIce:[], remoteSet:false, audioStream:null,
+      videoStream:null, videoSender:null, offerSent:false };
+    const early = gEarlyIce.get(gcall.callId + ':' + code);
+    if (early) { peer.pendingIce.push(...early);
+      gEarlyIce.delete(gcall.callId + ':' + code); }
+    gcall.peers.set(code, peer);
+  } else if (name) peer.name = name;
+  return peer;
+}
+function attachGroupAudio(peer) {
+  const box = $('#groupAudios'); if (!box) return;
+  let a = box.querySelector('audio[data-gpeer="' + peer.code + '"]');
+  if (!a) { a = document.createElement('audio');
+    a.autoplay = true; a.playsInline = true; a.dataset.gpeer = peer.code;
+    box.appendChild(a); }
+  if (peer.audioStream && a.srcObject !== peer.audioStream)
+    a.srcObject = peer.audioStream;
+  a.play().catch(() => {});
+}
+function newGroupPc(peer) {
+  const pc = new RTCPeerConnection({ iceServers:P.STUN_SERVERS });
+  peer.pc = pc; peer.remoteSet = false;
+  pc.onicecandidate = e => { if (e.candidate)
+    sendGroupSignal(peer.code, 'group_ice', {
+      candidate:e.candidate.candidate, mid:e.candidate.sdpMid,
+      mline:e.candidate.sdpMLineIndex }); };
+  pc.ontrack = e => {
+    const stream = (e.streams && e.streams[0]) || new MediaStream([e.track]);
+    if (e.track.kind === 'video') {
+      peer.videoStream = stream;
+      e.track.onended = () => { peer.videoStream = null; renderGroupStage(); };
+      e.track.onmute = () => renderGroupStage();
+    } else {
+      peer.audioStream = stream; attachGroupAudio(peer);
+    }
+    renderGroupStage();
+  };
+  pc.onconnectionstatechange = () => {
+    if (peer.pc !== pc || gcall.state !== 'active') return;
+    if (pc.connectionState === 'connected') {
+      peer.status = 'joined'; if (!gcall.startedAt) gcall.startedAt = Date.now();
+      renderGroupStage();
+    }
+    if (pc.connectionState === 'failed') {
+      // زوج NAT صارم فشل وحده؛ المكالمة تستمر مع الباقين
+      peer.status = 'failed'; dropGroupPeerPc(peer);
+      renderGroupStage(); checkGroupCallEnd();
+    }
+  };
+  // مساراتي: صوت دائمًا، وفيديو إن كانت كاميرتي تعمل
+  if (gcall.localStream)
+    gcall.localStream.getAudioTracks().forEach(t => pc.addTrack(t, gcall.localStream));
+  if (gcall.videoStream) {
+    const vt = gcall.videoStream.getVideoTracks()[0];
+    if (vt) { peer.videoSender = pc.addTrack(vt, gcall.videoStream);
+      applyVideoCap(peer.videoSender); }
+  }
+  return pc;
+}
+function dropGroupPeerPc(peer) {
+  try { peer.pc && peer.pc.close(); } catch (_) {}
+  peer.pc = null; peer.remoteSet = false; peer.offerSent = false;
+  peer.audioStream = null; peer.videoStream = null; peer.videoSender = null;
+  const a = document.querySelector(
+    '#groupAudios audio[data-gpeer="' + peer.code + '"]');
+  if (a) { a.srcObject = null; a.remove(); }
+}
+function dropGroupPeer(code, status) {
+  const peer = gcall.peers.get(P.normalizeCode(code));
+  if (!peer) return;
+  dropGroupPeerPc(peer);
+  peer.status = status || 'left';
+  renderGroupStage(); checkGroupCallEnd();
+}
+async function offerToGroupPeer(peer, flags) {
+  if (gcall.state !== 'active' || isBlocked(peer.code)) return false;
+  const pc = peer.pc || newGroupPc(peer);
+  try {
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    if (gcall.state !== 'active') return false;
+    peer.offerSent = true;
+    return await sendGroupSignal(peer.code, 'group_offer',
+      { sdp:P.mungeSdp(pc.localDescription.sdp), ...flags });
+  } catch (_) { peer.status = 'failed'; renderGroupStage(); return false; }
+}
+async function answerGroupPeer(peer, sdp) {
+  const pc = peer.pc || newGroupPc(peer);
+  await pc.setRemoteDescription({ type:'offer', sdp });
+  peer.remoteSet = true;
+  for (const c of peer.pendingIce) pc.addIceCandidate(c).catch(() => {});
+  peer.pendingIce = [];
+  const ans = await pc.createAnswer();
+  await pc.setLocalDescription(ans);
+  if (gcall.state !== 'active') return;
+  peer.status = 'joined';
+  if (!gcall.startedAt) gcall.startedAt = Date.now();
+  await sendGroupSignal(peer.code, 'group_answer',
+    { sdp:P.mungeSdp(pc.localDescription.sdp) });
+  renderGroupStage();
+}
+async function ensureGroupLocalStream(withVideo) {
+  if (!gcall.localStream) gcall.localStream = await getMic();
+  gcall.localStream.getAudioTracks().forEach(t => { t.enabled = !gcall.muted; });
+  if (withVideo && !gcall.videoStream) {
+    try { gcall.videoStream = await getCamera(gcall.videoFacing); }
+    catch (e) { ui.callMessage = cameraErrorMessage(e); }
+  }
+  gcall.video = !!gcall.videoStream;
+}
+function resetGroupCall() {
+  stopRingtone();
+  clearTimeout(gcall.ringTimer); clearTimeout(gcall.joinTimer);
+  for (const peer of gcall.peers.values()) dropGroupPeerPc(peer);
+  try { gcall.localStream?.getTracks().forEach(t => t.stop()); } catch (_) {}
+  try { gcall.videoStream?.getTracks().forEach(t => t.stop()); } catch (_) {}
+  Object.assign(gcall, { state:'idle', groupId:'', groupName:'', callId:'',
+    initiator:'', video:false, peers:new Map(), localStream:null,
+    videoStream:null, muted:false, startedAt:0, pendingOffer:null,
+    outgoing:false });
+  renderGroupStage(); renderCall(); publishPresence();
+}
+function endGroupCallLocal(message, kind) {
+  if (gcall.state === 'idle') return;
+  const dur = gcall.startedAt
+    ? Math.round((Date.now() - gcall.startedAt) / 1000) : 0;
+  if (kind) addHistory('👥 ' + gcall.groupName, '', kind, dur, gcall.groupId);
+  delete knownGroupCalls[gcall.groupId];
+  resetGroupCall();
+  if (message) { ui.callMessage = message; renderCall();
+    setTimeout(() => { ui.callMessage = ''; renderCall(); }, 5000); }
+  render();
+}
+function checkGroupCallEnd() {
+  if (gcall.state !== 'active') return;
+  const peers = [...gcall.peers.values()];
+  const alive = peers.filter(p =>
+    ['joined', 'connecting', 'ringing', 'invited'].includes(p.status));
+  // أنا + حيّ واحد على الأقل = مكالمة؛ وحدي = انتهت
+  if (P.shouldEndGroupCall(1 + alive.length))
+    endGroupCallLocal('انتهت المكالمة الجماعية',
+      gcall.outgoing ? 'outgoing' : 'incoming');
+}
+async function startGroupCall(group, selectedCodes, withVideo) {
+  if (!group || group.removed || gcall.state !== 'idle') return;
+  if (call.state !== 'idle') { alert('أنت في مكالمة الآن'); return; }
+  if (!connected) { alert('لا يوجد اتصال بالإنترنت الآن، حاول بعد لحظات'); return; }
+  const chosen = P.selectGroupCallParticipants(group, selectedCodes,
+    myCode(), S.blocked);
+  if (!chosen.length) { alert('اختر عضوًا واحدًا على الأقل للمكالمة (المحظورون لا يُدعون)'); return; }
+  unlockAudio();
+  Object.assign(gcall, { state:'active', groupId:group.groupId,
+    groupName:group.name, callId:newMsgId(), initiator:myCode(),
+    video:!!withVideo, peers:new Map(), muted:false, startedAt:0,
+    outgoing:true, pendingOffer:null });
+  for (const m of chosen) groupPeerEntry(m.code, m.name, 'ringing');
+  try {
+    await ensureGroupLocalStream(withVideo);
+  } catch (e) {
+    endGroupCallLocal(micErrorMessage(e), null); return;
+  }
+  if (gcall.state !== 'active') return;
+  renderGroupStage(); renderCall(); publishPresence();
+  for (const peer of [...gcall.peers.values()]) {
+    await offerToGroupPeer(peer, { invite:true });
+    maybeClosedAppPush(peer.code, 'call');
+  }
+  const cid = gcall.callId;
+  clearTimeout(gcall.ringTimer);
+  gcall.ringTimer = setTimeout(() => {
+    if (gcall.callId !== cid || gcall.state !== 'active') return;
+    for (const peer of gcall.peers.values())
+      if (peer.status === 'ringing' || peer.status === 'invited') {
+        peer.status = 'failed'; dropGroupPeerPc(peer);
+      }
+    renderGroupStage(); checkGroupCallEnd();
+  }, P.GROUP_RING_TIMEOUT_MS);
+}
+function storeKnownGroupCall(msg, from, fromName) {
+  const participants = P.normalizeGroupMembers(msg.participants)
+    .filter(m => m.code !== myCode() && !isBlocked(m.code));
+  if (!participants.length) return;
+  knownGroupCalls[String(msg.groupId).toLowerCase()] = {
+    callId:msg.callId, groupId:String(msg.groupId).toLowerCase(),
+    groupName:msg.groupName || (groupById(msg.groupId) || {}).name || 'مجموعة',
+    from, fromName, participants, video:msg.video === true, ts:Date.now() };
+  renderCall(); renderChatList();
+}
+async function acceptGroupCall(withVideo) {
+  if (gcall.state !== 'ringing' || !gcall.pendingOffer) return;
+  const pending = gcall.pendingOffer;
+  unlockAudio(); stopRingtone(); clearTimeout(gcall.ringTimer);
+  gcall.state = 'active'; gcall.outgoing = false;
+  gcall.peers = new Map();
+  for (const m of pending.participants)
+    if (m.code !== myCode() && !isBlocked(m.code))
+      groupPeerEntry(m.code, m.name,
+        m.code === pending.from ? 'connecting' : 'invited');
+  try {
+    await ensureGroupLocalStream(withVideo);
+  } catch (e) {
+    sendGroupSignal(pending.from, 'group_reject', { reason:'declined' });
+    endGroupCallLocal(micErrorMessage(e), 'missed'); return;
+  }
+  if (gcall.state !== 'active') return;
+  renderGroupStage(); renderCall(); publishPresence();
+  const initiatorPeer = groupPeerEntry(pending.from, pending.fromName, 'connecting');
+  try { await answerGroupPeer(initiatorPeer, pending.sdp); }
+  catch (_) { initiatorPeer.status = 'failed'; }
+  if (withVideo && gcall.videoStream && initiatorPeer.status === 'joined'
+      && !(pending.sdp || '').includes('m=video'))
+    await offerToGroupPeer(initiatorPeer, { renegotiate:true });
+  gcall.pendingOffer = null;
+  // شبكة mesh: اعرض الانضمام على بقية المشاركين فيردّون تلقائيًا
+  for (const peer of [...gcall.peers.values()])
+    if (peer.code !== pending.from && peer.status === 'invited')
+      await offerToGroupPeer(peer, { join:true });
+  armGroupJoinTimer();
+}
+function declineGroupCall() {
+  if (gcall.state !== 'ringing' || !gcall.pendingOffer) return;
+  const pending = gcall.pendingOffer;
+  stopRingtone();
+  // أبلغ المشاركين بالرفض (تظهر حالتي «رفض» عندهم) وأبقِ شريط الانضمام
+  for (const m of pending.participants)
+    if (m.code !== myCode())
+      sendInbox(m.code, P.groupCallSignal('group_reject', {
+        groupId:gcall.groupId, callId:gcall.callId, from:myCode(),
+        fromName:S.name || 'مستخدم آيفون', groupName:gcall.groupName,
+        members:(groupById(gcall.groupId) || {}).members || [],
+        participants:pending.participants, video:gcall.video,
+        reason:'declined', ts:Date.now() }));
+  storeKnownGroupCall({ groupId:gcall.groupId, callId:gcall.callId,
+    groupName:gcall.groupName, participants:pending.participants,
+    video:gcall.video }, pending.from, pending.fromName);
+  addHistory('👥 ' + gcall.groupName, '', 'rejected', 0, gcall.groupId);
+  resetGroupCall(); render();
+}
+async function joinKnownGroupCall(groupId, withVideo) {
+  const known = knownGroupCalls[groupId];
+  if (!known || gcall.state !== 'idle' || call.state !== 'idle') return;
+  if (Date.now() - known.ts > P.GROUP_LATE_JOIN_TTL_MS) {
+    delete knownGroupCalls[groupId]; renderCall(); renderChatList();
+    alert('يبدو أن المكالمة الجماعية انتهت'); return;
+  }
+  unlockAudio();
+  Object.assign(gcall, { state:'active', groupId, groupName:known.groupName,
+    callId:known.callId, initiator:known.from, video:!!withVideo,
+    peers:new Map(), muted:false, startedAt:0, outgoing:false,
+    pendingOffer:null });
+  for (const m of known.participants)
+    groupPeerEntry(m.code, m.name, 'connecting');
+  try { await ensureGroupLocalStream(withVideo); }
+  catch (e) { endGroupCallLocal(micErrorMessage(e), null); return; }
+  if (gcall.state !== 'active') return;
+  delete knownGroupCalls[groupId];
+  renderGroupStage(); renderCall(); publishPresence();
+  for (const peer of [...gcall.peers.values()])
+    await offerToGroupPeer(peer, { join:true });
+  armGroupJoinTimer();
+}
+function armGroupJoinTimer() {
+  const cid = gcall.callId;
+  clearTimeout(gcall.joinTimer);
+  gcall.joinTimer = setTimeout(() => {
+    if (gcall.callId !== cid || gcall.state !== 'active') return;
+    const joined = [...gcall.peers.values()]
+      .some(p => p.status === 'joined');
+    if (!joined) endGroupCallLocal(
+      'لم يردّ أحد — قد تكون المكالمة الجماعية انتهت', 'missed');
+  }, 20000);
+}
+function leaveGroupCall() {
+  if (gcall.state === 'ringing') { declineGroupCall(); return; }
+  if (gcall.state !== 'active') return;
+  for (const peer of [...gcall.peers.values()])
+    if (['joined', 'connecting', 'ringing', 'invited'].includes(peer.status))
+      sendGroupSignal(peer.code, 'group_bye', {});
+  endGroupCallLocal('غادرت المكالمة الجماعية',
+    gcall.outgoing ? 'outgoing' : 'incoming');
+}
+async function toggleGroupMute() {
+  gcall.muted = !gcall.muted;
+  gcall.localStream?.getAudioTracks()
+    .forEach(t => { t.enabled = !gcall.muted; });
+  renderGroupStage();
+}
+async function toggleGroupCamera() {
+  if (gcall.state !== 'active') return;
+  if (gcall.videoStream) { // إيقاف الكاميرا عند كل زوج + إعلامهم
+    try { gcall.videoStream.getTracks().forEach(t => t.stop()); } catch (_) {}
+    gcall.videoStream = null; gcall.video = false;
+    for (const peer of gcall.peers.values()) {
+      try { await peer.videoSender?.replaceTrack(null); } catch (_) {}
+      if (peer.pc && peer.status === 'joined')
+        await offerToGroupPeer(peer, { renegotiate:true, cameraOff:true });
+    }
+    renderGroupStage(); return;
+  }
+  let stream;
+  try { stream = await getCamera(gcall.videoFacing); }
+  catch (e) { ui.callMessage = cameraErrorMessage(e); renderCall();
+    setTimeout(() => { ui.callMessage = ''; renderCall(); }, 5000); return; }
+  if (gcall.state !== 'active') { stream.getTracks().forEach(t => t.stop()); return; }
+  gcall.videoStream = stream; gcall.video = true;
+  const track = stream.getVideoTracks()[0];
+  for (const peer of gcall.peers.values()) {
+    if (!peer.pc || peer.status !== 'joined') continue; // الرنين: بعد جوابه
+    try {
+      const tr = peer.pc.getTransceivers().find(t => !t.stopped
+        && (t.sender === peer.videoSender
+          || t.receiver.track?.kind === 'video'));
+      if (tr) { tr.direction = 'sendrecv';
+        await tr.sender.replaceTrack(track); peer.videoSender = tr.sender; }
+      else peer.videoSender = peer.pc.addTrack(track, stream);
+      await applyVideoCap(peer.videoSender);
+    } catch (_) {}
+    await offerToGroupPeer(peer, { renegotiate:true });
+  }
+  renderGroupStage();
+}
+async function toggleGroupSpeaker() {
+  gcall.speaker = !gcall.speaker;
+  const audios = [...document.querySelectorAll('#groupAudios audio')];
+  let done = false;
+  try {
+    if (audios.length && audios[0].setSinkId && navigator.mediaDevices?.enumerateDevices) {
+      const devices = (await navigator.mediaDevices.enumerateDevices())
+        .filter(d => d.kind === 'audiooutput');
+      const pick = gcall.speaker
+        ? devices.find(d => /speaker|مكبر/i.test(d.label)) || devices[0]
+        : devices.find(d => /earpiece|receiver|سماعة/i.test(d.label)) || devices[0];
+      if (pick) { for (const a of audios) await a.setSinkId(pick.deviceId);
+        done = true; }
+    }
+  } catch (_) {}
+  ui.callMessage = done
+    ? (gcall.speaker ? '🔊 مكبر الصوت' : '🎧 سماعة الأذن')
+    : '🔊 الصوت على مكبر الجهاز (اختيار المخرج غير متاح في هذا المتصفح)';
+  renderCall(); renderGroupStage();
+  setTimeout(() => { ui.callMessage = ''; renderCall(); }, 4000);
+}
+// إشارة مكالمة جماعية واردة: محظور مخفي، غير جهة في «جهاتي فقط»
+// دعوة معلّقة لا رنين، عضو مجموعة مقبولة يرنّ ولو لم يكن جهة.
+async function handleGroupCallSignal(msg, from, fromName) {
+  if (!P.isGroupCallSignal(msg) || from === myCode()) return;
+  const groupId = String(msg.groupId).toLowerCase();
+  let group = groupById(groupId);
+  if (isBlocked(from)) {
+    if (msg.type === 'group_offer' && msg.invite)
+      sendInbox(from, P.groupCallSignal('group_reject', {
+        groupId, callId:msg.callId, from:myCode(), fromName:S.name || '',
+        groupName:msg.groupName, members:msg.members,
+        participants:msg.participants, video:msg.video === true,
+        reason:'declined', ts:Date.now() }));
+    return; // مخفي: لا رنين ولا إشعار ولا سجل
+  }
+  if (!group) {
+    if (msg.type !== 'group_offer') return; // لا إنشاء مجموعة من bye/ice قديم
+    const members = P.normalizeGroupMembers(msg.members);
+    if (!members.some(m => m.code === myCode())) return;
+    if (S.contactsOnly && !isContact(from)) {
+      // دعوة مجموعة من غير جهة: طلب معلّق، لا رنين ولا انضمام تلقائي
+      if ((S.groupHandled[groupId] || 0) < (msg.ts || 0)) {
+        const res = P.upsertGroupInvite(S.groupInvites, {
+          groupId, groupName:msg.groupName, members,
+          createdBy:msg.createdBy || from, from, fromName,
+          ts:msg.ts || Date.now() }, myCode());
+        S.groupInvites = res.list; save();
+        if (res.created) notify('👥 دعوة مجموعة',
+          fromName + ' دعاك إلى مجموعة «' + (msg.groupName || 'مجموعة') + '»',
+          { tag:'group-invite-' + groupId, kind:'add' });
+        render();
+      }
+      return;
+    }
+    group = upsertGroup({ groupId, name:msg.groupName, members,
+      createdBy:msg.createdBy || from, ts:msg.ts });
+    if (!group) return;
+  } else if (!P.groupMember(group, from)) return; // ليس عضوًا: تجاهل
+
+  const sameCall = gcall.state !== 'idle' && gcall.callId === msg.callId
+    && gcall.groupId === groupId;
+  if (msg.type === 'group_offer') {
+    if (sameCall && gcall.state === 'active') {
+      // انضمام مشارك جديد أو إعادة تفاوض كاميرا: ردّ تلقائي
+      const peer = groupPeerEntry(from, fromName, 'connecting');
+      if (msg.cameraOff) peer.videoStream = null;
+      if (peer.pc && peer.offerSent
+          && peer.pc.signalingState === 'have-local-offer') {
+        // عرضان متزامنان (glare): صاحب الرمز الأصغر يتراجع ويردّ
+        if (myCode() > from) return;
+        try { await peer.pc.setLocalDescription({ type:'rollback' }); }
+        catch (_) { return; }
+        peer.offerSent = false;
+      }
+      try { await answerGroupPeer(peer, msg.sdp); }
+      catch (_) { peer.status = 'failed'; renderGroupStage(); }
+      return;
+    }
+    if (gcall.state === 'idle' && msg.invite) {
+      if (call.state !== 'idle') { // مشغول بمكالمة ثنائية: شريط انضمام لاحق
+        storeKnownGroupCall(msg, from, fromName);
+        notify('👥 مكالمة جماعية', fromName + ' في مجموعة «'
+          + (msg.groupName || group.name) + '» — مكالمة جارية',
+          { tag:'gcall-' + msg.callId, group:groupId, kind:'call' });
+        return;
+      }
+      Object.assign(gcall, { state:'ringing', groupId,
+        groupName:msg.groupName || group.name, callId:msg.callId,
+        initiator:from, video:msg.video === true, peers:new Map(),
+        outgoing:false, pendingOffer:{ from, fromName, sdp:msg.sdp,
+          participants:P.normalizeGroupMembers(msg.participants),
+          video:msg.video === true } });
+      notify('👥 مكالمة جماعية واردة', fromName + ' — مجموعة «'
+        + gcall.groupName + '»',
+        { tag:'gcall-' + msg.callId, group:groupId, kind:'call' });
+      startRingtone(); renderCall(); publishPresence();
+      const cid = msg.callId;
+      clearTimeout(gcall.ringTimer);
+      gcall.ringTimer = setTimeout(() => {
+        if (gcall.state === 'ringing' && gcall.callId === cid) {
+          storeKnownGroupCall(msg, from, fromName); // انضمام متأخر ممكن
+          addHistory('👥 ' + gcall.groupName, '', 'missed', 0, groupId);
+          resetGroupCall(); render();
+        }
+      }, P.GROUP_RING_TIMEOUT_MS);
+      return;
+    }
+    // مشغول بمكالمة أخرى/رنين آخر: احفظ شريط «مكالمة جارية — انضم»
+    if (!sameCall) storeKnownGroupCall(msg, from, fromName);
+    return;
+  }
+  if (msg.type === 'group_answer') {
+    if (!sameCall || gcall.state !== 'active') return;
+    const peer = gcall.peers.get(from);
+    if (!peer || !peer.pc) return;
+    try {
+      await peer.pc.setRemoteDescription({ type:'answer', sdp:msg.sdp });
+      peer.remoteSet = true; peer.offerSent = false; peer.status = 'joined';
+      if (!gcall.startedAt) gcall.startedAt = Date.now();
+      for (const c of peer.pendingIce) peer.pc.addIceCandidate(c).catch(() => {});
+      peer.pendingIce = [];
+      renderGroupStage();
+      if (gcall.videoStream && !peer.videoSender?.track) {
+        // فعّلت الكاميرا وهو يرنّ: أعد التفاوض الآن بعد جوابه
+        const track = gcall.videoStream.getVideoTracks()[0];
+        if (track) {
+          peer.videoSender = peer.pc.addTrack(track, gcall.videoStream);
+          await applyVideoCap(peer.videoSender);
+          await offerToGroupPeer(peer, { renegotiate:true });
+        }
+      }
+    } catch (_) { peer.status = 'failed'; renderGroupStage(); checkGroupCallEnd(); }
+    return;
+  }
+  if (msg.type === 'group_ice') {
+    const c = P.iceCandidateFromMsg(msg);
+    if (!c) return;
+    if (sameCall && gcall.state === 'active') {
+      const peer = groupPeerEntry(from, fromName, 'connecting');
+      if (peer.pc && peer.remoteSet)
+        peer.pc.addIceCandidate(c).catch(() => {});
+      else peer.pendingIce.push(c);
+    } else {
+      const key = msg.callId + ':' + from;
+      const list = gEarlyIce.get(key) || [];
+      list.push(c); gEarlyIce.set(key, list.slice(-50));
+      if (gEarlyIce.size > 20) gEarlyIce.delete(gEarlyIce.keys().next().value);
+    }
+    return;
+  }
+  if (msg.type === 'group_reject') {
+    if (sameCall && gcall.state === 'active') {
+      dropGroupPeer(from, 'rejected');
+      ui.callMessage = fromName + ' رفض المكالمة الجماعية';
+      renderCall();
+      setTimeout(() => { ui.callMessage = ''; renderCall(); }, 4000);
+    }
+    return;
+  }
+  if (msg.type === 'group_bye') {
+    if (sameCall && gcall.state === 'ringing') {
+      if (from !== gcall.initiator) { // غادر مشارك آخر: الرنين مستمر
+        if (gcall.pendingOffer)
+          gcall.pendingOffer.participants = gcall.pendingOffer.participants
+            .filter(m => m.code !== from);
+        return;
+      }
+      // ألغى البادئ قبل الرد: قد تستمر المكالمة مع الباقين
+      storeKnownGroupCall(msg, from, fromName);
+      addHistory('👥 ' + gcall.groupName, '', 'missed', 0, groupId);
+      resetGroupCall(); render(); return;
+    }
+    if (sameCall && gcall.state === 'active') {
+      dropGroupPeer(from, 'left'); return;
+    }
+    const known = knownGroupCalls[groupId];
+    if (known && known.callId === msg.callId) {
+      known.participants = known.participants.filter(m => m.code !== from);
+      known.ts = Date.now();
+      if (known.participants.length < 1) delete knownGroupCalls[groupId];
+      renderCall(); renderChatList();
+    }
+  }
+}
+function renderGroupStage() {
+  const stage = $('#groupStage');
+  if (!stage) return;
+  if (gcall.state !== 'active') { stage.hidden = true; return; }
+  stage.hidden = false;
+  $('#groupStageTitle').textContent = '👥 ' + gcall.groupName;
+  const peers = [...gcall.peers.values()];
+  const tiles = [{ code:myCode(), name:(S.name || 'أنا') + ' (أنا)',
+      stream:gcall.videoStream, status:'joined', mine:true },
+    ...peers.map(p => ({ code:p.code, name:p.name, stream:p.videoStream,
+      status:p.status, mine:false }))];
+  $('#groupGrid').innerHTML = tiles.map(t => `<div class="gtile">
+    ${t.stream ? `<video autoplay playsinline muted data-gtile="${t.code}"${t.mine && gcall.videoFacing === 'user' ? ' class="mirror"' : ''}></video>`
+      : '<div class="gavatar">👤</div>'}
+    <div class="gname">${esc(t.name)} — ${esc(P.groupMemberStatusLabel(t.status))}</div>
+  </div>`).join('');
+  for (const t of tiles) {
+    if (!t.stream) continue;
+    const v = document.querySelector('video[data-gtile="' + t.code + '"]');
+    if (v && v.srcObject !== t.stream) { v.srcObject = t.stream; v.play().catch(() => {}); }
+  }
+  $('#groupMembers').innerHTML = peers.map(p =>
+    `<div class="row"><b>${esc(p.name)}</b><span class="muted">${esc(P.groupMemberStatusLabel(p.status))}</span></div>`).join('');
+  $('#groupStageNote').textContent = P.GROUP_CALL_LIMITS_TEXT;
+  $('#groupControls').innerHTML =
+    `<button class="btn alt" id="gMuteBtn">${gcall.muted ? '🔊 إلغاء الكتم' : '🔇 كتم'}</button>`
+    + `<button class="btn alt" id="gCamBtn">${gcall.videoStream ? '📹 إيقاف الكاميرا' : '📹 تشغيل الكاميرا'}</button>`
+    + '<button class="btn alt" id="gSpeakerBtn">🔊 مكبر الصوت</button>'
+    + '<button class="btn danger" id="gLeaveBtn">📵 مغادرة</button>';
+  $('#gMuteBtn').onclick = toggleGroupMute;
+  $('#gCamBtn').onclick = toggleGroupCamera;
+  $('#gSpeakerBtn').onclick = toggleGroupSpeaker;
+  $('#gLeaveBtn').onclick = leaveGroupCall;
+}
+
 // إشعار نظام عند الخلفية/إخفاء الصفحة (آيفون: iOS 16.4+ والتطبيق
 // مثبّت على الشاشة الرئيسية وإذن ممنوح). عبر Service Worker حتى يعمل
 // الضغط عليه فيفتح التطبيق/المحادثة، وtag يمنع تكدّس المكرر.
 let swReg = null;
 function notify(title, body, opts = {}) {
   if (opts.peer && isBlocked(opts.peer)) return; // لا إشعار من محظور أبدًا
+  // «جهاتي فقط»: لا إشعار مكالمة/رسالة من غير جهة (طلب الإضافة يمر).
+  // إشعار مجموعة مقبولة يمر ولو لم يكن المُرسِل جهة (opts.group).
+  if (opts.peer && !opts.group && S.contactsOnly && !isContact(opts.peer)
+      && ['call', 'message'].includes(opts.kind)) return;
   if (document.visibilityState === 'visible') return;
   if (!('Notification' in window) || Notification.permission !== 'granted') return;
-  const data = { peer: opts.peer || '', kind: opts.kind || '' };
+  const data = { peer: opts.peer || '', group: opts.group || '', kind: opts.kind || '' };
   const options = { body, tag: opts.tag || 'ittisalna', renotify: true,
     icon:'icon-192.png', badge:'icon-192.png', data, dir:'rtl', lang:'ar' };
   if (swReg && swReg.showNotification) {
@@ -1844,17 +3007,20 @@ function notify(title, body, opts = {}) {
   } else {
     try {
       const n = new Notification(title, options);
-      n.onclick = () => { window.focus(); if (data.peer) openChat(data.peer); n.close(); };
+      n.onclick = () => { window.focus();
+        if (data.group) openGroup(data.group);
+        else if (data.peer) openChat(data.peer); n.close(); };
     } catch (_) {}
   }
 }
 
 // ---------- الواجهة ----------
-const ui = { tab:'calls', chatPeer:null, callLabel:'', callMessage:'', audioBlocked:false, videoMessage:'' };
+const ui = { tab:'calls', chatPeer:null, chatGroup:null, callLabel:'', callMessage:'', audioBlocked:false, videoMessage:'' };
 const KIND = { incoming:'📥 واردة', outgoing:'📤 صادرة', missed:'📵 فائتة', rejected:'🚫 مرفوضة', declined:'🚫 تم الرفض', busy:'📵 مشغول' };
 const fmtTime = t => new Date(t).toLocaleString('ar', { day:'numeric', month:'numeric', hour:'numeric', minute:'2-digit' });
 const unread = code => chatOf(code).filter(m => !m.mine && !m.read).length;
-const totalUnread = () => S.contacts.reduce((n,c) => n + (isBlocked(c.code) ? 0 : unread(c.code)), 0);
+const totalUnread = () => S.contacts.reduce((n,c) => n + (isBlocked(c.code) ? 0 : unread(c.code)), 0)
+  + totalGroupUnread() + S.groupInvites.length;
 
 function linkify(text) {
   return esc(text).replace(/(https?:\/\/[^\s<]+|www\.[^\s<]+)/g, u => {
@@ -1876,35 +3042,52 @@ function renderStatus() {
   $('#status').className = connected ? 'ok' : 'wait';
 }
 function renderTabs() {
-  const u = totalUnread();
+  const u = totalUnread(), req = S.addRequests.length;
   document.querySelectorAll('#tabs button').forEach(b => {
-    b.classList.toggle('active', b.dataset.tab === ui.tab && !ui.chatPeer);
+    b.classList.toggle('active', b.dataset.tab === ui.tab && !ui.chatPeer && !ui.chatGroup);
     if (b.dataset.tab === 'chat') b.innerHTML = `💬 الدردشة${u ? ` <b class="badge">${u}</b>` : ''}`;
+    if (b.dataset.tab === 'contacts')
+      b.innerHTML = `👥 الجهات${req ? ` <b class="badge">${req}</b>` : ''}`;
   });
+}
+// طلبات إضافة معلّقة (حقيقية أو محوَّلة من محاولة حجبها «جهاتي فقط»):
+// قبول يضيفه للجهات فيتواصل من جديد، وتجاهل يخفي الطلب، وحظر يمنعه.
+function addRequestsHtml() {
+  if (!S.addRequests.length) return '';
+  return `<div class="card warn"><div><b>👤 طلبات إضافة معلّقة (${S.addRequests.length})</b></div>`
+    + S.addRequests.map(r => `<div style="margin-top:8px">
+      <b>${esc(r.name)}</b>
+      <div class="muted">${esc(P.ADD_REQUEST_VIA_LABELS[r.via] || P.ADD_REQUEST_VIA_LABELS.add)} — قبولك يضيفه إلى جهاتك فيستطيع التواصل معك.</div>
+      <button class="btn small" data-accept="${r.code}">قبول</button>
+      <button class="btn small alt" data-decline="${r.code}">تجاهل</button>
+      <button class="btn small danger" data-block="${r.code}" data-name="${esc(r.name)}">🚫 حظر</button></div>`).join('')
+    + '</div>';
 }
 function renderPresence() {
   const cp = $('#callPresence');
   if (cp && call.peer) cp.textContent = presenceLabel(call.peer) || 'حالة الطرف الآخر غير معروفة';
-  if (!ui.chatPeer) { renderCalls(); renderChatList(); renderContacts(); }
+  if (!ui.chatPeer && !ui.chatGroup) { renderCalls(); renderChatList(); renderContacts(); }
+  else if (ui.chatGroup) { const el = $('#chatPresence'), g = groupById(ui.chatGroup);
+    if (el && g) el.textContent = g.members.length + ' عضو: '
+      + g.members.map(m => m.name).join('، '); }
   else { const el = $('#chatPresence');
     if (el) el.textContent = isBlocked(ui.chatPeer) ? P.BLOCKED_BADGE : presenceLabel(ui.chatPeer); } }
 function renderCalls() {
   const el = $('#callsList'); if (!el) return;
-  el.innerHTML = (S.addRequests.length ? `<div class="card warn">طلبات إضافة: ${S.addRequests.map(r =>
-    `<div>${esc(r.name)} <button class="btn small" data-accept="${r.code}">قبول</button>
-     <button class="btn small danger" data-decline="${r.code}">رفض</button>
-     <button class="btn small danger" data-block="${r.code}" data-name="${esc(r.name)}">🚫 حظر</button></div>`).join('')}</div>` : '')
+  el.innerHTML = addRequestsHtml()
     + (S.history.length ? S.history.map(h => `<div class="card">
-      <div class="row"><b class="${['missed','rejected','declined','busy'].includes(h.kind)?'red':''}">${esc(h.name)}${blockedBadge(h.code)}</b>${rowButtons(h.code, h.name)}</div>
+      <div class="row"><b class="${['missed','rejected','declined','busy'].includes(h.kind)?'red':''}">${esc(h.name)}${h.groupId ? '' : blockedBadge(h.code)}</b>${h.groupId
+        ? `<span class="rowbtns"><button class="btn small" data-group-call="${h.groupId}">📞 جماعية</button><button class="btn small alt" data-group-open="${h.groupId}">💬 فتح</button></span>`
+        : rowButtons(h.code, h.name)}</div>
       <div class="muted">${KIND[h.kind] || h.kind} • ${fmtTime(h.time)}${h.dur ? ' • المدة ' + h.dur + ' ث' : ''}</div>
-      <div class="muted presence" data-presence="${h.code}">${esc(presenceLabel(h.code))}</div></div>`).join('')
+      ${h.groupId ? '' : `<div class="muted presence" data-presence="${h.code}">${esc(presenceLabel(h.code))}</div>`}</div>`).join('')
     : '<p class="muted center">لا مكالمات بعد. أضف شخصًا بعلامة + ثم اتصل به.</p>');
 }
 function renderChatList() {
   const el = $('#chatList'); if (!el) return;
   const rows = S.contacts.map(c => ({ c, list: chatOf(c.code) }))
     .sort((a,b) => (b.list.at(-1)?.time || 0) - (a.list.at(-1)?.time || 0));
-  el.innerHTML = rows.length ? rows.map(({c, list}) => {
+  el.innerHTML = groupListHtml() + (rows.length ? rows.map(({c, list}) => {
     const last = list.at(-1), typing = presenceLabel(c.code);
     const preview = typing.includes('يكتب') || typing.includes('يسجل') ? typing
       : last ? (last.kind === 'voice' ? '🎤 رسالة صوتية'
@@ -1915,7 +3098,7 @@ function renderChatList() {
     return `<div class="card"><div class="row"><b>${esc(c.name)}${blockedBadge(c.code)}</b>${rowButtons(c.code, c.name)}</div>
       <div class="muted">${esc(preview)}</div>
       <div class="muted presence">${esc(typing)}</div></div>`;
-  }).join('') : '<p class="muted center">لا جهات بعد.</p>';
+  }).join('') : '<p class="muted center">لا جهات بعد.</p>');
 }
 // باركودي: رابط إضافة مشترك الصيغة مع أندرويد، يُولَّد محليًا ويُخزَّن مؤقتًا
 let qrCache = { key:'', svg:'' };
@@ -2097,6 +3280,28 @@ function wireFamilyCard() {
       joinFamilyGroup(name.trim() || 'مجموعة العائلة', code);
   };
 }
+// بطاقة «جهاتي فقط»: مفتاح في الجهات، يُفعَّل تلقائيًا مع الدليل،
+// وإيقافه والدليل مفعّل بتحذير صريح؛ إيقافه يعيد التواصل المفتوح.
+function contactsOnlyCardHtml() {
+  return `<div class="card">
+    <div><b>🛡️ جهاتي فقط</b></div>
+    <div class="note">${esc(P.CONTACTS_ONLY_TEXT)}
+    ${S.directoryEnabled
+      ? '<br>🌐 دليل المسجلين مفعّل، لذا يُفعَّل هذا الوضع تلقائيًا معه لحمايتك.'
+      : '<br>يُفعَّل تلقائيًا عند تشغيل دليل المسجلين، ويمكنك تفعيله بنفسك في أي وقت.'}</div>
+    <div style="margin:8px 0">
+      <button class="btn small${S.contactsOnly ? '' : ' alt'}"
+        id="contactsOnlyToggle">🛡️ جهاتي فقط: ${S.contactsOnly ? 'مفعّل ✓' : 'مطفأ'}</button>
+    </div>
+    ${S.directoryEnabled && !S.contactsOnly
+      ? '<div class="note">⚠️ الدليل مفعّل و«جهاتي فقط» مطفأ: يستطيع أي مفعّل للدليل الاتصال بك ومراسلتك مباشرة دون قبولك.</div>'
+      : ''}
+  </div>`;
+}
+function wireContactsOnlyCard() {
+  const t = $('#contactsOnlyToggle');
+  if (t) t.onclick = () => setContactsOnly(!S.contactsOnly);
+}
 // بطاقة دليل المسجلين: إظهاري اختياري مطفأ افتراضيًا مع تحذير خصوصية،
 // وتنبيه عند تسجيل شخص جديد، واقتراحات إضافة/تجاهل.
 function directoryCardHtml() {
@@ -2154,6 +3359,8 @@ function renderContacts() {
     <div class="muted">اسمك: <b>${esc(S.name)}</b> <button class="btn small alt" id="editName">تعديل</button></div>
     <div><button class="btn small alt" id="themePick">المظهر: ${{light:'☀️ فاتح',dark:'🌙 داكن',system:'📱 حسب النظام'}[S.theme]}</button>
     <button class="btn small alt" id="presenceToggle">👁 إظهار حالتي: ${S.showPresence ? 'مفعّل' : 'مخفي'}</button></div></div>`
+    + addRequestsHtml()
+    + contactsOnlyCardHtml()
     + notificationsCardHtml()
     + familyCardHtml()
     + directoryCardHtml()
@@ -2180,6 +3387,7 @@ function renderContacts() {
   $('#presenceToggle').onclick = async () => { S.showPresence = !S.showPresence; save();
     if (mqtt) { await publishPresence(); mqtt.close(); connected = false; setTimeout(connectMqtt, 300); }
     renderContacts(); };
+  wireContactsOnlyCard();
   wireNotificationsCard();
   wireFamilyCard();
   wireDirectoryCard();
@@ -2403,35 +3611,74 @@ function mediaHtml(m) {
 }
 function renderChat() {
   const view = $('#chatView');
-  if (!ui.chatPeer) { view.hidden = true; $('#tabs').hidden = false; return; }
+  if (!ui.chatPeer && !ui.chatGroup) { view.hidden = true; $('#tabs').hidden = false; return; }
   view.hidden = false; $('#tabs').hidden = true;
-  const blocked = isBlocked(ui.chatPeer);
-  $('#chatTitle').textContent = contactName(ui.chatPeer) + (blocked ? ' ' + P.BLOCKED_BADGE : '');
-  $('#chatPresence').textContent = blocked ? P.BLOCKED_BADGE : presenceLabel(ui.chatPeer);
-  $('#chatCallBtn').disabled = blocked;
+  const group = ui.chatGroup ? groupById(ui.chatGroup) : null;
+  if (ui.chatGroup && !group) { ui.chatGroup = null; view.hidden = true; $('#tabs').hidden = false; return; }
+  const blocked = !group && isBlocked(ui.chatPeer);
+  const readOnly = group ? group.removed : blocked;
+  $('#chatTitle').textContent = group
+    ? '👥 ' + group.name
+    : contactName(ui.chatPeer) + (blocked ? ' ' + P.BLOCKED_BADGE : '');
+  $('#chatPresence').textContent = group
+    ? group.members.length + ' عضو: ' + group.members.map(m => m.name).join('، ')
+      + (group.removed ? ' — أُزلت من المجموعة' : '')
+    : blocked ? P.BLOCKED_BADGE : presenceLabel(ui.chatPeer);
+  const callBtn = $('#chatCallBtn');
+  callBtn.textContent = group ? '📞 جماعية' : '📞 اتصال';
+  callBtn.disabled = readOnly;
   const bb = $('#chatBlockBtn');
-  if (bb) bb.textContent = blocked ? 'إلغاء الحظر' : '🚫 حظر';
+  if (bb) { bb.hidden = !!group;
+    bb.textContent = blocked ? 'إلغاء الحظر' : '🚫 حظر'; }
+  const gb = $('#chatGroupBtn');
+  if (gb) gb.hidden = !group;
   const banner = $('#blockedBanner');
   if (banner) banner.hidden = !blocked;
   for (const id of ['attachBtn','recBtn','chatInput','sendBtn']) {
-    const el = $('#' + id); if (el) el.disabled = blocked;
+    const el = $('#' + id); if (el) el.disabled = readOnly;
   }
-  if (blocked) $('#attachMenu').hidden = true;
-  const list = chatOf(ui.chatPeer);
-  $('#messages').innerHTML = list.map(m => `<div class="bubble ${m.mine ? 'mine' : 'theirs'}">
+  if (readOnly) $('#attachMenu').hidden = true;
+  const list = group ? groupChatOf(group.groupId) : chatOf(ui.chatPeer);
+  $('#messages').innerHTML = list
+    .filter(m => !(group && !m.mine && m.kind !== 'system' && isBlocked(m.from)))
+    .map(m => `<div class="bubble ${m.kind === 'system' ? 'system' : m.mine ? 'mine' : 'theirs'}">
+    ${group && !m.mine && m.kind !== 'system'
+      ? `<div class="sender">${esc(m.fromName || groupMemberName(group, m.from))}</div>` : ''}
     ${m.kind === 'contact' ? contactCardHtml(m)
       : m.kind === 'media' ? mediaHtml(m)
       : m.kind === 'voice'
       ? (m.status === 'receiving' ? '🎤 جارٍ استلام رسالة صوتية…'
         : `<button class="btn small alt" data-play="${m.id}">▶ تشغيل</button> 🎤 ${m.duration || ''} ث${m.mine && m.progress != null && m.status==='pending' ? ' • جارٍ الإرسال ' + m.progress + '%' : ''}`)
-      : linkify(m.body)}
-    <div class="meta">${fmtTime(m.time)} ${m.mine ? esc(P.chatStatusLabel(m)) : ''}</div>
+      : linkify(m.body || '')}
+    <div class="meta">${fmtTime(m.time)} ${m.mine ? esc(group ? P.groupStatusLabel(m) : P.chatStatusLabel(m)) : ''}</div>
     ${m.mine && m.status === 'failed'
       ? `<button class="btn small alt" data-retry="${m.id}">↻ إعادة الإرسال</button>` : ''}</div>`).join('');
   $('#messages').scrollTop = $('#messages').scrollHeight;
 }
 function renderCall() {
   const bar = $('#callBar');
+  if (gcall.state === 'ringing') {
+    bar.hidden = false;
+    bar.innerHTML = `<span>👥 مكالمة جماعية واردة — ${esc(gcall.pendingOffer?.fromName || '')} في مجموعة «${esc(gcall.groupName)}»${gcall.video ? ' 📹' : ''}</span>`
+      + '<button class="btn green" id="gAcceptBtn">✅ انضم صوتًا</button>'
+      + (gcall.video ? '<button class="btn green" id="gAcceptVideoBtn">📹 انضم بالفيديو</button>' : '')
+      + '<button class="btn danger" id="gDeclineBtn">🚫 رفض</button>';
+    $('#gAcceptBtn').onclick = () => acceptGroupCall(false);
+    const gv = $('#gAcceptVideoBtn');
+    if (gv) gv.onclick = () => acceptGroupCall(true);
+    $('#gDeclineBtn').onclick = declineGroupCall;
+    return;
+  }
+  if (call.state === 'idle' && gcall.state === 'idle') {
+    const banners = knownGroupCallsHtml();
+    if (banners) {
+      bar.hidden = false;
+      bar.innerHTML = `<div style="flex-basis:100%">${banners}</div>`
+        + (ui.callMessage ? `<span>${esc(ui.callMessage)}</span>` : '');
+      wireGroupBannerButtons(bar);
+      return;
+    }
+  }
   if (call.state === 'idle') {
     bar.hidden = !ui.callMessage; bar.innerHTML = ui.callMessage ? `<span>${esc(ui.callMessage)}</span>` : '';
     return;
@@ -2478,9 +3725,201 @@ function renderCall() {
   updateVideoStage();
 }
 function render() {
-  renderStatus(); renderTabs(); renderCalls(); renderChatList(); renderContacts(); renderChat(); renderCall();
+  renderStatus(); renderTabs(); renderCalls(); renderChatList(); renderContacts(); renderChat(); renderCall(); renderGroupStage();
   document.querySelectorAll('section[data-view]').forEach(s =>
-    s.hidden = ui.chatPeer ? true : s.dataset.view !== ui.tab);
+    s.hidden = (ui.chatPeer || ui.chatGroup) ? true : s.dataset.view !== ui.tab);
+}
+
+
+function wireGroupBannerButtons(root) {
+  root.querySelectorAll('[data-group-join]').forEach(b =>
+    b.onclick = () => joinKnownGroupCall(b.dataset.groupJoin, false));
+  root.querySelectorAll('[data-group-join-video]').forEach(b =>
+    b.onclick = () => joinKnownGroupCall(b.dataset.groupJoinVideo, true));
+  root.querySelectorAll('[data-group-join-dismiss]').forEach(b =>
+    b.onclick = () => { delete knownGroupCalls[b.dataset.groupJoinDismiss];
+      renderCall(); renderChatList(); });
+}
+// ---------- واجهة المجموعات ----------
+function openGroupModal(title, bodyHtml, buttons) {
+  $('#groupModalTitle').textContent = title;
+  $('#groupModalBody').innerHTML = bodyHtml;
+  const box = $('#groupModalBtns');
+  box.innerHTML = buttons.map((b, i) =>
+    `<button class="btn ${b.cls || ''}" data-gmodal="${i}">${esc(b.label)}</button>`).join('')
+    + '<button class="btn danger" data-gmodal="close">إلغاء</button>';
+  box.querySelectorAll('[data-gmodal]').forEach(btn => {
+    btn.onclick = () => {
+      if (btn.dataset.gmodal === 'close') { closeGroupModal(); return; }
+      buttons[Number(btn.dataset.gmodal)].fn();
+    };
+  });
+  $('#groupModal').hidden = false;
+  $('#groupModalBody input')?.focus();
+}
+function closeGroupModal() { $('#groupModal').hidden = true; }
+const checkedValues = selector =>
+  [...document.querySelectorAll(selector + ':checked')].map(el => el.value);
+function contactCheckRows(contacts, checkedCodes, name) {
+  if (!contacts.length)
+    return '<p class="muted">لا جهات متاحة. أضف جهات أولًا (المحظورون لا يظهرون).</p>';
+  return contacts.map(c => `<label class="checkrow">
+    <input type="checkbox" name="${name}" value="${c.code}"
+      ${checkedCodes.includes(c.code) ? 'checked' : ''}>
+    <span>👤 ${esc(c.name)}</span></label>`).join('');
+}
+function openCreateGroup() {
+  const contacts = S.contacts.filter(c => !isBlocked(c.code));
+  openGroupModal('👥 إنشاء مجموعة',
+    `<input type="text" id="newGroupName" placeholder="اسم المجموعة" maxlength="60">
+     <div class="note">اختر الأعضاء من جهاتك (حتى ${P.GROUP_MAX_MEMBERS - 1} عضوًا معك ${P.GROUP_MAX_MEMBERS}). ${esc(P.GROUP_LIMITS_TEXT)}</div>
+     ${contactCheckRows(contacts, [], 'newGroupMember')}`,
+    [{ label:'إنشاء المجموعة', fn:() => {
+      const name = $('#newGroupName').value.trim();
+      const codes = checkedValues('input[name=newGroupMember]');
+      if (!name) { alert('اكتب اسم المجموعة'); return; }
+      if (!codes.length) { alert('اختر عضوًا واحدًا على الأقل'); return; }
+      if (codes.length > P.GROUP_MAX_MEMBERS - 1) {
+        alert('الحد الأقصى ' + P.GROUP_MAX_MEMBERS + ' عضوًا معك'); return; }
+      const group = createChatGroup(name, codes);
+      closeGroupModal();
+      if (group) { ui.tab = 'chat'; openGroup(group.groupId); }
+    } }]);
+}
+function openAddGroupMembers(group) {
+  const contacts = S.contacts.filter(c => !isBlocked(c.code)
+    && !P.groupMember(group, c.code));
+  openGroupModal('➕ إضافة أعضاء إلى «' + group.name + '»',
+    `<div class="note">الأعضاء الآن ${group.members.length} من ${P.GROUP_MAX_MEMBERS}.</div>`
+    + contactCheckRows(contacts, [], 'addGroupMember'),
+    [{ label:'إضافة المختارين', fn:() => {
+      const codes = checkedValues('input[name=addGroupMember]');
+      if (!codes.length) { alert('اختر عضوًا واحدًا على الأقل'); return; }
+      if (group.members.length + codes.length > P.GROUP_MAX_MEMBERS) {
+        alert('الحد الأقصى ' + P.GROUP_MAX_MEMBERS + ' عضوًا'); return; }
+      closeGroupModal(); addGroupMembers(group, codes);
+    } }]);
+}
+function openGroupCallSelect(group) {
+  const members = group.members.filter(m => m.code !== myCode()
+    && !isBlocked(m.code));
+  const preselected = members.slice(0, P.GROUP_CALL_MAX_OTHERS)
+    .map(m => m.code);
+  openGroupModal('📞 مكالمة جماعية — «' + group.name + '»',
+    `<div class="note">اختر حتى ${P.GROUP_CALL_MAX_OTHERS} آخرين (المكالمة حتى ${P.GROUP_CALL_MAX} مشاركين معك)${members.length > P.GROUP_CALL_MAX_OTHERS ? ' — المجموعة أكبر من حد المكالمة' : ''}. المحظورون لا يُدعون.<br>${esc(P.GROUP_CALL_LIMITS_TEXT)}</div>`
+    + members.map(m => `<label class="checkrow">
+        <input type="checkbox" name="gcallMember" value="${m.code}"
+          ${preselected.includes(m.code) ? 'checked' : ''}>
+        <span>👤 ${esc(m.name)}</span></label>`).join('')
+    + `<label class="checkrow"><input type="checkbox" id="gcallVideo">
+        <span>📹 بدء بالفيديو (320x240، حتى ~250kbps لكل مشارك)</span></label>`,
+    [{ label:'بدء المكالمة', fn:() => {
+      const codes = checkedValues('input[name=gcallMember]');
+      if (!codes.length) { alert('اختر مشاركًا واحدًا على الأقل'); return; }
+      if (codes.length > P.GROUP_CALL_MAX_OTHERS) {
+        alert('الحد الأقصى ' + P.GROUP_CALL_MAX_OTHERS
+          + ' آخرين (6 مشاركين معك)'); return; }
+      const withVideo = $('#gcallVideo').checked;
+      closeGroupModal(); startGroupCall(group, codes, withVideo);
+    } }]);
+}
+function openGroupMembers(group) {
+  const mine = group.createdBy === myCode();
+  const rows = group.members.map(m => `<div class="row" style="margin-top:8px">
+      <b>${esc(m.name)}${m.code === myCode() ? ' (أنا)' : ''}${blockedBadge(m.code)}</b>
+      ${m.code === group.createdBy ? '<span class="muted">المنشئ</span>' : ''}
+      ${mine && m.code !== myCode()
+        ? `<button class="btn small danger" data-group-remove="${m.code}">إزالة</button>` : ''}
+    </div>`).join('');
+  const buttons = [];
+  if (mine && !group.removed) {
+    buttons.push({ label:'✏️ إعادة تسمية', cls:'alt', fn:() => {
+      const name = prompt('اسم المجموعة الجديد', group.name);
+      if (name && name.trim()) { closeGroupModal(); renameChatGroup(group, name); }
+    } });
+    buttons.push({ label:'➕ إضافة أعضاء', cls:'alt',
+      fn:() => openAddGroupMembers(group) });
+  }
+  if (!group.removed) buttons.push({ label:'👋 مغادرة المجموعة', cls:'danger',
+    fn:() => { if (confirm('مغادرة مجموعة «' + group.name
+        + '»؟ سيُعلم الأعضاء وستُحذف المحادثة عندك.')) {
+      closeGroupModal(); leaveChatGroup(group); } } });
+  buttons.push({ label:'🗑 حذف محلي', cls:'danger', fn:() => {
+    if (confirm('حذف مجموعة «' + group.name
+        + '» من جهازك فقط؟ لن يُعلم الأعضاء، وستتوقف رسائلها عندك.')) {
+      closeGroupModal(); deleteChatGroupLocal(group); } } });
+  openGroupModal('👥 أعضاء «' + group.name + '» (' + group.members.length + ')',
+    (group.removed
+      ? '<div class="note red">أُزلت من هذه المجموعة؛ المحادثة للقراءة فقط.</div>' : '')
+    + rows
+    + `<div class="note" style="margin-top:10px">${esc(P.GROUP_LIMITS_TEXT)}<br>${esc(P.GROUP_CALL_LIMITS_TEXT)}</div>`,
+    buttons);
+  document.querySelectorAll('[data-group-remove]').forEach(btn => {
+    btn.onclick = () => {
+      const name = groupMemberName(group, btn.dataset.groupRemove);
+      if (confirm('إزالة «' + name + '» من المجموعة؟ سيُعلم هو والأعضاء.')) {
+        closeGroupModal(); removeGroupMember(group, btn.dataset.groupRemove);
+      }
+    };
+  });
+}
+function groupInvitesHtml() {
+  if (!S.groupInvites.length) return '';
+  return `<div class="card warn"><div><b>👥 دعوات مجموعات معلّقة (${S.groupInvites.length})</b></div>`
+    + S.groupInvites.map(inv => `<div style="margin-top:8px">
+      <b>👥 ${esc(inv.groupName)}</b>
+      <div class="muted">دعاك ${esc(inv.fromName || 'شخص')} — الأعضاء: ${inv.members.map(m => esc(m.name)).join('، ')}. لن تنضم إلا بقبولك.</div>
+      <button class="btn small" data-group-invite-accept="${inv.groupId}">قبول والانضمام</button>
+      <button class="btn small alt" data-group-invite-decline="${inv.groupId}">تجاهل</button>
+      <button class="btn small danger" data-block="${inv.from}" data-name="${esc(inv.fromName)}">🚫 حظر</button></div>`).join('')
+    + '</div>';
+}
+function knownGroupCallsHtml() {
+  const now = Date.now();
+  for (const k of Object.values(knownGroupCalls))
+    if (now - k.ts > P.GROUP_LATE_JOIN_TTL_MS) delete knownGroupCalls[k.groupId];
+  return Object.values(knownGroupCalls)
+    .map(k => `<div class="card warn"><div class="row">
+      <b>👥 مكالمة جارية في «${esc(k.groupName)}» — انضم</b></div>
+      <div class="muted">المشاركون: ${k.participants.map(m => esc(m.name)).join('، ')}</div>
+      <button class="btn small green" data-group-join="${k.groupId}">انضم صوتًا</button>
+      ${k.video ? `<button class="btn small" data-group-join-video="${k.groupId}">انضم بالفيديو 📹</button>` : ''}
+      <button class="btn small alt" data-group-join-dismiss="${k.groupId}">تجاهل</button>
+    </div>`).join('');
+}
+function groupListHtml() {
+  const groups = [...S.groups].sort((a, b) =>
+    (groupChatOf(b.groupId).at(-1)?.time || b.ts || 0)
+    - (groupChatOf(a.groupId).at(-1)?.time || a.ts || 0));
+  return `<div class="card"><div class="row"><b>👥 المجموعات</b>
+      <button class="btn small" data-group-create="1">➕ إنشاء مجموعة</button></div>
+    <div class="note">دردشة جماعية حتى ${P.GROUP_MAX_MEMBERS} عضوًا ومكالمة جماعية حتى ${P.GROUP_CALL_MAX} مشاركين.</div></div>`
+    + groupInvitesHtml() + knownGroupCallsHtml()
+    + groups.map(g => {
+      const list = groupChatOf(g.groupId), last = list.at(-1);
+      const u = groupUnread(g.groupId);
+      const preview = last ? (last.kind === 'voice' ? '🎤 رسالة صوتية'
+        : last.kind === 'media' ? (last.mediaKind === 'photo' ? '📷 صورة'
+          : last.mediaKind === 'video' ? '🎥 مقطع فيديو'
+          : '📄 مستند: ' + (last.name || ''))
+        : (last.mine ? '' : (last.fromName || '') + ': ') + (last.body || '')) : '';
+      return `<div class="card"><div class="row"><b>👥 ${esc(g.name)}${u ? ` <b class="badge">${u}</b>` : ''}</b>
+        <span class="rowbtns">
+          <button class="btn small" data-group-call="${g.groupId}"${g.removed ? ' disabled' : ''}>📞 جماعية</button>
+          <button class="btn small alt" data-group-open="${g.groupId}">💬 فتح${u ? ` (${u})` : ''}</button>
+        </span></div>
+        <div class="muted">${g.members.length} عضو${g.removed ? ' — أُزلت منها' : ''}</div>
+        <div class="muted">${esc(preview)}</div></div>`;
+    }).join('');
+}
+function openGroup(groupId) {
+  const group = groupById(groupId);
+  if (!group) return;
+  ui.chatGroup = group.groupId; ui.chatPeer = null;
+  sendGroupReadReceipts(group.groupId); // قبل التعليم مقروءة
+  for (const m of groupChatOf(group.groupId)) m.read = true;
+  save(); render();
+  $('#chatInput').value = S.drafts['group:' + group.groupId] || '';
 }
 
 // ---------- أحداث ----------
@@ -2500,7 +3939,29 @@ document.addEventListener('click', async e => {
     famCopy = e.target.closest('[data-family-copy]'),
     famLeave = e.target.closest('[data-family-leave]'),
     dirAdd = e.target.closest('[data-directory-add]'),
-    dirDismiss = e.target.closest('[data-directory-dismiss]');
+    dirDismiss = e.target.closest('[data-directory-dismiss]'),
+    gCreate = e.target.closest('[data-group-create]'),
+    gOpen = e.target.closest('[data-group-open]'),
+    gCall = e.target.closest('[data-group-call]'),
+    gInvAcc = e.target.closest('[data-group-invite-accept]'),
+    gInvDec = e.target.closest('[data-group-invite-decline]'),
+    gJoin = e.target.closest('[data-group-join]'),
+    gJoinVideo = e.target.closest('[data-group-join-video]'),
+    gJoinDismiss = e.target.closest('[data-group-join-dismiss]');
+  if (gCreate) openCreateGroup();
+  if (gOpen) openGroup(gOpen.dataset.groupOpen);
+  if (gCall) { const g = groupById(gCall.dataset.groupCall);
+    if (g && !g.removed) openGroupCallSelect(g); }
+  if (gInvAcc) { const inv = S.groupInvites
+      .find(i => i.groupId === gInvAcc.dataset.groupInviteAccept);
+    if (inv) acceptGroupInvite(inv); }
+  if (gInvDec) { const inv = S.groupInvites
+      .find(i => i.groupId === gInvDec.dataset.groupInviteDecline);
+    if (inv) declineGroupInvite(inv); }
+  if (gJoin) joinKnownGroupCall(gJoin.dataset.groupJoin, false);
+  if (gJoinVideo) joinKnownGroupCall(gJoinVideo.dataset.groupJoinVideo, true);
+  if (gJoinDismiss) { delete knownGroupCalls[gJoinDismiss.dataset.groupJoinDismiss];
+    renderCall(); renderChatList(); }
   if (dirAdd) addDirectorySuggestion(dirAdd.dataset.name, dirAdd.dataset.directoryAdd);
   if (dirDismiss) dismissDirectorySuggestion(dirDismiss.dataset.directoryDismiss);
   if (famAdd) addFamilySuggestion(famAdd.dataset.name, famAdd.dataset.familyAdd);
@@ -2541,19 +4002,26 @@ document.addEventListener('click', async e => {
     sendAddRequest(addCard.dataset.addcard); render(); }
   if (pick && pendingCard) { const { cardName, cardCode } = pendingCard; closePicker();
     sendContactCard(pick.dataset.pick, cardName, cardCode); openChat(pick.dataset.pick); }
-  if (retry && ui.chatPeer) { // إعادة نشر بنفس msgId/الموضوع فلا تتكرر عند الطرف
-    const m = chatOf(ui.chatPeer).find(x => x.id === retry.dataset.retry);
-    if (m && m.status === 'failed') { m.status = 'pending'; save(); renderChat(); publishChatMessage(m); } }
-  if (mediaCancel && ui.chatPeer) {
-    const m = chatOf(ui.chatPeer).find(x => x.id === mediaCancel.dataset.mediaCancel);
+  const currentList = ui.chatGroup ? groupChatOf(ui.chatGroup)
+    : ui.chatPeer ? chatOf(ui.chatPeer) : [];
+  if (retry && (ui.chatPeer || ui.chatGroup)) { // إعادة نشر بنفس msgId فلا تتكرر
+    const m = currentList.find(x => x.id === retry.dataset.retry);
+    if (m && m.status === 'failed') { m.status = 'pending'; save(); renderChat();
+      if (ui.chatGroup) publishGroupMessage(m); else publishChatMessage(m); } }
+  if (mediaCancel && (ui.chatPeer || ui.chatGroup)) {
+    const m = currentList.find(x => x.id === mediaCancel.dataset.mediaCancel);
     if (m && m.status === 'pending') { mediaCancels.add(m.id);
-      if (!publishing.has(m.id)) { m.status = 'cancelled'; m.progress = null;
-        save(); renderChat(); clearMediaChunks(m.peer, m); } }
+      if (!publishing.has(m.id) && !publishing.has('g:' + m.groupId + ':' + m.id)) {
+        m.status = 'cancelled'; m.progress = null; save(); renderChat();
+        if (ui.chatGroup) { for (const to of (m.recipients || []))
+            for (let i = 0; i < (m.chunks || 0); i++)
+              P.mediaTopicFor(to, m.mediaId, i).then(clearRetained); }
+        else clearMediaChunks(m.peer, m); } }
   }
-  if ((mediaOpen || mediaDl) && ui.chatPeer) {
+  if ((mediaOpen || mediaDl) && (ui.chatPeer || ui.chatGroup)) {
     const id = (mediaOpen || mediaDl).dataset.mediaOpen
       || (mediaOpen || mediaDl).dataset.mediaDownload;
-    const m = chatOf(ui.chatPeer).find(x => x.id === id);
+    const m = currentList.find(x => x.id === id);
     if (m) {
       const url = await ensureMediaUrl(m);
       if (!url) { alert('الملف لم يكتمل استلامه بعد'); }
@@ -2571,22 +4039,33 @@ document.addEventListener('click', async e => {
   if (e.target.id === 'mediaViewer' || e.target.id === 'mediaViewerClose')
     $('#mediaViewer').hidden = true;
   if (e.target.id === 'pickerClose' || e.target.id === 'picker') closePicker();
+  if (e.target.id === 'groupModal') closeGroupModal();
 });
 function openChat(code) {
-  ui.chatPeer = P.normalizeCode(code);
+  ui.chatPeer = P.normalizeCode(code); ui.chatGroup = null;
   for (const m of chatOf(code)) m.read = true;
   save(); sendReadReceipt(code); render();
   $('#chatInput').value = S.drafts[code] || '';
 }
-$('#backBtn').onclick = () => { sendTypingStop(ui.chatPeer); ui.chatPeer = null; render(); };
-$('#chatCallBtn').onclick = () => startCall(ui.chatPeer, contactName(ui.chatPeer));
+$('#backBtn').onclick = () => { if (ui.chatPeer) sendTypingStop(ui.chatPeer);
+  ui.chatPeer = null; ui.chatGroup = null; render(); };
+$('#chatCallBtn').onclick = () => {
+  if (ui.chatGroup) { const g = groupById(ui.chatGroup);
+    if (g && !g.removed) openGroupCallSelect(g); }
+  else startCall(ui.chatPeer, contactName(ui.chatPeer));
+};
+const chatGroupBtn = $('#chatGroupBtn');
+if (chatGroupBtn) chatGroupBtn.onclick = () => {
+  const g = ui.chatGroup && groupById(ui.chatGroup);
+  if (g) openGroupMembers(g);
+};
 const chatBlockBtn = $('#chatBlockBtn');
 if (chatBlockBtn) chatBlockBtn.onclick = () =>
   ui.chatPeer && confirmToggleBlock(ui.chatPeer, contactName(ui.chatPeer));
 const bannerUnblock = $('#blockedUnblockBtn');
 if (bannerUnblock) bannerUnblock.onclick = () =>
   ui.chatPeer && confirmToggleBlock(ui.chatPeer, contactName(ui.chatPeer));
-document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { ui.tab = b.dataset.tab; ui.chatPeer = null; render(); });
+document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { ui.tab = b.dataset.tab; ui.chatPeer = null; ui.chatGroup = null; render(); });
 $('#themeBtn').onclick = () => { S.theme = S.theme === 'dark' ? 'light' : 'dark'; save(); applyTheme(); renderContacts(); };
 $('#addBtn').onclick = () => {
   const name = prompt('اسم الشخص'); if (!name) return;
@@ -2601,7 +4080,14 @@ $('#mediaInput').addEventListener('change', e => {
 $('#docInput').addEventListener('change', e => {
   attachFile(e.target.files[0], true); e.target.value = ''; });
 $('#sendBtn').onclick = () => {
-  const v = $('#chatInput').value.trim(); if (!v || !ui.chatPeer || isBlocked(ui.chatPeer)) return;
+  const v = $('#chatInput').value.trim(); if (!v) return;
+  if (ui.chatGroup) {
+    const g = groupById(ui.chatGroup);
+    if (!g || g.removed) return;
+    $('#chatInput').value = ''; delete S.drafts['group:' + g.groupId]; save();
+    sendGroupText(g, v); return;
+  }
+  if (!ui.chatPeer || isBlocked(ui.chatPeer)) return;
   $('#chatInput').value = ''; delete S.drafts[ui.chatPeer]; save();
   sendTypingStop(ui.chatPeer); sendText(ui.chatPeer, v);
 };
@@ -2625,8 +4111,9 @@ document.addEventListener('keydown', e => {
     ? els[(i + 1) % els.length] : els[(i - 1 + els.length) % els.length];
   e.preventDefault(); next.focus();
 });
-document.addEventListener('keydown', e => { if (e.key === 'Escape') { closePicker(); stopScan(); } });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') { closePicker(); closeGroupModal(); stopScan(); } });
 $('#chatInput').addEventListener('input', e => {
+  if (ui.chatGroup) { S.drafts['group:' + ui.chatGroup] = e.target.value; save(); return; }
   if (!ui.chatPeer) return;
   S.drafts[ui.chatPeer] = e.target.value; save();
   if (e.target.value) sendTyping(ui.chatPeer, 'typing');
@@ -2636,6 +4123,8 @@ $('#chatInput').addEventListener('input', e => {
 let recorder = null, recChunks = [], recStart = 0;
 $('#recBtn').onclick = async () => {
   if (ui.chatPeer && isBlocked(ui.chatPeer)) return;
+  if (ui.chatGroup && (groupById(ui.chatGroup) || {}).removed) return;
+  if (!ui.chatPeer && !ui.chatGroup) return;
   if (recorder && recorder.state === 'recording') { recorder.stop(); return; }
   try {
     const stream = await getMic();
@@ -2646,13 +4135,18 @@ $('#recBtn').onclick = async () => {
     recorder.ondataavailable = e => e.data.size && recChunks.push(e.data);
     recorder.onstop = async () => {
       stream.getTracks().forEach(t => t.stop());
-      $('#recBtn').textContent = '🎤'; sendTypingStop(ui.chatPeer);
+      $('#recBtn').textContent = '🎤';
+      if (ui.chatPeer) sendTypingStop(ui.chatPeer);
       const blob = new Blob(recChunks, { type: recorder.mimeType || 'audio/mp4' });
       const dur = Math.max(1, Math.round((Date.now() - recStart) / 1000));
-      if (confirm(`إرسال الرسالة الصوتية (${dur} ثانية)؟`)) sendVoice(ui.chatPeer, blob, dur);
+      if (confirm(`إرسال الرسالة الصوتية (${dur} ثانية)؟`)) {
+        if (ui.chatGroup) { const g = groupById(ui.chatGroup);
+          if (g && !g.removed) sendGroupVoice(g, blob, dur); }
+        else sendVoice(ui.chatPeer, blob, dur);
+      }
     };
     recorder.start(); $('#recBtn').textContent = '⏹ إيقاف';
-    sendTyping(ui.chatPeer, 'recording');
+    if (ui.chatPeer) sendTyping(ui.chatPeer, 'recording');
     setTimeout(() => { if (recorder?.state === 'recording') recorder.stop(); }, 120000);
   } catch (e) { alert('تعذّر فتح الميكروفون: اسمح بالميكروفون من إعدادات سفاري'); }
 };
@@ -2686,7 +4180,8 @@ if ('serviceWorker' in navigator) {
   // ضغط إشعار النظام: Service Worker يركّز النافذة ويرسل هنا لفتح المحادثة
   navigator.serviceWorker.addEventListener('message', e => {
     const d = e.data || {};
-    if (d.type === 'open-notification' && d.peer && S.name) openChat(d.peer);
+    if (d.type === 'open-notification' && d.group && S.name) openGroup(d.group);
+    else if (d.type === 'open-notification' && d.peer && S.name) openChat(d.peer);
     else if (d.type === 'open-notification') render();
     else if (d.type === 'push-subscription-changed') refreshPushSubscription();
   });
@@ -2701,3 +4196,12 @@ function processChatHash() {
 }
 window.addEventListener('hashchange', processChatHash);
 processChatHash();
+// فتح من إشعار مجموعة #group=<groupId>
+function processGroupHash() {
+  const m = /^#group=([0-9a-f-]{36})/i.exec(location.hash || '');
+  if (!m || !S.name) return;
+  history.replaceState(null, '', location.pathname + location.search);
+  openGroup(m[1].toLowerCase());
+}
+window.addEventListener('hashchange', processGroupHash);
+processGroupHash();

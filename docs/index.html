@@ -114,6 +114,37 @@ background:var(--bg);color:var(--text)}
 #scanner[hidden]{display:none}
 #scanner .card{max-width:440px;width:100%;text-align:center;max-height:calc(var(--vvh) - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 40px);overflow-y:auto}
 #scanVideo{width:100%;border-radius:14px;background:#000;aspect-ratio:1;object-fit:cover}
+
+/* المجموعات: رسائل نظام، اختيار أعضاء، وشبكة فيديو المكالمة الجماعية */
+.bubble.system{align-self:center;background:var(--card);border:1px solid var(--border);
+color:var(--muted);font-size:14px;text-align:center;max-width:92%}
+.bubble .sender{font-size:13px;font-weight:bold;color:var(--teal);margin-bottom:2px}
+html[data-theme=dark] .bubble .sender{color:#4db6ac}
+#groupModal{position:fixed;top:var(--vvtop);left:0;right:0;height:100vh;height:-webkit-fill-available;height:100dvh;height:var(--vvh);background:rgba(0,0,0,.45);z-index:17;display:flex;align-items:center;justify-content:center;padding:calc(20px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left))}
+#groupModal[hidden]{display:none}
+#groupModal .card{max-width:460px;width:100%;max-height:calc(var(--vvh) - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 40px);overflow-y:auto;-webkit-overflow-scrolling:touch}
+#groupModal input[type=text]{width:100%;font-size:17px;padding:11px;border-radius:12px;border:1px solid var(--border);background:var(--bg);color:var(--text);margin:8px 0}
+.checkrow{display:flex;align-items:center;gap:10px;padding:12px;border:1px solid var(--border);border-radius:12px;margin-bottom:8px;font-size:17px;cursor:pointer}
+.checkrow input{width:22px;height:22px;flex:none}
+.checkrow span{flex:1;min-width:0;overflow-wrap:anywhere}
+#groupStage{position:fixed;top:var(--vvtop);left:0;right:0;height:100vh;height:-webkit-fill-available;height:100dvh;height:var(--vvh);
+background:var(--bg);z-index:10;display:flex;flex-direction:column;
+padding:calc(10px + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) calc(12px + env(safe-area-inset-left))}
+#groupStage[hidden]{display:none}
+#groupStage h2{margin:4px 0;text-align:center;color:var(--teal);overflow-wrap:anywhere}
+html[data-theme=dark] #groupStage h2{color:#4db6ac}
+#groupGrid{flex:1;min-height:0;overflow-y:auto;display:grid;gap:10px;align-content:start;
+grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
+.gtile{background:#000;border-radius:16px;overflow:hidden;position:relative;aspect-ratio:4/3;
+display:flex;align-items:center;justify-content:center;color:#fff}
+.gtile video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.gtile video.mirror{transform:scaleX(-1)}
+.gtile .gname{position:absolute;bottom:0;right:0;left:0;padding:6px 10px;font-size:14px;
+background:rgba(0,0,0,.55);color:#fff;overflow-wrap:anywhere;z-index:2}
+.gtile .gavatar{font-size:44px}
+#groupMembers{flex:none;max-height:32%;overflow-y:auto;margin:8px 0}
+#groupControls{flex:none;display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
+#groupControls .btn{flex:1;min-width:110px}
 /* تركيز واضح للوحة المفاتيح وريموت TV box */
 :focus{outline:none}
 :focus-visible{outline:3px solid var(--teal2);outline-offset:2px;border-radius:10px}
@@ -170,6 +201,7 @@ button{min-height:44px}
   <div class="chathead">
     <button class="btn alt" id="backBtn">رجوع</button>
     <div class="who"><b id="chatTitle"></b><div class="muted" id="chatPresence"></div></div>
+    <button class="btn alt" id="chatGroupBtn" hidden>👥 الأعضاء</button>
     <button class="btn danger" id="chatBlockBtn">🚫 حظر</button>
     <button class="btn" id="chatCallBtn">📞 اتصال</button>
   </div>
@@ -200,6 +232,24 @@ button{min-height:44px}
   <button data-tab="chat">💬 الدردشة</button>
   <button data-tab="contacts">👥 الجهات</button>
 </nav>
+
+
+<div id="groupStage" hidden>
+  <h2 id="groupStageTitle">👥 مكالمة جماعية</h2>
+  <div id="groupGrid"></div>
+  <div id="groupMembers"></div>
+  <div class="note center" id="groupStageNote"></div>
+  <div id="groupControls"></div>
+</div>
+<div id="groupAudios" hidden></div>
+
+<div id="groupModal" hidden>
+  <div class="card">
+    <h2 id="groupModalTitle">👥 مجموعة</h2>
+    <div id="groupModalBody"></div>
+    <div class="row" id="groupModalBtns"></div>
+  </div>
+</div>
 
 <div id="picker" hidden>
   <div class="card">

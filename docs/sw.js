@@ -5,7 +5,7 @@
 // endpoint خدمة الدفع، فيصل حدث push هنا حتى و«اتصالنا» مغلق، ونعرض
 // إشعارًا عامًا باسم «اتصالنا» (لا اسم مرسل ولا محتوى). إن حجب CORS
 // الإرسال المباشر من متصفح المُرسِل يبقى ntfy احتياطيًا من الصفحة.
-const CACHE = 'ittisalna-v15';
+const CACHE = 'ittisalna-v17';
 const FILES = ['./','index.html','app.js','protocol.js','mqtt.js','qrcode.js','jsqr.js','manifest.webmanifest','icon-192.png','icon-512.png','apple-touch-icon.png'];
 self.addEventListener('install', e => e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting())));
 self.addEventListener('activate', e => e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())));
@@ -50,12 +50,13 @@ self.addEventListener('notificationclick', e => {
     for (const c of clients) {
       if ('focus' in c) {
         await c.focus();
-        c.postMessage({ type:'open-notification', peer:d.peer || '', kind:d.kind || '' });
+        c.postMessage({ type:'open-notification', peer:d.peer || '', group:d.group || '', kind:d.kind || '' });
         return;
       }
     }
     // لا نافذة مفتوحة: افتح التطبيق على محادثة الطرف إن عُرف
-    const url = d.peer ? './#chat=' + encodeURIComponent(d.peer) : './';
+    const url = d.group ? './#group=' + encodeURIComponent(d.group)
+      : d.peer ? './#chat=' + encodeURIComponent(d.peer) : './';
     if (self.clients.openWindow) await self.clients.openWindow(url);
   })());
 });
