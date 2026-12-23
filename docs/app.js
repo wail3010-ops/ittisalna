@@ -23,7 +23,7 @@ let S = JSON.parse(localStorage.getItem(LS) || 'null') || {
   directoryDismissed:[], directoryKnown:{ codes:[], initialDone:false },
   directoryAlerts:[], directoryPendingClear:false, contactsOnly:false,
   groups:[], groupChats:{}, groupInvites:[], groupHandled:{}, groupOutbox:[],
-  pendingRejects:[], games:{}, gameScores:{}
+  pendingRejects:[], games:{}, gameScores:{}, gameSound:true
 };
 const save = () => localStorage.setItem(LS, JSON.stringify(S));
 if (!S.code) { S.code = P.generateCode(); save(); }
@@ -32,6 +32,7 @@ if (!S.code) { S.code = P.generateCode(); save(); }
 if (!P.isValidNtfyTopic(S.ntfyTopic)) { S.ntfyTopic = P.generateNtfyTopic(); save(); }
 // اشتراك Web Push الخاص بي (إن فعّلته) — يُشارك مع الجهات داخل الحضور المشفر
 S.pushSub = P.normalizePushSub(S.pushSub);
+if (typeof S.gameSound !== 'boolean') S.gameSound = true; // أصوات الألعاب التعبيرية
 const myCode = () => P.normalizeCode(S.code);
 // الحظر محلي فقط (localStorage): قائمة [{code,name,ts}] لا تُرسل لأحد
 S.blocked = P.normalizeBlockedList(S.blocked, myCode());
@@ -4695,6 +4696,7 @@ function doGameMove(game, move, action = 'move') {
     game.status = res.state.status === 'finished' ? 'finished' : 'playing';
     recordGameScore(game); save();
     publishGameState(game, action, canonMove);
+    playGameSound('move');
     render();
     return true;
   }
@@ -4727,6 +4729,7 @@ function hostApplyMove(game, actor, move, action = 'move') {
   game.status = res.state.status === 'finished' ? 'finished' : 'playing';
   recordGameScore(game); save();
   publishGameState(game);
+  if (actor === myCode()) playGameSound('move');
   render();
   return true;
 }
@@ -4974,6 +4977,112 @@ function rpsMaybeReveal(game) {
   doGameMove(game, { choice: r.myChoice, salt: r.mySalt,
     round: r.round }, 'reveal');
 }
+
+// ---------- أصوات الألعاب التعبيرية (WebAudio، بلا ملفات) ----------
+// تُفتح بلمسة المستخدم (unlockAudio على pointerdown) كما يطلب سفاري؛
+// مفتاح 🔊/🔇 محفوظ في S.gameSound. نغمات قصيرة مولّدة محليًا.
+const GAME_TONES = {
+  move:    [[520, 0, .07, 'sine']],
+  correct: [[660, 0, .12, 'sine'], [880, .1, .16, 'sine']],
+  wrong:   [[220, 0, .16, 'sawtooth'], [165, .12, .2, 'sawtooth']],
+  win:     [[523, 0, .14, 'triangle'], [659, .13, .14, 'triangle'],
+            [784, .26, .14, 'triangle'], [1047, .39, .3, 'triangle']],
+  lose:    [[392, 0, .18, 'triangle'], [330, .16, .18, 'triangle'],
+            [262, .32, .32, 'triangle']],
+  tick:    [[1047, 0, .05, 'square']],
+};
+function playGameSound(name) {
+  if (S.gameSound === false || !GAME_TONES[name]) return;
+  try {
+    audioCtx = audioCtx
+      || new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    if (audioCtx.state !== 'running') return; // قبل أول لمسة: صمت
+    const t0 = audioCtx.currentTime;
+    for (const [freq, at, dur, type] of GAME_TONES[name]) {
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.type = type; o.frequency.value = freq;
+      g.gain.setValueAtTime(0.0001, t0 + at);
+      g.gain.exponentialRampToValueAtTime(0.14, t0 + at + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + at + dur);
+      o.connect(g).connect(audioCtx.destination);
+      o.start(t0 + at); o.stop(t0 + at + dur + 0.02);
+    }
+  } catch (_) {}
+}
+function gameSoundBtnHtml() {
+  const on = S.gameSound !== false;
+  return `<button class="btn small alt" data-game-sound-toggle="1"
+    aria-label="${on ? 'كتم أصوات الألعاب' : 'تشغيل أصوات الألعاب'}"
+    title="أصوات الألعاب">${on ? '🔊' : '🔇'}</button>`;
+}
+function syncGameSoundBtn() {
+  const b = $('#gameSoundBtn'); if (!b) return;
+  const on = S.gameSound !== false;
+  b.textContent = on ? '🔊' : '🔇';
+  b.setAttribute('aria-label', on ? 'كتم أصوات الألعاب' : 'تشغيل أصوات الألعاب');
+}
+// صوت عند تغيّر حالة اللعبة المفتوحة (محلي أو وارد): توقيع يمنع التكرار
+// عند إعادة الرسم، فلا يرنّ الصوت إلا مرة لكل حدث.
+const gameSoundSeen = {};
+function maybeGameOutcomeSound(game) {
+  const st = game && game.state; if (!st) return;
+  const me = myCode(); let sig = null, sound = null;
+  if (st.status === 'finished') {
+    const iWon = game.kind === 'huroof' && st.winnerTeam
+      ? (st.teams || {})[me] === st.winnerTeam : st.winner === me;
+    sig = 'fin:' + (st.winnerTeam || st.winner || '');
+    sound = st.winner === 'draw' ? 'correct' : iWon ? 'win' : 'lose';
+  } else if (game.kind === 'quiz' && st.phase === 'reveal' && st.reveal) {
+    sig = 'quiz:' + st.qIndex;
+    sound = (st.reveal.gained[me] || 0) > 0 ? 'correct' : 'wrong';
+  } else if (game.kind === 'huroof' && st.lastResult
+      && st.phase === 'pick') {
+    const lr = st.lastResult;
+    sig = 'huroof:' + lr.letter + ':' + (st.owner || []).join('');
+    const myTeam = (st.teams || {})[me];
+    sound = lr.correct && lr.team === myTeam ? 'correct'
+      : lr.correct ? 'wrong' : lr.team === myTeam ? 'wrong' : 'correct';
+  }
+  if (!sig || gameSoundSeen[game.id] === sig) return;
+  const first = !(game.id in gameSoundSeen);
+  gameSoundSeen[game.id] = sig;
+  if (!first) playGameSound(sound); // فتح لعبة منتهية قديمة: بلا صوت
+}
+// عدّاد تنازلي في مكانه: يحدّث نص عنصر العدّاد فقط دون إعادة رسم
+// الشاشة (كانت تهتز كل نصف ثانية)، مع تكة في آخر 5 ثوانٍ.
+const countdownTicked = {};
+function countdownHtml(deadline, fmt = 'secs') {
+  const secs = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+  const label = fmt === 'mmss'
+    ? Math.floor(secs / 60) + ':' + String(secs % 60).padStart(2, '0')
+    : secs + ' ثانية';
+  return `<span class="game-countdown${secs <= 5 ? ' urgent' : ''}"
+    data-deadline="${deadline}" data-fmt="${fmt}">⏱ ${label}</span>`;
+}
+function updateGameCountdowns() {
+  const els = document.querySelectorAll('.game-countdown[data-deadline]');
+  for (const el of els) {
+    const deadline = Number(el.dataset.deadline) || 0;
+    const secs = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    const label = el.dataset.fmt === 'mmss'
+      ? '⏱ ' + Math.floor(secs / 60) + ':'
+        + String(secs % 60).padStart(2, '0')
+      : '⏱ ' + secs + ' ثانية';
+    if (el.textContent !== label) el.textContent = label; // النص فقط
+    el.classList.toggle('urgent', secs <= 5);
+    if (secs >= 1 && secs <= 5
+        && countdownTicked[deadline] !== secs) {
+      countdownTicked[deadline] = secs;
+      playGameSound('tick');
+    }
+    // عند الصفر: رسم واحد أخير (إظهار زر إنهاء/انتهاء الوقت)
+    if (secs === 0 && countdownTicked[deadline] !== 0) {
+      countdownTicked[deadline] = 0;
+      setTimeout(() => { try { renderGameView(); } catch (_) {} }, 60);
+    }
+  }
+}
 // مؤقتات: مسابقات (كشف إجابتي/كشف المضيف/التالي)، قلب ذاكرة، عدّاد
 setInterval(() => {
   const now = Date.now();
@@ -5000,10 +5109,7 @@ setInterval(() => {
         && (st.turn === myCode() || game.host === myCode()))
       doGameMove(game, { flipBack:true });
   }
-  const open = ui.gameId && S.games[ui.gameId];
-  if (open && (open.kind === 'quiz' || open.kind === 'huroof')
-      && open.state && open.state.phase === 'question')
-    renderGameView(); // عدّاد تنازلي حي
+  updateGameCountdowns(); // عدّاد حي في مكانه بلا إعادة رسم/اهتزاز
 }, 500);
 
 function gameStatusText(game) {
@@ -5037,6 +5143,10 @@ function gameStatusText(game) {
 }
 function renderGames() {
   const el = $('#gamesList'); if (!el) return;
+  const soundCard = `<div class="card"><div class="row">
+    <b>🔊 أصوات الألعاب</b>${gameSoundBtnHtml()}</div>
+    <div class="muted">أصوات تعبيرية عند الحركة والإجابة والفوز
+    والخسارة وآخر 5 ثوانٍ من العدّاد.</div></div>`;
   const kinds = G.GAME_KIND_LIST.map(kind => {
     const m = G.GAME_KINDS[kind], rec = S.gameScores[kind];
     return `<div class="card"><div class="row"><b>${m.icon} ${m.label}</b>
@@ -5072,7 +5182,7 @@ function renderGames() {
       <div class="muted">${game.players.map(p => esc(gameName(game, p.code))).join('، ')}</div>
       <div class="muted">${esc(gameStatusText(game))}</div></div>`;
   }).join('');
-  el.innerHTML = (active
+  el.innerHTML = soundCard + (active
       ? '<h3>ألعابي النشطة والدعوات</h3>' + active : '')
     + '<h3>اختر لعبة وادعُ جهاتك أو مجموعتك</h3>' + kinds
     + `<div class="card note">${esc(P.GAME_LIMITS_TEXT)}</div>`;
@@ -5301,6 +5411,8 @@ function renderGameViewInner() {
   if (game.kind === 'okey') html += OKEY_RULES_HTML;
   if (game.kind === 'huroof') html += HUROOF_RULES_HTML;
   body.innerHTML = html;
+  syncGameSoundBtn();
+  maybeGameOutcomeSound(game);
   wireOkeyDrag(game);
   bindDrawCanvas(game);
 }
@@ -5425,10 +5537,9 @@ function quizHtml(game) {
   const order = G.quizChoiceOrder(st.seed, q);
   const myAns = game.quizMyAnswer && game.quizMyAnswer.qIndex === st.qIndex
     ? game.quizMyAnswer.choice : null;
-  const secs = Math.max(0, Math.ceil((st.deadline - Date.now()) / 1000));
   let head = `<p class="center">السؤال ${st.qIndex + 1}/${st.questionIds.length}
     • ${esc(G.QUIZ_CATEGORIES[q.cat] || '')}
-    ${st.phase === 'question' ? '• ⏱ ' + secs + ' ثانية' : ''}</p>
+    ${st.phase === 'question' ? '• ' + countdownHtml(st.deadline) : ''}</p>
     <div class="card"><b style="font-size:20px">${esc(q.q)}</b></div>
     <p class="muted center">أجاب: ${st.answered.map(c =>
       esc(gameName(game, c))).join('، ') || 'لا أحد بعد'}</p>`;
@@ -5490,11 +5601,9 @@ function huroofHtml(game) {
   }
   if (st.phase === 'question' && st.question) {
     const q = st.question;
-    const secs = Math.max(0,
-      Math.ceil((q.deadlineTs - Date.now()) / 1000));
     html += `<div class="card"><p class="center">حرف
         <b style="font-size:26px">«${esc(q.letter)}»</b>
-        • ⏱ ${secs} ثانية</p>
+        • ${countdownHtml(q.deadlineTs)}</p>
       <b style="font-size:20px">${esc(q.text)}</b></div>`
       + q.choices.map((choice, i) =>
         `<button class="btn alt quizopt" data-gmove="huroofanswer"
@@ -5733,6 +5842,13 @@ document.addEventListener('click', e => {
   if (tile && open && open.kind === 'okey') {
     okeyTapTile(open, tile.dataset.okeyTile); return;
   }
+  const sndBtn = e.target.closest('[data-game-sound-toggle]');
+  if (sndBtn) {
+    S.gameSound = S.gameSound === false; save();
+    unlockAudio(); syncGameSoundBtn(); renderGames();
+    if (S.gameSound) playGameSound('correct');
+    return;
+  }
   const btn = e.target.closest('[data-game-new],[data-game-peer],'
     + '[data-game-group],[data-game-open],[data-game-accept],'
     + '[data-game-decline],[data-game-start],[data-game-rematch],'
@@ -5952,6 +6068,13 @@ document.addEventListener('click', e => {
   }
 });
 $('#gameBackBtn').onclick = () => { ui.gameId = null; ui.tab = 'games'; render(); };
+const _gsb = $('#gameSoundBtn');
+if (_gsb) _gsb.onclick = () => {
+  S.gameSound = S.gameSound === false; save();
+  unlockAudio(); syncGameSoundBtn();
+  if (S.gameSound) playGameSound('correct');
+};
+syncGameSoundBtn();
 $('#gameQuitBtn').onclick = () => {
   const game = ui.gameId && S.games[ui.gameId];
   if (!game) return;
@@ -6031,7 +6154,7 @@ function newGameHtml(game) {
     case 'race2048': {
       const secs = Math.max(0, Math.ceil((st.deadline - Date.now()) / 1000));
       const myGrid = st.grids[me] || Array(16).fill(0);
-      return `<p class="center">⏱ ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}
+      return `<p class="center">${countdownHtml(st.deadline, 'mmss')}
         • نقاطك ${st.scores[me] || 0}</p>`
         + gridHtml(4, myGrid.map(v =>
           `<button disabled>${v || ''}</button>`).join(''), 'grid2048')
@@ -6133,7 +6256,6 @@ function newGameHtml(game) {
     }
     case 'drawguess': {
       const isDrawer = st.drawerCode === me;
-      const secs = Math.max(0, Math.ceil((st.deadline - Date.now()) / 1000));
       const svg = `<svg viewBox="0 0 1000 1000" class="drawsvg"
         style="width:100%;max-width:420px;aspect-ratio:1;background:var(--card);border:2px solid var(--border);border-radius:14px">
         ${st.strokes.map(s => `<polyline fill="none"
@@ -6144,7 +6266,7 @@ function newGameHtml(game) {
       return `<p class="center">${isDrawer
           ? '🎨 ارسم: <b>' + esc(game.private?.word || '') + '</b>'
           : 'خمّن ما يرسمه المضيف (' + st.wordLength + ' حروف)'}
-        • ⏱ ${secs} ثانية</p>`
+        • ${countdownHtml(st.deadline)}</p>`
         + `<div class="center">${svg}</div>`
         + (isDrawer && st.status === 'playing'
           ? `<canvas id="drawCanvas" width="420" height="420"

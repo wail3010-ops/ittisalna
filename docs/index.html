@@ -254,6 +254,8 @@ html[data-theme=dark] .gamegrid button.win{background:#1b5e20}
 .scoreboard .chip.huroofteam2{border:2px solid #c62828}
 details.rules{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:12px;margin:12px 0;line-height:2}
 details.rules summary{font-weight:bold;cursor:pointer;font-size:17px}
+.game-countdown{display:inline-block;min-width:10ch;text-align:center;font-variant-numeric:tabular-nums;font-weight:700}
+.game-countdown.urgent{color:#e65100}
 </style>
 </head>
 <body>
@@ -334,6 +336,7 @@ details.rules summary{font-weight:bold;cursor:pointer;font-size:17px}
   <div class="chathead">
     <button class="btn alt" id="gameBackBtn">رجوع</button>
     <div class="who"><b id="gameTitle">🎮 لعبة</b><div class="muted" id="gameSub"></div></div>
+    <button class="btn alt" id="gameSoundBtn" aria-label="كتم أصوات الألعاب" title="أصوات الألعاب">🔊</button>
     <button class="btn danger" id="gameQuitBtn">إنهاء اللعبة</button>
   </div>
   <div id="gameBody"></div>
