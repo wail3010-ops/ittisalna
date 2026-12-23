@@ -3,6 +3,7 @@
 // دردشة نصية/صوتية محفوظة retained، حضور/يكتب، وضع داكن.
 import * as P from './protocol.js';
 import { MqttWsClient } from './mqtt.js';
+import qrcode from './qrcode.js'; // مولّد QR محلي (MIT) — بلا أي CDN خارجي
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -682,12 +683,28 @@ function renderChatList() {
       <div class="muted presence">${esc(typing)}</div></div>`;
   }).join('') : '<p class="muted center">لا جهات بعد.</p>';
 }
+// باركودي: رابط إضافة مشترك الصيغة مع أندرويد، يُولَّد محليًا ويُخزَّن مؤقتًا
+let qrCache = { key:'', svg:'' };
+function myQrSvg() {
+  const link = P.buildAddLink(myCode(), S.name);
+  if (qrCache.key !== link) {
+    try {
+      const qr = qrcode(0, 'M'); qr.addData(link); qr.make();
+      qrCache = { key:link, svg: qr.createSvgTag({ cellSize:6, margin:24, scalable:true,
+        alt:'باركود إضافة ' + (S.name || '') + ' في اتصالنا' }) };
+    } catch (_) { qrCache = { key:link, svg:'' }; }
+  }
+  return qrCache.svg;
+}
 function renderContacts() {
   const el = $('#contactsList'); if (!el) return;
-  el.innerHTML = `<div class="card center"><div class="muted">رمز الدعوة الخاص بك — شاركه مع عائلتك وأصدقائك فقط</div>
+  el.innerHTML = `<div class="card center"><div class="muted">باركودك — يمسحه صديقك بكاميرا جواله فيُضاف إلى جهاته</div>
+    <div class="qrbox">${myQrSvg()}</div>
+    <div><b>${esc(S.name)}</b></div>
     <div class="mycode" dir="ltr">${P.formatCode(myCode())}</div>
+    <button class="btn small" id="scanQr">📷 مسح باركود صديق</button>
     <button class="btn small" id="copyCode">📋 نسخ الرمز</button>
-    <button class="btn small alt" id="shareCode">مشاركة</button>
+    <button class="btn small alt" id="shareCode">مشاركة رابط الإضافة</button>
     <button class="btn small" id="sendMyCard">📤 إرسال بطاقتي</button>
     <div class="muted">اسمك: <b>${esc(S.name)}</b> <button class="btn small alt" id="editName">تعديل</button></div>
     <div><button class="btn small alt" id="themePick">المظهر: ${{light:'☀️ فاتح',dark:'🌙 داكن',system:'📱 حسب النظام'}[S.theme]}</button>
@@ -697,8 +714,13 @@ function renderContacts() {
       <div class="muted presence">${esc(presenceLabel(c.code))}</div>
       <button class="btn small alt" data-sharecard="${c.code}" data-name="${esc(c.name)}">📤 اقتراح صديق</button>
       <button class="btn small danger" data-del="${c.code}">حذف</button></div>`).join('');
+  $('#scanQr').onclick = startScan;
   $('#copyCode').onclick = () => navigator.clipboard?.writeText(P.formatCode(myCode()));
-  $('#shareCode').onclick = () => navigator.share?.({ text:'رمزي في «اتصالنا»: ' + P.formatCode(myCode()) });
+  $('#shareCode').onclick = async () => {
+    const link = P.buildAddLink(myCode(), S.name);
+    if (navigator.share) { try { await navigator.share({ title:'اتصالنا', text:'أضفني في «اتصالنا»', url:link }); return; } catch (_) {} }
+    await navigator.clipboard?.writeText(link); alert('نُسخ رابط الإضافة');
+  };
   $('#sendMyCard').onclick = () => pickRecipient(S.name || 'بطاقتي', myCode());
   $('#editName').onclick = () => { const n = prompt('اسمك', S.name); if (n) { S.name = n.trim(); save(); render(); } };
   $('#themePick').onclick = () => { S.theme = S.theme === 'system' ? 'light' : S.theme === 'light' ? 'dark' : 'system';
@@ -719,6 +741,77 @@ function contactCardHtml(m) {
   return `<div class="contactcard"><div class="ccname">👤 ${esc(m.cardName)}</div>
     <div class="muted" dir="ltr">${P.formatCode(code)}</div>${btn}</div>`;
 }
+// ---------- إضافة صديق بالباركود/الرابط ----------
+let pendingAdd = P.parseAddLink(location.hash);
+function clearAddHash() {
+  if (location.hash) history.replaceState(null, '', location.pathname + location.search);
+}
+function promptAddFriend(add) {
+  if (!add) return;
+  const name = add.name || 'صديق جديد';
+  if (add.code === myCode()) { alert('هذا باركودك أنت'); return; }
+  if (S.contacts.some(c => c.code === add.code)) {
+    upsertContact(add.name, add.code); render();
+    alert(`«${name}» موجود في جهاتك أصلًا`); return;
+  }
+  if (confirm(`إضافة «${name}» إلى جهاتك؟`)) {
+    upsertContact(name, add.code); sendAddRequest(add.code);
+    ui.tab = 'contacts'; ui.chatPeer = null; render();
+  }
+}
+function processPendingAdd() {
+  if (!pendingAdd || !S.name) return; // ننتظر إتمام الإعداد/الاسم أولًا
+  const add = pendingAdd; pendingAdd = null; clearAddHash();
+  setTimeout(() => promptAddFriend(add), 300);
+}
+window.addEventListener('hashchange', () => {
+  const add = P.parseAddLink(location.hash);
+  if (add) { pendingAdd = add; processPendingAdd(); }
+});
+
+// مسح بالكاميرا: BarcodeDetector إن توفر، وإلا كاميرا الجوال نفسها على الباركود
+let scanStream = null, scanTimer = null;
+function stopScan() {
+  clearTimeout(scanTimer); scanTimer = null;
+  scanStream?.getTracks().forEach(t => t.stop()); scanStream = null;
+  const v = $('#scanVideo'); if (v) v.srcObject = null;
+  $('#scanner').hidden = true;
+}
+async function startScan() {
+  if (!('BarcodeDetector' in window) || !navigator.mediaDevices?.getUserMedia) {
+    alert('المسح داخل التطبيق غير متاح في هذا المتصفح.\nاستخدم كاميرا جوالك نفسها وامسح باركود صديقك، وسيفتح رابط الإضافة هنا مباشرة.');
+    return;
+  }
+  let detector;
+  try { detector = new BarcodeDetector({ formats:['qr_code'] }); }
+  catch (_) { alert('المسح غير متاح هنا. استخدم كاميرا جوالك على باركود صديقك وسيفتح رابط الإضافة.'); return; }
+  $('#scanner').hidden = false;
+  $('#scanNote').textContent = 'وجّه الكاميرا إلى باركود «اتصالنا» عند صديقك.';
+  try {
+    scanStream = await navigator.mediaDevices.getUserMedia(
+      { video:{ facingMode:'environment' }, audio:false });
+  } catch (_) {
+    $('#scanNote').textContent = 'تعذّر فتح الكاميرا. اسمح بالكاميرا، أو امسح الباركود بكاميرا جوالك نفسها.';
+    return;
+  }
+  const video = $('#scanVideo'); video.srcObject = scanStream;
+  try { await video.play(); } catch (_) {}
+  const tick = async () => {
+    if (!scanStream) return;
+    try {
+      const codes = await detector.detect(video);
+      for (const c of codes) {
+        const add = P.parseAddLink(c.rawValue || '');
+        if (add) { stopScan(); promptAddFriend(add); return; }
+      }
+      if (codes.length) $('#scanNote').textContent = 'هذا ليس باركود «اتصالنا». جرّب باركود صديقك من قسم الجهات عنده.';
+    } catch (_) {}
+    scanTimer = setTimeout(tick, 250);
+  };
+  tick();
+}
+$('#scanClose').onclick = stopScan;
+
 // منتقي مستقبِل بطاقة جهة: يرسل البطاقة في دردشة الشخص المختار ويفتحها
 let pendingCard = null;
 function pickRecipient(cardName, cardCode) {
@@ -843,7 +936,7 @@ document.addEventListener('keydown', e => {
     ? els[(i + 1) % els.length] : els[(i - 1 + els.length) % els.length];
   e.preventDefault(); next.focus();
 });
-document.addEventListener('keydown', e => { if (e.key === 'Escape') closePicker(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') { closePicker(); stopScan(); } });
 $('#chatInput').addEventListener('input', e => {
   if (!ui.chatPeer) return;
   S.drafts[ui.chatPeer] = e.target.value; save();
@@ -881,9 +974,11 @@ if (!S.name) {
     const n = $('#setupName').value.trim(); if (!n) return;
     S.name = n; save(); $('#setup').hidden = true; render(); connectMqtt();
     Notification?.requestPermission?.();
+    processPendingAdd(); // رابط باركود فُتح قبل الإعداد
   };
 } else connectMqtt();
 applyTheme(); render();
+processPendingAdd();
 // ارتفاع المنطقة المرئية فعليًا (سفاري/PWA + لوحة المفاتيح) حتى لا يُقصّ شريط الكتابة أسفل الشاشة
 const setVvh = () => { const vv = window.visualViewport, st = document.documentElement.style;
   st.setProperty('--vvh', (vv?.height || window.innerHeight) + 'px');

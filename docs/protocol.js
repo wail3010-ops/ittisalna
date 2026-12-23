@@ -158,6 +158,27 @@ export function isContactCard(msg) {
     && normalizeCode(msg.cardCode).length >= 8;
 }
 
+// إضافة صديق بالباركود/الرابط — صيغة مشتركة مع أندرويد:
+// https://wail3010-ops.github.io/ittisalna/#add=<CODE>&name=<urlencoded name>
+export const ADD_LINK_BASE = 'https://wail3010-ops.github.io/ittisalna/';
+export function buildAddLink(code, name) {
+  return ADD_LINK_BASE + '#add=' + normalizeCode(code)
+    + '&name=' + encodeURIComponent(String(name || '').trim());
+}
+/** يحلّل رابط/هاش إضافة. يعيد {code,name} أو null إن لم يكن رابط إضافة صالحًا. */
+export function parseAddLink(input) {
+  const s = String(input ?? '');
+  const hashAt = s.indexOf('#');
+  const frag = hashAt >= 0 ? s.slice(hashAt + 1) : s;
+  if (!/(^|&)add=/.test(frag)) return null;
+  let params;
+  try { params = new URLSearchParams(frag); } catch (_) { return null; }
+  const code = normalizeCode(params.get('add') || '');
+  if (code.length < 8 || code.length > 16) return null;
+  const name = String(params.get('name') || '').trim().slice(0, 60);
+  return { code, name };
+}
+
 // قناة التحكم DataChannel — نفس صيغة أندرويد النصية حرفيًا:
 // "ping <callId>" نبضة، و"bye <callId>" إنهاء داخل قناة الوسائط.
 export const dcPingMessage = callId => 'ping ' + callId;

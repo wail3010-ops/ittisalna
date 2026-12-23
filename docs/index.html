@@ -76,6 +76,12 @@ background:var(--bg);color:var(--text)}
 #picker[hidden]{display:none}
 #picker .card{max-width:440px;width:100%;max-height:calc(var(--vvh) - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 40px);overflow-y:auto;-webkit-overflow-scrolling:touch}
 .pickrow{display:block;width:100%;text-align:right;margin-bottom:8px;padding:14px;font-size:17px}
+.qrbox{background:#fff;border-radius:14px;padding:10px;margin:10px auto;width:fit-content;max-width:100%}
+.qrbox svg{display:block;width:min(260px,78vw);height:auto}
+#scanner{position:fixed;top:var(--vvtop);left:0;right:0;height:100vh;height:-webkit-fill-available;height:100dvh;height:var(--vvh);background:rgba(0,0,0,.85);z-index:16;display:flex;align-items:center;justify-content:center;padding:calc(20px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left))}
+#scanner[hidden]{display:none}
+#scanner .card{max-width:440px;width:100%;text-align:center;max-height:calc(var(--vvh) - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 40px);overflow-y:auto}
+#scanVideo{width:100%;border-radius:14px;background:#000;aspect-ratio:1;object-fit:cover}
 /* تركيز واضح للوحة المفاتيح وريموت TV box */
 :focus{outline:none}
 :focus-visible{outline:3px solid var(--teal2);outline-offset:2px;border-radius:10px}
@@ -147,6 +153,15 @@ button{min-height:44px}
     <h2 id="pickerTitle">إرسال البطاقة إلى:</h2>
     <div id="pickerList"></div>
     <button class="btn danger" id="pickerClose" style="width:100%">إلغاء</button>
+  </div>
+</div>
+
+<div id="scanner" hidden>
+  <div class="card">
+    <h2>📷 مسح باركود صديق</h2>
+    <video id="scanVideo" playsinline muted></video>
+    <p class="note" id="scanNote">وجّه الكاميرا إلى باركود «اتصالنا» عند صديقك.</p>
+    <button class="btn danger" id="scanClose" style="width:100%">إلغاء</button>
   </div>
 </div>
 
