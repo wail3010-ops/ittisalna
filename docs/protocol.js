@@ -145,3 +145,15 @@ export async function presenceTopicFor(code) {
   return 'familycall/v1/' + (await sha256Hex(normalizeCode(code))) + '/presence';
 }
 export const CHUNK_BYTES = 32768; // ChatManager.CHUNK_BYTES
+
+// بطاقة جهة اتصال (اقتراح صديق) — نفس مواصفة أندرويد:
+// رسالة دردشة retained على موضوع chat/<id>، وتأكيد/قراءة كالنص.
+export function contactCardMessage({ id, cardName, cardCode, ts, from, fromName }) {
+  return { type:'contact', id, cardName: String(cardName || ''),
+    cardCode: normalizeCode(cardCode), ts, from: normalizeCode(from),
+    fromName: fromName || '', callId:'' };
+}
+export function isContactCard(msg) {
+  return !!msg && msg.type === 'contact' && !!(msg.id || msg.msgId)
+    && normalizeCode(msg.cardCode).length >= 8;
+}

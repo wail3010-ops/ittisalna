@@ -104,7 +104,7 @@ async function handleMqttMessage(topic, payload, retained) {
   if (!msg) return;
   const from = P.normalizeCode(msg.from), fromName = msg.fromName || 'متصل جديد';
   if (msg.type === 'typing') handleTyping(from, msg);
-  else if (msg.type && msg.type.startsWith('chat')) handleChat(msg, from, fromName);
+  else if (msg.type === 'contact' || (msg.type && msg.type.startsWith('chat'))) handleChat(msg, from, fromName);
   else if (msg.type === 'add_request') handleAddRequest(from, fromName, msg.ts || Date.now());
   else if (msg.type === 'offer') onOffer(msg, from, fromName);
   else if (msg.type === 'answer') onAnswer(msg);
@@ -201,6 +201,14 @@ const pendingChunks = {}; // msgId -> {meta, parts:{}, from}
 
 async function publishChatMessage(m) {
   if (m.kind === 'voice') return publishVoice(m);
+  if (m.kind === 'contact') {
+    const ok = await sendEncrypted(m.peer,
+      P.contactCardMessage({ id:m.id, cardName:m.cardName, cardCode:m.cardCode,
+        ts:m.time, from:myCode(), fromName:S.name || 'مستخدم آيفون' }),
+      await P.chatTopicFor(m.peer, myCode(), m.id), true);
+    if (ok && m.status === 'pending') m.status = 'sent';
+    save(); renderChat(); return;
+  }
   const ok = await sendEncrypted(m.peer, { type:'chat', kind:'text', msgId:m.id, body:m.body, ts:m.time },
     await P.chatTopicFor(m.peer, myCode(), m.id), true);
   if (ok && m.status === 'pending') m.status = 'sent';
@@ -227,6 +235,12 @@ async function publishVoice(m) {
 function flushOutbox() {
   for (const list of Object.values(S.chats))
     for (const m of list) if (m.mine && m.status !== 'read' && m.status !== 'delivered') publishChatMessage(m);
+}
+function sendContactCard(peer, cardName, cardCode) {
+  const m = { id:newMsgId(), peer:P.normalizeCode(peer), mine:true, kind:'contact',
+    cardName, cardCode:P.normalizeCode(cardCode), time:Date.now(), status:'pending' };
+  chatOf(peer).push(m); save(); publishChatMessage(m); renderChat(); renderChatList();
+  return m;
 }
 function sendText(peer, body) {
   const m = { id:newMsgId(), peer:P.normalizeCode(peer), mine:true, kind:'text', body,
@@ -257,8 +271,22 @@ async function handleChat(msg, from, fromName) {
     clearRetained(await P.chatTopicFor(myCode(), from, msg.msgId + '-' + msg.idx));
     tryCompleteVoice(msg.msgId); return;
   }
-  if (msg.type !== 'chat') return;
   const list = chatOf(from);
+  if (msg.type === 'contact' || msg.kind === 'contact') {
+    const id = msg.id || msg.msgId;
+    if (id && P.normalizeCode(msg.cardCode).length >= 8 && !list.some(x => x.id === id)) {
+      list.push({ id, peer:from, mine:false, kind:'contact',
+        cardName: msg.cardName || 'جهة اتصال', cardCode:P.normalizeCode(msg.cardCode),
+        time:msg.ts, read: ui.chatPeer === from });
+      list.sort((a,b) => a.time - b.time); save();
+      if (ui.chatPeer !== from) notify(fromName, '👤 بطاقة جهة: ' + (msg.cardName || ''));
+      renderChat(); renderTabs(); renderChatList();
+    }
+    if (id) { ackChat(from, id); clearRetained(await P.chatTopicFor(myCode(), from, id)); }
+    if (ui.chatPeer === from) sendReadReceipt(from);
+    return;
+  }
+  if (msg.type !== 'chat') return;
   if (msg.kind === 'voice') {
     const p = pendingChunks[msg.msgId] || (pendingChunks[msg.msgId] = { parts:{}, from });
     p.meta = msg; p.total = msg.chunks;
@@ -536,7 +564,8 @@ function renderChatList() {
   el.innerHTML = rows.length ? rows.map(({c, list}) => {
     const last = list.at(-1), typing = presenceLabel(c.code);
     const preview = typing.includes('يكتب') || typing.includes('يسجل') ? typing
-      : last ? (last.kind === 'voice' ? '🎤 رسالة صوتية' : last.body) : '';
+      : last ? (last.kind === 'voice' ? '🎤 رسالة صوتية'
+        : last.kind === 'contact' ? '👤 بطاقة جهة: ' + last.cardName : last.body) : '';
     return `<div class="card"><div class="row"><b>${esc(c.name)}</b>${rowButtons(c.code, c.name)}</div>
       <div class="muted">${esc(preview)}</div>
       <div class="muted presence">${esc(typing)}</div></div>`;
@@ -548,15 +577,18 @@ function renderContacts() {
     <div class="mycode" dir="ltr">${P.formatCode(myCode())}</div>
     <button class="btn small" id="copyCode">📋 نسخ الرمز</button>
     <button class="btn small alt" id="shareCode">مشاركة</button>
+    <button class="btn small" id="sendMyCard">📤 إرسال بطاقتي</button>
     <div class="muted">اسمك: <b>${esc(S.name)}</b> <button class="btn small alt" id="editName">تعديل</button></div>
     <div><button class="btn small alt" id="themePick">المظهر: ${{light:'☀️ فاتح',dark:'🌙 داكن',system:'📱 حسب النظام'}[S.theme]}</button>
     <button class="btn small alt" id="presenceToggle">👁 إظهار حالتي: ${S.showPresence ? 'مفعّل' : 'مخفي'}</button></div></div>`
     + S.contacts.map(c => `<div class="card"><div class="row"><b>${esc(c.name)}</b>${rowButtons(c.code, c.name)}</div>
       <div class="muted" dir="ltr">${P.formatCode(c.code)}</div>
       <div class="muted presence">${esc(presenceLabel(c.code))}</div>
+      <button class="btn small alt" data-sharecard="${c.code}" data-name="${esc(c.name)}">📤 اقتراح صديق</button>
       <button class="btn small danger" data-del="${c.code}">حذف</button></div>`).join('');
   $('#copyCode').onclick = () => navigator.clipboard?.writeText(P.formatCode(myCode()));
   $('#shareCode').onclick = () => navigator.share?.({ text:'رمزي في «اتصالنا»: ' + P.formatCode(myCode()) });
+  $('#sendMyCard').onclick = () => pickRecipient(S.name || 'بطاقتي', myCode());
   $('#editName').onclick = () => { const n = prompt('اسمك', S.name); if (n) { S.name = n.trim(); save(); render(); } };
   $('#themePick').onclick = () => { S.theme = S.theme === 'system' ? 'light' : S.theme === 'light' ? 'dark' : 'system';
     save(); applyTheme(); renderContacts(); };
@@ -564,6 +596,31 @@ function renderContacts() {
     if (mqtt) { await publishPresence(); mqtt.close(); connected = false; setTimeout(connectMqtt, 300); }
     renderContacts(); };
 }
+function contactCardHtml(m) {
+  const code = P.normalizeCode(m.cardCode);
+  const own = code === myCode();
+  const exists = S.contacts.some(c => c.code === code);
+  const btn = own
+    ? '<button class="btn small alt" disabled>بطاقتك</button>'
+    : exists
+      ? '<button class="btn small alt" disabled>✓ في جهاتك</button>'
+      : `<button class="btn small" data-addcard="${code}" data-name="${esc(m.cardName)}">➕ إضافة إلى جهاتي</button>`;
+  return `<div class="contactcard"><div class="ccname">👤 ${esc(m.cardName)}</div>
+    <div class="muted" dir="ltr">${P.formatCode(code)}</div>${btn}</div>`;
+}
+// منتقي مستقبِل بطاقة جهة: يرسل البطاقة في دردشة الشخص المختار ويفتحها
+let pendingCard = null;
+function pickRecipient(cardName, cardCode) {
+  const recipients = S.contacts.filter(c => c.code !== P.normalizeCode(cardCode));
+  if (!recipients.length) { alert('لا توجد جهة أخرى لإرسال البطاقة إليها بعد. أضف جهات أولًا.'); return; }
+  pendingCard = { cardName, cardCode:P.normalizeCode(cardCode) };
+  $('#pickerTitle').textContent = `إرسال بطاقة «${cardName}» إلى:`;
+  $('#pickerList').innerHTML = recipients.map(c =>
+    `<button class="btn alt pickrow" data-pick="${c.code}">👤 ${esc(c.name)}</button>`).join('');
+  $('#picker').hidden = false;
+  $('#pickerList button')?.focus();
+}
+function closePicker() { pendingCard = null; $('#picker').hidden = true; }
 function renderChat() {
   const view = $('#chatView');
   if (!ui.chatPeer) { view.hidden = true; $('#tabs').hidden = false; return; }
@@ -572,7 +629,8 @@ function renderChat() {
   $('#chatPresence').textContent = presenceLabel(ui.chatPeer);
   const list = chatOf(ui.chatPeer);
   $('#messages').innerHTML = list.map(m => `<div class="bubble ${m.mine ? 'mine' : 'theirs'}">
-    ${m.kind === 'voice'
+    ${m.kind === 'contact' ? contactCardHtml(m)
+      : m.kind === 'voice'
       ? (m.status === 'receiving' ? '🎤 جارٍ استلام رسالة صوتية…'
         : `<button class="btn small alt" data-play="${m.id}">▶ تشغيل</button> 🎤 ${m.duration || ''} ث${m.mine && m.progress != null && m.status==='pending' ? ' • جارٍ الإرسال ' + m.progress + '%' : ''}`)
       : linkify(m.body)}
@@ -606,7 +664,9 @@ function render() {
 document.addEventListener('click', async e => {
   const callBtn = e.target.closest('[data-call]'), chatBtn = e.target.closest('[data-chat]'),
     del = e.target.closest('[data-del]'), acc = e.target.closest('[data-accept]'),
-    dec = e.target.closest('[data-decline]'), play = e.target.closest('[data-play]');
+    dec = e.target.closest('[data-decline]'), play = e.target.closest('[data-play]'),
+    shareCard = e.target.closest('[data-sharecard]'), addCard = e.target.closest('[data-addcard]'),
+    pick = e.target.closest('[data-pick]');
   if (callBtn) startCall(callBtn.dataset.call, callBtn.dataset.name);
   if (chatBtn) openChat(chatBtn.dataset.chat);
   if (del && confirm('حذف هذه الجهة؟')) { S.contacts = S.contacts.filter(c => c.code !== del.dataset.del); save(); render(); }
@@ -619,6 +679,12 @@ document.addEventListener('click', async e => {
       save(); clearAddRequest(r.code); render(); } }
   if (play) { const blob = await voiceGet(play.dataset.play);
     if (blob) { const a = new Audio(URL.createObjectURL(blob)); a.play(); } }
+  if (shareCard) pickRecipient(shareCard.dataset.name, shareCard.dataset.sharecard);
+  if (addCard) { upsertContact(addCard.dataset.name, addCard.dataset.addcard);
+    sendAddRequest(addCard.dataset.addcard); render(); }
+  if (pick && pendingCard) { const { cardName, cardCode } = pendingCard; closePicker();
+    sendContactCard(pick.dataset.pick, cardName, cardCode); openChat(pick.dataset.pick); }
+  if (e.target.id === 'pickerClose' || e.target.id === 'picker') closePicker();
 });
 function openChat(code) {
   ui.chatPeer = P.normalizeCode(code);
@@ -642,6 +708,27 @@ $('#sendBtn').onclick = () => {
   $('#chatInput').value = ''; delete S.drafts[ui.chatPeer]; save();
   sendTypingStop(ui.chatPeer); sendText(ui.chatPeer, v);
 };
+$('#chatInput').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('#sendBtn').click(); }
+});
+$('#setupName').addEventListener('keydown', e => {
+  if (e.key === 'Enter') { e.preventDefault(); $('#setupBtn').click(); }
+});
+// تنقّل بالأسهم (ريموت TV box / لوحة مفاتيح): التركيز ينتقل بين العناصر الظاهرة
+document.addEventListener('keydown', e => {
+  if (!['ArrowDown','ArrowUp','ArrowRight','ArrowLeft'].includes(e.key)) return;
+  if (e.key === 'Escape') closePicker();
+  const inInput = /INPUT|TEXTAREA/.test(document.activeElement?.tagName || '');
+  if (inInput && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) return; // تحرير النص
+  const els = [...document.querySelectorAll('button:not([disabled]), input, a[href]')]
+    .filter(el => el.offsetParent !== null);
+  if (!els.length) return;
+  const i = els.indexOf(document.activeElement);
+  const next = (e.key === 'ArrowDown' || e.key === 'ArrowLeft')
+    ? els[(i + 1) % els.length] : els[(i - 1 + els.length) % els.length];
+  e.preventDefault(); next.focus();
+});
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closePicker(); });
 $('#chatInput').addEventListener('input', e => {
   if (!ui.chatPeer) return;
   S.drafts[ui.chatPeer] = e.target.value; save();
