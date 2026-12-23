@@ -491,6 +491,128 @@ box-shadow:0 12px 30px rgba(0,0,0,.5);text-align:center}
 .okeymenu,.okeytile.okeydeal,.okeywinbanner.okeywinpop,.okeywinarrow,
 .okeyfinishglow,.okeycelebrate .trophy,.okeyconfetti{animation:none}
 .okeyconfetti{display:none}}
+
+/* أوكي بنسب المرجع: مقاعد حول الطاولة، مرميات زوايا، رف أوسط ضيق */
+#gameView.okey-mode .chathead{top:calc(8px + env(safe-area-inset-top));
+right:calc(10px + env(safe-area-inset-right));left:auto;inset-inline:auto}
+#gameView.okey-mode #gameBackBtn,#gameView.okey-mode #gameFullscreenBtn{display:none}
+#gameView.okey-mode #gameMenuBtn{display:block;width:54px;height:54px;min-height:54px;
+border-radius:16px;font-size:30px;font-weight:900;color:#fff;
+background:linear-gradient(180deg,#ef5350,#c62828 60%,#8e1414);
+border:3px solid rgba(255,255,255,.85);
+box-shadow:0 6px 16px rgba(0,0,0,.5),inset 0 2px 0 rgba(255,255,255,.55)}
+#gameView.okey-mode .okeyfelt{--tilew:min(4.7vw,8.6vh);--tileh:calc(var(--tilew)*1.42);
+border:0;border-radius:0;padding:0;
+background:
+ radial-gradient(ellipse at 50% 34%,rgba(255,255,255,.14),transparent 58%),
+ repeating-linear-gradient(0deg,rgba(0,0,0,.055) 0 2px,transparent 2px 5px),
+ repeating-linear-gradient(90deg,rgba(255,255,255,.035) 0 2px,transparent 2px 5px),
+ radial-gradient(ellipse at 50% 38%,#2f9e5f,#1d7f45 58%,#116034)}
+#gameView.okey-mode .okeyarena{position:absolute;inset:0;flex:none;min-height:0;display:block}
+#gameView.okey-mode .okeytile{width:var(--tilew);height:var(--tileh);
+font-size:calc(var(--tilew)*.54);border-radius:calc(var(--tilew)*.16);
+padding-top:calc(var(--tilew)*.1);line-height:1.05}
+#gameView.okey-mode .okeytile.small{width:var(--tilew);height:var(--tileh);
+font-size:calc(var(--tilew)*.54)}
+.okeytile .dot{display:block;font-size:.36em;line-height:.75;margin-top:.08em}
+.okeytile.meld{outline:2px solid #69f0ae;
+box-shadow:0 0 9px rgba(105,240,174,.95),0 3px 5px rgba(0,0,0,.35)}
+#gameView.okey-mode .okeyseat{position:absolute;z-index:2;direction:ltr}
+#gameView.okey-mode .okeyoprack{background:
+ repeating-linear-gradient(90deg,rgba(0,0,0,.14) 0 2px,transparent 2px 34px),
+ linear-gradient(180deg,#b57a42,#8a5527 55%,#6d3f18);
+box-shadow:inset 0 2px 0 rgba(255,255,255,.35),inset 0 -8px 12px rgba(0,0,0,.35),
+0 5px 12px rgba(0,0,0,.4)}
+#gameView.okey-mode .okeyplate{position:absolute;max-width:none;padding:0;
+display:flex;align-items:center;justify-content:center;color:#4e342e;
+background:linear-gradient(180deg,#fff8e1,#e8dcc0);border:2px solid #b8a67e;
+border-radius:10px;box-shadow:0 4px 10px rgba(0,0,0,.45),inset 0 1px 0 #fff}
+#gameView.okey-mode .okeyplate b{font-size:clamp(13px,2.2vh,19px);line-height:1;
+white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:0 8px}
+#gameView.okey-mode .okeyseat.turn .okeyplate{outline:3px solid #76ff03;
+box-shadow:0 0 18px #76ff03}
+#gameView.okey-mode .seat-top{left:50%;top:0;transform:translateX(-50%);
+width:min(20vw,230px);height:11.5vh}
+#gameView.okey-mode .seat-top .okeyoprack{height:4.4vh;border-radius:0 0 12px 12px}
+#gameView.okey-mode .seat-top .okeyplate{left:4%;right:4%;top:4.8vh;height:5.2vh}
+#gameView.okey-mode .seat-left,#gameView.okey-mode .seat-right{top:27%;width:9vw;height:37vh}
+#gameView.okey-mode .seat-left{left:0}
+#gameView.okey-mode .seat-right{right:0}
+#gameView.okey-mode .seat-left .okeyoprack,
+#gameView.okey-mode .seat-right .okeyoprack{position:absolute;top:0;width:5vw;height:100%}
+#gameView.okey-mode .seat-left .okeyoprack{left:0;border-radius:0 12px 12px 0}
+#gameView.okey-mode .seat-right .okeyoprack{right:0;border-radius:12px 0 0 12px}
+#gameView.okey-mode .seat-left .okeyplate,
+#gameView.okey-mode .seat-right .okeyplate{top:50%;width:3.5vw;height:20vh;
+transform:translateY(-50%)}
+#gameView.okey-mode .seat-left .okeyplate{left:5.3vw}
+#gameView.okey-mode .seat-left .okeyplate b{transform:rotate(-90deg)}
+#gameView.okey-mode .seat-right .okeyplate b{transform:rotate(90deg)}
+#gameView.okey-mode .seat-right .okeyplate{right:5.3vw}
+#gameView.okey-mode .seatdiscard{position:absolute;z-index:2;display:block;padding:0;width:var(--tilew);height:var(--tileh)}
+#gameView.okey-mode .seatdiscard .okeytile{width:100%;height:100%}
+#gameView.okey-mode .seatdiscard.empty{width:var(--tilew);height:var(--tileh);
+background:rgba(0,45,22,.55);border:0;border-radius:calc(var(--tilew)*.16);
+box-shadow:inset 0 3px 8px rgba(0,0,0,.45)}
+#gameView.okey-mode .discard-left{left:11.5%;top:44%}
+#gameView.okey-mode .discard-right{right:11.5%;top:44%}
+#gameView.okey-mode .discard-top{right:11.5%;top:11%}
+#gameView.okey-mode .discard-bottom{left:11.5%;top:55%}
+#gameView.okey-mode .okeycenter{position:absolute;left:50%;top:29%;
+transform:translate(-50%,-50%);z-index:2}
+#gameView.okey-mode .okeycenterrow{gap:1vw;align-items:center;direction:ltr}
+#gameView.okey-mode .okeypileback{width:var(--tilew);height:var(--tileh);
+font-size:calc(var(--tilew)*.5);color:#263238;border:1px solid #d8c9a3;
+border-radius:calc(var(--tilew)*.16);
+background:linear-gradient(180deg,#fffbe9,#f3e7c3);
+box-shadow:0 4px 8px rgba(0,0,0,.45),inset 0 1px 0 #fff}
+#gameView.okey-mode .okeypileback.drawready{outline:3px solid #76ff03;
+box-shadow:0 0 16px #76ff03,0 4px 8px rgba(0,0,0,.45)}
+#gameView.okey-mode .okeyturnarrow{position:absolute;left:50%;top:-7.5vh;
+transform:translateX(-50%);font-size:clamp(24px,5vh,40px)}
+#gameView.okey-mode .okeydrawarrow{top:-6.5vh;font-size:clamp(22px,4.5vh,34px)}
+#gameView.okey-mode .okeyrack{position:absolute;left:50%;bottom:0;z-index:3;
+transform:translateX(-50%);width:min(66vw,820px);height:29dvh;margin:0;
+padding:2.4vh 3vw 1.2vh;border:0;border-radius:18px 18px 0 0;
+background:
+ repeating-linear-gradient(90deg,rgba(0,0,0,.13) 0 2px,transparent 2px 46px),
+ linear-gradient(180deg,#a96f3a,#7c4c20 55%,#5d3714);
+box-shadow:inset 0 3px 0 rgba(255,255,255,.35),inset 0 -14px 20px rgba(0,0,0,.4),
+0 -6px 20px rgba(0,0,0,.35)}
+#gameView.okey-mode .okeyrack::before,#gameView.okey-mode .okeyrack::after{
+content:"";position:absolute;top:8%;bottom:0;width:1.6vw;min-width:10px;
+background:linear-gradient(90deg,#5d3714,#8a5527,#4e2c0e);border-radius:8px 8px 0 0;
+box-shadow:inset 0 2px 0 rgba(255,255,255,.3)}
+#gameView.okey-mode .okeyrack::before{left:.7vw}
+#gameView.okey-mode .okeyrack::after{right:.7vw}
+#gameView.okey-mode .okeyrack.myturn{box-shadow:inset 0 3px 0 rgba(255,255,255,.35),
+inset 0 -14px 20px rgba(0,0,0,.4),0 0 22px rgba(118,255,3,.55)}
+#gameView.okey-mode .okeyrow{height:50%;min-height:0;gap:.42vw;padding:.6vh 0;
+align-items:flex-start;overflow:visible;border-bottom:5px solid rgba(0,0,0,.3)}
+#gameView.okey-mode .okeyrow:last-child{justify-content:flex-end;border-bottom:0}
+.okeygap{flex:none;width:1.5vw}
+#gameView.okey-mode .okeyactions{right:calc(10px + env(safe-area-inset-right));
+inset-inline-end:auto;bottom:calc(31dvh + env(safe-area-inset-bottom));
+flex-direction:column}
+#gameView.okey-mode .okeyactions button{width:48px;height:48px;min-height:48px;font-size:24px}
+#gameView.okey-mode .okeymenu{top:calc(70px + env(safe-area-inset-top));
+right:calc(10px + env(safe-area-inset-right));inset-inline-end:auto}
+#gameView.okey-mode .okeyfinishpanel{bottom:calc(31dvh + env(safe-area-inset-bottom))}
+@media (orientation:portrait){
+#gameView.okey-mode .okeyfelt{--tilew:min(9.4vw,7.2vh)}
+#gameView.okey-mode .okeyrack{width:98vw;height:27dvh;padding-inline:5vw}
+#gameView.okey-mode .seat-top{width:38vw}
+#gameView.okey-mode .seat-left,#gameView.okey-mode .seat-right{width:13vw;top:24%;height:32vh}
+#gameView.okey-mode .seat-left .okeyoprack,
+#gameView.okey-mode .seat-right .okeyoprack{width:7vw}
+#gameView.okey-mode .seat-left .okeyplate{left:7.4vw;width:5vw}
+#gameView.okey-mode .seat-right .okeyplate{right:7.4vw;width:5vw}
+#gameView.okey-mode .discard-left{left:15%;top:42%}
+#gameView.okey-mode .discard-right{right:15%;top:42%}
+#gameView.okey-mode .discard-top{right:15%;top:13%}
+#gameView.okey-mode .discard-bottom{left:15%;top:54%}
+#gameView.okey-mode .okeycenter{top:31%}
+#gameView.okey-mode .okeyactions{bottom:calc(29dvh + env(safe-area-inset-bottom))}}
 </style>
 </head>
 <body>

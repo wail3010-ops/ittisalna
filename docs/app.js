@@ -3562,7 +3562,7 @@ function refreshContactsSettings() {
   if (ui.tab === 'settings') renderSettings();
 }
 // صفحة الإعدادات ⚙️: كل ما ليس جهاتٍ بذاتها، بتحذيراته كما هي.
-const WEB_VERSION = 'v33'; // يوافق كاش sw.js ittisalna-v33
+const WEB_VERSION = 'v34'; // يوافق كاش sw.js ittisalna-v34
 function renderSettings() {
   const el = $('#settingsList'); if (!el) return;
   el.innerHTML = `<div class="card">
@@ -6027,8 +6027,8 @@ function flyOkeyTile(game, source, destEl, face) {
     const tile = G.tileObject(face, 'fly');
     clone.className = 'okeytile okeyfly ' + tile.color
       + (G.isOkeyTile(tile, game.state.okeyFace) ? ' okeymark' : '');
-    clone.innerHTML = (G.isFalseJoker(tile) ? 'جوكر' : tile.num)
-      + '<span class="star">★</span>';
+    clone.innerHTML = G.isFalseJoker(tile) ? '★'
+      : tile.num + '<span class="dot">●</span>';
   } else {
     clone.className = 'okeypileback okeyfly';
     clone.textContent = '🀄';
@@ -6150,17 +6150,17 @@ function animateOkeyTransition(game, before) {
 function okeyTileHtml(tile, game, opts = {}) {
   const st = game.state;
   const isOkey = G.isOkeyTile(tile, st.okeyFace);
-  const label = G.isFalseJoker(tile) ? 'جوكر' : tile.num;
+  const label = G.isFalseJoker(tile) ? '★' : tile.num;
   const suggested = opts.drag && game.okeySuggested === tile.id
     && !game.okeyWinningDiscard;
   const winDiscard = opts.drag && game.okeyWinningDiscard === tile.id;
   const tag = opts.plain ? 'span' : 'button';
   return `<${tag} class="okeytile ${tile.color}${opts.small ? ' small' : ''}
     ${isOkey ? ' okeymark' : ''}${game.okeySelected === tile.id ? ' selected' : ''}
-    ${suggested ? ' suggested' : ''}${winDiscard ? ' windiscard' : ''}"
+    ${suggested ? ' suggested' : ''}${winDiscard ? ' windiscard' : ''}${opts.meld ? ' meld' : ''}"
     ${opts.drag ? `data-okey-tile="${tile.id}" data-okey-anim="tile:${tile.id}"` : opts.plain ? '' : 'disabled'}
     title="${G.OKEY_COLOR_LABELS[tile.color]} ${G.isFalseJoker(tile) ? '' : tile.num}${isOkey ? ' — أوكي' : ''}${suggested ? ' — المقترح رميها' : ''}${winDiscard ? ' — بلاطة الإنهاء' : ''}">
-    ${label}<span class="star">★</span>${suggested
+    ${label}${G.isFalseJoker(tile) ? '' : '<span class="dot">●</span>'}${suggested
       ? '<span class="okeybadge">👆</span>' : ''}${winDiscard
       ? '<span class="okeybadge">🏁</span>' : ''}</${tag}>`;
 }
@@ -6207,7 +6207,7 @@ function okeyHtml(game) {
   const canDraw = myTurn && st.phase === 'draw' && st.status === 'playing';
   const half = Math.ceil(hand.length / 2);
   const rows = [hand.slice(0, half), hand.slice(half)];
-  // مقاعد حول طاولة خضراء: أنا أسفل، والخصوم يمين/أعلى/يسار بترتيب الدور
+  // مقاعد حول الطاولة بنسب المرجع: أنا أسفل، والخصوم يمين/أعلى/يسار
   const meIdx = Math.max(0, game.players.findIndex(p => p.code === myCode()));
   const others = game.players.map((p, i) => ({ p, i }))
     .filter(x => x.i !== meIdx)
@@ -6220,29 +6220,34 @@ function okeyHtml(game) {
   posOf[myCode()] = 'bottom';
   const prevCode = game.players[(meIdx - 1 + game.players.length)
     % game.players.length]?.code;
-  const seatHtml = (player, idx, pos) => {
+  const discardHtml = (player, idx, pos) => {
     const pile = (st.discards || [])[idx] || [];
     const last = pile.length ? G.tileObject(pile[pile.length - 1],
       'seat-' + player.code) : null;
     const takeable = canDraw && player.code === prevCode && st.discardTop;
-    const discard = last
-      ? (takeable
-        ? `<button class="okeytake seatdiscard takeable"
-            data-gmove="okeytake" data-okey-anim="discard:${player.code}"
-            aria-label="خذ آخر مرمية" title="خذها 👆">${okeyTileHtml(last,
-              game, { small:true, plain:true })}</button>`
-        : `<span class="seatdiscard" data-okey-anim="discard:${player.code}"
-            >${okeyTileHtml(last, game,
-              { small:true, plain:true })}</span>`)
-      : `<span class="seatdiscard empty"
+    if (!last)
+      return `<span class="seatdiscard discard-${pos} empty"
           data-okey-anim="discard:${player.code}"></span>`;
-    return `<div class="okeyseat seat-${pos}${st.turn === player.code
-        && st.status === 'playing' ? ' turn' : ''}">
-      <div class="okeyplate" data-okey-anim="seat:${player.code}">
-        <b>${st.winner === player.code ? '👑 ' : ''}${esc(gameName(game, player.code))}</b>
-        <span>🀄${st.counts[player.code]} • ${st.scores?.[player.code] || 0}${st.gosterme === player.code ? ' ✨' : ''}</span></div>
-      ${discard}</div>`;
+    return takeable
+      ? `<button class="okeytake seatdiscard discard-${pos} takeable"
+          data-gmove="okeytake" data-okey-anim="discard:${player.code}"
+          aria-label="خذ آخر مرمية" title="خذها 👆">${okeyTileHtml(last,
+            game, { small:true, plain:true })}</button>`
+      : `<span class="seatdiscard discard-${pos}"
+          data-okey-anim="discard:${player.code}"
+          >${okeyTileHtml(last, game,
+            { small:true, plain:true })}</span>`;
   };
+  // مقعد الخصم: رف خشبي ولوحة اسم كريمية فقط، بلا نقاط أو عدّادات
+  const seatHtml = (player, pos) => `
+    <div class="okeyseat seat-${pos}${st.turn === player.code
+        && st.status === 'playing' ? ' turn' : ''}">
+      <div class="okeyoprack" aria-hidden="true"></div>
+      <div class="okeyplate" data-okey-anim="seat:${player.code}"
+        title="${esc(gameName(game, player.code))}">
+        <b>${st.winner === player.code ? '👑 ' : ''}${esc(gameName(game, player.code))}</b>
+      </div>
+    </div>`;
   const arrowPos = posOf[st.turn] || 'bottom';
   const arrow = { top:'⬆️', left:'⬅️', right:'➡️', bottom:'⬇️' }[arrowPos];
   const uiState = okeyUi(game);
@@ -6261,14 +6266,15 @@ function okeyHtml(game) {
       <button data-okey-action="quit" aria-label="إنهاء اللعبة" title="✕">✕</button>
     </div>` : ''}
     <div class="okeyarena">
-      ${others.map((x, k) => seatHtml(x.p, x.i, seatPos[k])).join('')}
+      ${others.map((x, k) => seatHtml(x.p, seatPos[k])
+        + discardHtml(x.p, x.i, seatPos[k])).join('')}
+      ${discardHtml(game.players[meIdx], meIdx, 'bottom')}
       <div class="okeycenter">
         ${canDraw ? '<div class="okeydrawarrow" aria-hidden="true">👇</div>' : ''}
         <div class="okeyturnarrow arrow-${arrowPos}" aria-hidden="true">${st.status === 'playing' ? arrow : '🏁'}</div>
         <div class="okeycenterrow">
           <div class="center" data-okey-anim="indicator">
-            ${okeyTileHtml(st.indicator, game, { small:true })}
-            <div><span class="okeyfacechip" title="الأوكي">★${st.okeyFace.num}</span></div></div>
+            ${okeyTileHtml(st.indicator, game, { small:true })}</div>
           <div class="center">
             <button class="okeypileback${canDraw ? ' drawready' : ''}"
               data-gmove="okeydraw" data-okey-anim="pile"
@@ -6277,8 +6283,7 @@ function okeyHtml(game) {
           </div>
         </div>
       </div>
-    </div>
-    ${seatHtml(game.players[meIdx], meIdx, 'bottom')}`;
+    </div>`;
   if (st.status === 'playing') {
     if (game.okeyWinning && myTurn && st.phase === 'discard')
       html += `<div class="okeywinbanner okeywinpop" role="alert">
@@ -6312,20 +6317,38 @@ function okeyHtml(game) {
       .every(id => byId[id])
     && game.okeyGroups.flat().length + (game.okeyLeftovers || []).length
       === hand.length;
-  if (grouped) {
-    html += `<div class="okeyrack okeygrouped">${game.okeyGroups.map(g =>
-      `<div class="okeygroup">${g.map(id =>
-        okeyTileHtml(byId[id], game, { drag:true })).join('')}</div>`).join('')}
-      ${(game.okeyLeftovers || []).length
-        ? `<div class="okeygroup okeyleftovers">${game.okeyLeftovers.map(id =>
-            okeyTileHtml(byId[id], game, { drag:true })).join('')}</div>`
-        : ''}</div>`;
-  } else {
-    html += `<div class="okeyrack">${rows.map(row =>
-      `<div class="okeyrow">${row.map(t =>
-        okeyTileHtml(t, game, { drag: st.status === 'playing' })).join('')}
-       </div>`).join('')}</div>`;
-  }
+  // الرف السفلي الأوسط بصفين دائمًا وبلاطات ضيقة كما في المرجع:
+  // المجموعات مفصولة بفراغ صغير ومتوهجة، وتُقسّم اليد على صفين
+  // متوازنين (يفضَّل القطع عند حدود مجموعة).
+  const rackRows = () => {
+    if (!grouped) return rows.map(row => row.map(t => ({ t, meld:false })));
+    const seq = [];
+    const units = [...game.okeyGroups.map(g =>
+        g.map(id => ({ t: byId[id], meld:true }))),
+      ...((game.okeyLeftovers || []).length
+        ? [game.okeyLeftovers.map(id => ({ t: byId[id], meld:false }))]
+        : [])];
+    units.forEach((unit, i) => {
+      if (i) seq.push(null); // فراغ بين المجموعات
+      seq.push(...unit);
+    });
+    let split = Math.ceil(seq.length / 2), best = Infinity;
+    for (let i = 1; i < seq.length; i++) {
+      const score = Math.abs(seq.length - 2 * i)
+        + (seq[i - 1] === null || seq[i] === null ? 0 : 2);
+      if (score < best) { best = score; split = i; }
+    }
+    return [seq.slice(0, split), seq.slice(split)]
+      .map(row => row.filter((x, i) =>
+        x !== null || (i > 0 && i < row.length - 1)));
+  };
+  html += `<div class="okeyrack${myTurn && st.status === 'playing'
+      ? ' myturn' : ''}">${rackRows().map(row =>
+    `<div class="okeyrow">${row.map(x => x === null
+      ? '<span class="okeygap" aria-hidden="true"></span>'
+      : okeyTileHtml(x.t, game,
+          { drag: st.status === 'playing', meld: x.meld })).join('')}
+     </div>`).join('')}</div>`;
   if (st.status === 'finished') {
     const iWon = st.winner === myCode();
     const showCelebration = uiState.celebratedFor !== st.seq;
