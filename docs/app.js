@@ -5052,13 +5052,17 @@ function maybeGameOutcomeSound(game) {
 // عدّاد تنازلي في مكانه: يحدّث نص عنصر العدّاد فقط دون إعادة رسم
 // الشاشة (كانت تهتز كل نصف ثانية)، مع تكة في آخر 5 ثوانٍ.
 const countdownTicked = {};
-function countdownHtml(deadline, fmt = 'secs') {
+function countdownHtml(deadline, fmt = 'secs', totalSecs = 0) {
   const secs = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
   const label = fmt === 'mmss'
     ? Math.floor(secs / 60) + ':' + String(secs % 60).padStart(2, '0')
     : secs + ' ثانية';
+  const bar = totalSecs > 0
+    ? `<div class="timerbar"><div class="timerfill${secs <= 5 ? ' urgent' : ''}"
+        data-deadline="${deadline}" data-total="${totalSecs}"
+        style="width:${Math.min(100, secs / totalSecs * 100)}%"></div></div>` : '';
   return `<span class="game-countdown${secs <= 5 ? ' urgent' : ''}"
-    data-deadline="${deadline}" data-fmt="${fmt}">⏱ ${label}</span>`;
+    data-deadline="${deadline}" data-fmt="${fmt}">⏱ ${label}</span>` + bar;
 }
 function updateGameCountdowns() {
   const els = document.querySelectorAll('.game-countdown[data-deadline]');
@@ -5071,6 +5075,15 @@ function updateGameCountdowns() {
       : '⏱ ' + secs + ' ثانية';
     if (el.textContent !== label) el.textContent = label; // النص فقط
     el.classList.toggle('urgent', secs <= 5);
+    // شريط الوقت المرافق يُحدَّث عرضه في مكانه أيضًا (بلا إعادة رسم)
+    for (const fill of document.querySelectorAll(
+        '.timerfill[data-deadline="' + deadline + '"]')) {
+      const total = Number(fill.dataset.total) || 0;
+      if (total > 0) fill.style.width =
+        Math.max(0, Math.min(100, (deadline - Date.now()) / 1000
+          / total * 100)) + '%';
+      fill.classList.toggle('urgent', secs <= 5);
+    }
     if (secs >= 1 && secs <= 5
         && countdownTicked[deadline] !== secs) {
       countdownTicked[deadline] = secs;
@@ -5147,15 +5160,19 @@ function renderGames() {
     <b>🔊 أصوات الألعاب</b>${gameSoundBtnHtml()}</div>
     <div class="muted">أصوات تعبيرية عند الحركة والإجابة والفوز
     والخسارة وآخر 5 ثوانٍ من العدّاد.</div></div>`;
-  const kinds = G.GAME_KIND_LIST.map(kind => {
+  const KIND_HUES = [174, 16, 4, 45, 262, 200, 96, 330, 28, 140,
+    222, 280, 36, 190, 120, 250, 55, 310, 160, 8, 130];
+  const kinds = '<div class="gamekindgrid">' + G.GAME_KIND_LIST.map((kind, i) => {
     const m = G.GAME_KINDS[kind], rec = S.gameScores[kind];
-    return `<div class="card"><div class="row"><b>${m.icon} ${m.label}</b>
-      <button class="btn small" data-game-new="${kind}">🎮 لعبة جديدة</button></div>
-      <div class="muted">${m.desc} • ${m.min === m.max ? m.min + ' لاعبين'
+    return `<div class="gamekindcard" style="--hue:${KIND_HUES[i % KIND_HUES.length]}">
+      <div class="kindhead"><span class="kindicon">${m.icon}</span>
+      <span class="kindname">${m.label}</span>
+      <button class="kindplay" data-game-new="${kind}">🎮 العب</button></div>
+      <div class="kinddesc">${m.desc} • ${m.min === m.max ? m.min + ' لاعبين'
         : m.min + '-' + m.max + ' لاعبين'}</div>
-      ${rec ? `<div class="muted">نقاطي: فوز ${rec.wins} • خسارة ${rec.losses}
+      ${rec ? `<div class="kindrec">🏆 نقاطي: فوز ${rec.wins} • خسارة ${rec.losses}
         • تعادل ${rec.draws} • نقاط ${rec.points}</div>` : ''}</div>`;
-  }).join('');
+  }).join('') + '</div>';
   const active = gameList()
     .filter(g => normalizeGame(g)
       && (G.GAME_KINDS[g.kind] || G.isRemovedGameKind(g.kind)))
@@ -5171,7 +5188,7 @@ function renderGames() {
         <div class="muted">${esc(rm.message)}</div></div>`;
     }
     const m = G.GAME_KINDS[game.kind];
-    return `<div class="card${game.status === 'invited' ? ' warn' : ''}">
+    return `<div class="card gameactivecard${game.status === 'invited' ? ' warn' : ''}">
       <div class="row"><b>${m.icon} ${m.label}</b>
       <span class="rowbtns">
       ${game.status === 'invited'
@@ -5303,8 +5320,8 @@ function huroofTeamsHtml(game) {
         + (game.accepted.includes(p.code) ? '' : ' ⏳')).join('، ');
     const turn = st.status === 'playing' && st.turnTeam === team;
     return `<span class="chip huroofteam${team}${turn ? ' turn' : ''}">
-      ${team === 1 ? '🟢' : '🔴'} الفريق ${G.HUROOF_TEAM_LABELS[team]}:
-      ${counts[team] || 0} خلية${turn ? ' • دوره الآن' : ''}<br>
+      ${team === 1 ? '🟢' : '🔴'} الفريق ${G.HUROOF_TEAM_LABELS[team]}
+      <span class="cellcount">${counts[team] || 0}</span> خلية${turn ? ' • 🎯 دوره الآن' : ''}<br>
       <small>${names}</small></span>`;
   }).join('') + '</div>';
 }
@@ -5537,9 +5554,9 @@ function quizHtml(game) {
   const order = G.quizChoiceOrder(st.seed, q);
   const myAns = game.quizMyAnswer && game.quizMyAnswer.qIndex === st.qIndex
     ? game.quizMyAnswer.choice : null;
-  let head = `<p class="center">السؤال ${st.qIndex + 1}/${st.questionIds.length}
+  let head = `<div class="center">السؤال ${st.qIndex + 1}/${st.questionIds.length}
     • ${esc(G.QUIZ_CATEGORIES[q.cat] || '')}
-    ${st.phase === 'question' ? '• ' + countdownHtml(st.deadline) : ''}</p>
+    ${st.phase === 'question' ? '• ' + countdownHtml(st.deadline, 'secs', 15) : ''}</div>
     <div class="card"><b style="font-size:20px">${esc(q.q)}</b></div>
     <p class="muted center">أجاب: ${st.answered.map(c =>
       esc(gameName(game, c))).join('، ') || 'لا أحد بعد'}</p>`;
@@ -5568,32 +5585,34 @@ function huroofHtml(game) {
   const teamName = t => (t === 1 ? '🟢 الأخضر' : '🔴 الأحمر');
   let html = '';
   if (st.status === 'playing')
-    html += `<p class="center" style="font-size:19px"><b>دور الفريق
-      ${teamName(st.turnTeam)}</b>${myTurn ? ' — دور فريقك 🎯' : ''}
-      <br><span class="muted">${st.phase === 'question'
-        ? 'أجب عن السؤال قبل انتهاء الوقت'
-        : 'اختر حرفًا غير مملوك من اللوحة'}</span></p>`;
+    html += `<div class="huroofturn team${st.turnTeam}"><b>دور الفريق
+      ${teamName(st.turnTeam)}${myTurn ? ' — دور فريقك 🎯' : ''}</b>
+      <div class="sub">${st.phase === 'question'
+        ? 'أجب عن السؤال قبل انتهاء الوقت ⏱'
+        : 'اختر حرفًا غير مملوك من اللوحة ⬢'}</div></div>`;
   // اللوحة السداسية: dir=ltr حتى يطابق التخطيط إحداثيات (r,c)
   // والجيران، وكل صف ينزاح نصف خلية يمينًا (x = c + r/2).
   const qCell = st.question ? st.question.cell : -1;
-  html += '<div class="huroofboard" dir="ltr">' + st.board.map((letter, i) => {
+  html += '<div class="huroofwrap"><div class="huroofboard" dir="ltr">'
+    + st.board.map((letter, i) => {
     const r = Math.floor(i / 5), c = i % 5;
     const owner = st.owner[i];
     const canPick = st.status === 'playing' && st.phase === 'pick'
       && myTurn && owner === 0;
     return `<button class="hexcell${owner ? ' team' + owner : ''}${
-        i === qCell ? ' asking' : ''}" data-gmove="huroofpick"
+        i === qCell ? ' asking' : ''}${canPick ? ' pickable' : ''}"
+      data-gmove="huroofpick"
       data-v="${i}" ${canPick ? '' : 'disabled'}
       style="left:calc((${c} + ${r} * 0.5) * (var(--hexw) + 4px));
              top:calc(${r} * (var(--hexh) * 0.75 + 3px))"
       aria-label="حرف ${esc(letter)}">${esc(letter)}</button>`;
   }).join('') + '</div>'
-    + `<p class="center muted">🟢 الأخضر: من الأعلى إلى الأسفل •
+    + `<div class="hurooflegend">🟢 الأخضر: من الأعلى إلى الأسفل •
        🔴 الأحمر: من اليمين إلى اليسار • أنت في الفريق
-       ${teamName(myTeam)}</p>`;
+       ${teamName(myTeam)}</div></div>`;
   if (st.lastResult && st.phase === 'pick') {
     const lr = st.lastResult;
-    html += `<div class="card center">${lr.correct ? '✅' : '❌'}
+    html += `<div class="huroofresult ${lr.correct ? 'ok' : 'bad'}">${lr.correct ? '✅' : '❌'}
       ${lr.timeout ? 'انتهى الوقت' : lr.judged ? 'حكم المضيف'
         : lr.correct ? 'إجابة صحيحة' : 'إجابة خاطئة'}
       على حرف «${esc(lr.letter)}» — الإجابة الصحيحة:
@@ -5601,14 +5620,16 @@ function huroofHtml(game) {
   }
   if (st.phase === 'question' && st.question) {
     const q = st.question;
-    html += `<div class="card"><p class="center">حرف
-        <b style="font-size:26px">«${esc(q.letter)}»</b>
-        • ${countdownHtml(q.deadlineTs)}</p>
-      <b style="font-size:20px">${esc(q.text)}</b></div>`
+    html += `<div class="huroofq"><div class="qhead">
+        <span class="qletter">${esc(q.letter)}</span>
+        <span class="qtext">${esc(q.text)}</span></div>
+      ${countdownHtml(q.deadlineTs, 'secs', G.HUROOF_SECONDS || 30)}`
       + q.choices.map((choice, i) =>
-        `<button class="btn alt quizopt" data-gmove="huroofanswer"
-          data-v="${i}" ${myTurn ? '' : 'disabled'}>${esc(choice)}</button>`
-        ).join('')
+        `<button class="huroofopt" data-gmove="huroofanswer"
+          data-v="${i}" ${myTurn ? '' : 'disabled'}>
+          <span class="optchip">${'أبجد'[i] || i + 1}</span>
+          <span>${esc(choice)}</span></button>`
+        ).join('') + '</div>'
       + (myTurn
         ? '<p class="note center">أي لاعب من فريقك يستطيع الإجابة — أول إجابة تصل تُحتسب.</p>'
         : `<p class="center muted">بانتظار إجابة الفريق ${teamName(st.turnTeam)}…</p>`);
