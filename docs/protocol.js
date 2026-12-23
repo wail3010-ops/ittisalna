@@ -263,6 +263,7 @@ export function chatStatusLabel(m) {
     case 'delivered': return '✓✓ تم الاستلام';
     case 'sent': return '✓ أُرسلت — بانتظار الاستلام';
     case 'failed': return '⚠️ تعذّر الإرسال';
+    case 'cancelled': return '🚫 أُلغي الإرسال';
     default: return '⏳ جارٍ الإرسال…';
   }
 }
@@ -558,4 +559,123 @@ export async function webPushRequest(sub, kind, opts = {}) {
       'Content-Encoding':'aes128gcm',
       'Content-Type':'application/octet-stream' },
     body } };
+}
+
+// إرسال صورة/مقطع فيديو في الدردشة — بروتوكول مشترك مع أندرويد:
+// رسالة وصف {type:'media', msgId, mediaId, kind:'photo'|'video'|'document',
+// name (للمستند، منظّف), mime,
+// size, chunks, chunkSize:49152, width, height, durationMs, caption,
+// thumb:'<base64 jpeg ≤~20KB>', ts, from, fromName} تُنشر retained على
+// موضوع الدردشة chat/<msgId> كالنص، وتأكيدها/قراءتها كالنص (chat_ack
+// بعد اكتمال التجميع، وchat_read). البيانات نفسها أجزاء خام 48KB مشفرة
+// AES-GCM لرمز المستقبِل (IV||ciphertext+tag كالرسائل) على مواضيع
+// retained: familycall/v1/<sha256(المستقبِل)>/media/<mediaId>/<index>
+// والاشتراك بنمط familycall/v1/<sha256(رمزي)>/media/+/+
+// تُنشر الأجزاء قبل الوصف حتى يجدها المستقبِل جاهزة، وبعد تأكيد
+// الاستلام يمسح المُرسِل الأجزاء المحفوظة. إن نقص جزء طلب المستقبِل
+// {type:'media_req', mediaId, missing:[...]} فيعيد المُرسِل نشرها.
+export const MEDIA_CHUNK_BYTES = 49152; // 48KB خام لكل جزء
+export const MEDIA_PHOTO_MAX_BYTES = 1500000; // ~1.5MB بعد الضغط
+export const MEDIA_PHOTO_MAX_DIM = 1600;
+export const MEDIA_VIDEO_MAX_BYTES = 6000000; // 6MB
+export const MEDIA_VIDEO_MAX_MS = 30000; // 30 ثانية
+export const MEDIA_DOCUMENT_MAX_BYTES = 10000000; // مستند حتى 10MB
+export const MEDIA_THUMB_MAX_B64 = 20480; // base64 jpeg ≤ ~20KB
+export const isValidMediaId = id =>
+  typeof id === 'string' && /^[A-Za-z0-9_-]{6,64}$/.test(id);
+export async function mediaTopicFor(recipientCode, mediaId, index) {
+  return 'familycall/v1/' + (await sha256Hex(normalizeCode(recipientCode)))
+    + '/media/' + mediaId + '/' + index;
+}
+export async function mediaTopicPattern(myCode) {
+  return 'familycall/v1/' + (await sha256Hex(normalizeCode(myCode))) + '/media/+/+';
+}
+/** يحلّل موضوع جزء واردًا: يعيد {mediaId,index} أو null. */
+export function parseMediaTopic(topic) {
+  const m = /^familycall\/v1\/[0-9a-f]{64}\/media\/([A-Za-z0-9_-]{6,64})\/(\d+)$/
+    .exec(String(topic || ''));
+  return m ? { mediaId:m[1], index:Number(m[2]) } : null;
+}
+export const mediaChunkCount = size =>
+  Math.max(1, Math.ceil((Number(size) || 0) / MEDIA_CHUNK_BYTES));
+/** أرقام الأجزاء الناقصة من خريطة/مجموعة الأجزاء المستلمة. */
+export function missingMediaChunks(parts, chunks) {
+  const has = i => parts instanceof Set ? parts.has(i)
+    : Array.isArray(parts) ? !!parts[i] : !!(parts && parts[i]);
+  const out = [];
+  for (let i = 0; i < chunks; i++) if (!has(i)) out.push(i);
+  return out;
+}
+/** اسم ملف آمن للعرض/الحفظ: بلا مسارات ولا محارف تحكم، وبطول محدود. */
+export function sanitizeFilename(name) {
+  const base = String(name || '').split(/[\\/]/).pop()
+    .replace(/[\u0000-\u001f\u007f<>:"|?*]/g, '_').trim()
+    .replace(/^\.+/, '').slice(0, 120);
+  return base || 'مستند';
+}
+export function mediaMessage({ msgId, mediaId, kind, mime, size, chunks,
+    width, height, durationMs, caption, thumb, name, ts, from, fromName }) {
+  return { type:'media', msgId:String(msgId || ''), mediaId:String(mediaId || ''),
+    kind: ['video','document'].includes(kind) ? kind : 'photo',
+    name: kind === 'document' ? sanitizeFilename(name) : '',
+    mime:String(mime || (kind === 'video' ? 'video/mp4'
+      : kind === 'document' ? 'application/octet-stream' : 'image/jpeg')),
+    size:Number(size) || 0, chunks:Number(chunks) || mediaChunkCount(size),
+    chunkSize:MEDIA_CHUNK_BYTES,
+    width:Number(width) || 0, height:Number(height) || 0,
+    durationMs:Number(durationMs) || 0,
+    caption:String(caption || '').slice(0, 500),
+    thumb: typeof thumb === 'string' && thumb.length <= MEDIA_THUMB_MAX_B64 ? thumb : '',
+    ts:ts || 0, from:normalizeCode(from), fromName:fromName || '', callId:'' };
+}
+export function isMediaMessage(msg) {
+  if (!msg || msg.type !== 'media' || !msg.msgId || !isValidMediaId(msg.mediaId))
+    return false;
+  if (!['photo','video','document'].includes(msg.kind)) return false;
+  if (!(msg.size > 0) || msg.size > (msg.kind === 'video'
+      ? MEDIA_VIDEO_MAX_BYTES : msg.kind === 'document'
+      ? MEDIA_DOCUMENT_MAX_BYTES : MEDIA_PHOTO_MAX_BYTES)) return false;
+  if (msg.kind === 'document'
+      && (typeof msg.name !== 'string' || !msg.name
+        || msg.name !== sanitizeFilename(msg.name))) return false;
+  if (msg.chunkSize !== MEDIA_CHUNK_BYTES) return false;
+  if (msg.chunks !== mediaChunkCount(msg.size)) return false;
+  if (typeof msg.thumb === 'string' && msg.thumb.length > MEDIA_THUMB_MAX_B64)
+    return false;
+  return true;
+}
+export function mediaReqMessage({ mediaId, missing, ts, from, fromName }) {
+  return { type:'media_req', mediaId:String(mediaId || ''),
+    missing:(Array.isArray(missing) ? missing : [])
+      .filter(i => Number.isInteger(i) && i >= 0).slice(0, 512),
+    ts:ts || 0, from:normalizeCode(from), fromName:fromName || '', callId:'' };
+}
+export function isMediaReq(msg) {
+  return !!msg && msg.type === 'media_req' && isValidMediaId(msg.mediaId)
+    && Array.isArray(msg.missing)
+    && msg.missing.every(i => Number.isInteger(i) && i >= 0);
+}
+/** تشفير بايتات خام (جزء وسائط) لرمز المستقبِل: IV(12)||ciphertext+tag. */
+export async function encryptBytes(toCode, bytes) {
+  const iv = new Uint8Array(12);
+  globalThis.crypto.getRandomValues(iv);
+  const key = await keyFor(toCode);
+  const cipher = await subtle.encrypt(
+    { name:'AES-GCM', iv, tagLength:128 }, key,
+    bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
+  const out = new Uint8Array(12 + cipher.byteLength);
+  out.set(iv, 0);
+  out.set(new Uint8Array(cipher), 12);
+  return out;
+}
+/** فك تشفير بايتات خام بمفتاح رمزي. يعيد Uint8Array أو null. */
+export async function decryptBytes(myCode, data) {
+  try {
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    if (bytes.length <= 12) return null;
+    const key = await keyFor(myCode);
+    const plain = await subtle.decrypt(
+      { name:'AES-GCM', iv:bytes.slice(0, 12), tagLength:128 }, key, bytes.slice(12));
+    return new Uint8Array(plain);
+  } catch (_) { return null; }
 }

@@ -38,8 +38,10 @@ function addHistory(name, code, kind, dur=0) {
 
 // ---------- IndexedDB للرسائل الصوتية ----------
 const idb = new Promise((res, rej) => {
-  const r = indexedDB.open('ittisalna', 1);
-  r.onupgradeneeded = () => r.result.createObjectStore('voice');
+  const r = indexedDB.open('ittisalna', 2);
+  r.onupgradeneeded = () => { const db = r.result;
+    if (!db.objectStoreNames.contains('voice')) db.createObjectStore('voice');
+    if (!db.objectStoreNames.contains('media')) db.createObjectStore('media'); };
   r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
 });
 async function voicePut(id, blob) { const db = await idb; return new Promise(res => {
@@ -48,6 +50,22 @@ async function voicePut(id, blob) { const db = await idb; return new Promise(res
 async function voiceGet(id) { const db = await idb; return new Promise(res => {
   const q = db.transaction('voice').objectStore('voice').get(id);
   q.onsuccess = () => res(q.result || null); q.onerror = () => res(null); }); }
+// وسائط الدردشة (صورة/فيديو/مستند) تُحفظ محليًا بمفتاح mediaId
+async function mediaPut(id, blob) { const db = await idb; return new Promise(res => {
+  const tx = db.transaction('media','readwrite'); tx.objectStore('media').put(blob, id);
+  tx.oncomplete = res; tx.onerror = res; }); }
+async function mediaGet(id) { const db = await idb; return new Promise(res => {
+  const q = db.transaction('media').objectStore('media').get(id);
+  q.onsuccess = () => res(q.result || null); q.onerror = () => res(null); }); }
+const mediaUrls = {}; // mediaId -> object URL (يُبنى من IndexedDB عند الحاجة)
+async function ensureMediaUrl(m) {
+  if (!m.mediaId || mediaUrls[m.mediaId]) return mediaUrls[m.mediaId] || '';
+  const blob = await mediaGet(m.mediaId);
+  if (!blob) return '';
+  mediaUrls[m.mediaId] = URL.createObjectURL(blob);
+  if (ui.chatPeer === m.peer) renderChat();
+  return mediaUrls[m.mediaId];
+}
 
 // ---------- المظهر ----------
 function applyTheme() {
@@ -63,6 +81,16 @@ const presence = {}; // code -> {online,hidden,ts,lastSeen,receivedAt,retained,t
 for (const [code, r] of Object.entries(S.presenceCache)) presence[code] = { ...r, retained:true, receivedAt:0, known:true, typingKind:'', typingUntil:0 };
 
 let sendQueue = Promise.resolve();
+function enqueueSend(run) {
+  return enqueueSend(run);
+}
+// جزء وسائط خام مشفر (بلا JSON) على موضوعه retained، بنفس تسلسل الإرسال
+function sendRawEncrypted(toCode, bytes, topic) {
+  return enqueueSend(async () => {
+    const payload = await P.encryptBytes(toCode, bytes);
+    return !!(mqtt && mqtt.publish(topic, payload, true));
+  });
+}
 function sendEncrypted(toCode, msg, topic, retained=false) {
   // تسلسل الإرسال: العرض/الجواب يجب أن يُنشر قبل مرشحات ICE،
   // وإلا حذفها الطرف الآخر لأنها وصلت قبل معرفة المكالمة.
@@ -85,7 +113,8 @@ async function subscribePresence(code) {
 async function connectMqtt() {
   if (mqtt && (connected)) return;
   const topics = [await P.topicFor(myCode()), await P.addTopicPattern(myCode()),
-    await P.byeTopicPattern(myCode()), await P.chatTopicPattern(myCode()), await P.readTopicPattern(myCode())];
+    await P.byeTopicPattern(myCode()), await P.chatTopicPattern(myCode()),
+    await P.readTopicPattern(myCode()), await P.mediaTopicPattern(myCode())];
   for (const c of S.contacts) topics.push(await P.presenceTopicFor(c.code));
   const client = new MqttWsClient(P.BROKER_WSS_URL, {
     onConnected: async () => {
@@ -116,6 +145,12 @@ async function connectMqtt() {
 
 async function handleMqttMessage(topic, payload, retained) {
   if (!payload.length) return;
+  const mediaPart = P.parseMediaTopic(topic);
+  if (mediaPart) { // جزء وسائط خام مشفر بمفتاح رمزي
+    const bytes = await P.decryptBytes(myCode(), payload);
+    if (bytes) onMediaChunk(mediaPart.mediaId, mediaPart.index, bytes);
+    return;
+  }
   if (topic.endsWith('/presence')) {
     for (const c of S.contacts) {
       const msg = await P.decryptMessage(c.code, payload);
@@ -127,7 +162,8 @@ async function handleMqttMessage(topic, payload, retained) {
   if (!msg) return;
   const from = P.normalizeCode(msg.from), fromName = msg.fromName || 'متصل جديد';
   if (msg.type === 'typing') handleTyping(from, msg);
-  else if (msg.type === 'contact' || (msg.type && msg.type.startsWith('chat'))) handleChat(msg, from, fromName);
+  else if (msg.type === 'contact' || msg.type === 'media' || msg.type === 'media_req'
+      || (msg.type && msg.type.startsWith('chat'))) handleChat(msg, from, fromName);
   else if (msg.type === 'add_request') handleAddRequest(from, fromName, msg.ts || Date.now());
   else if (msg.type === 'offer') onOffer(msg, from, fromName);
   else if (msg.type === 'ringing') onRinging(msg, from);
@@ -366,6 +402,7 @@ async function publishChatMessage(m) {
   publishing.add(m.id);
   try {
     if (m.kind === 'voice') { await publishVoice(m); return; }
+    if (m.kind === 'media') { await publishMedia(m); return; }
     const ok = m.kind === 'contact'
       ? await sendEncrypted(m.peer,
           P.contactCardMessage({ id:m.id, cardName:m.cardName, cardCode:m.cardCode,
@@ -393,6 +430,202 @@ async function publishVoice(m) {
     m.progress = Math.round((i + 1) / total * 100); renderChat();
   }
   finishPublish(m, true);
+}
+
+// ---------- وسائط الدردشة: صورة/فيديو/مستند (بروتوكول مشترك) ----------
+const pendingMedia = {}; // mediaId -> {meta, parts:{}, from, reqTimer, reqs}
+const mediaCancels = new Set(); // mediaId ألغى المستخدم إرسالها
+async function clearMediaChunks(peer, m) {
+  for (let i = 0; i < (m.chunks || 0); i++)
+    clearRetained(await P.mediaTopicFor(peer, m.mediaId, i));
+}
+async function publishMedia(m, onlyIndices=null) {
+  const blob = await mediaGet(m.mediaId);
+  if (!blob) { if (!onlyIndices) finishPublish(m, false); return false; }
+  const data = new Uint8Array(await blob.arrayBuffer());
+  m.size = data.length; m.chunks = P.mediaChunkCount(data.length);
+  const indices = onlyIndices || [...Array(m.chunks).keys()];
+  for (const i of indices) {
+    if (mediaCancels.has(m.id)) { // إلغاء: امسح ما نُشر ولا تنشر الوصف
+      mediaCancels.delete(m.id); m.status = 'cancelled'; m.progress = null;
+      save(); renderChat(); clearMediaChunks(m.peer, m); return false;
+    }
+    const part = data.subarray(i * P.MEDIA_CHUNK_BYTES, (i + 1) * P.MEDIA_CHUNK_BYTES);
+    if (!await sendRawEncrypted(m.peer, part,
+        await P.mediaTopicFor(m.peer, m.mediaId, i))) {
+      if (!onlyIndices) finishPublish(m, false); return false;
+    }
+    if (!onlyIndices) {
+      m.progress = Math.round((i + 1) / m.chunks * 100); renderChat();
+    }
+  }
+  if (onlyIndices) return true; // إعادة نشر أجزاء ناقصة بطلب media_req
+  // الوصف أخيرًا retained على موضوع الدردشة، وتأكيده/قراءته كالنص
+  const ok = await sendEncrypted(m.peer, P.mediaMessage({
+      msgId:m.id, mediaId:m.mediaId, kind:m.mediaKind, mime:m.mime,
+      size:m.size, chunks:m.chunks, width:m.width, height:m.height,
+      durationMs:m.durationMs, caption:m.caption, thumb:m.thumb, name:m.name,
+      ts:m.time, from:myCode(), fromName:S.name || 'مستخدم آيفون' }),
+    await P.chatTopicFor(m.peer, myCode(), m.id), true);
+  m.progress = null; finishPublish(m, ok);
+  return ok;
+}
+function onMediaChunk(mediaId, index, bytes) {
+  const p = pendingMedia[mediaId]
+    || (pendingMedia[mediaId] = { parts:{}, from:'', reqs:0 });
+  p.parts[index] = bytes;
+  if (p.meta) {
+    const m = chatOf(p.from).find(x => x.mediaId === mediaId);
+    if (m && m.status === 'receiving') {
+      m.received = Object.keys(p.parts).length; save(); renderChat();
+    }
+  }
+  tryCompleteMedia(mediaId);
+}
+function scheduleMediaReq(mediaId) {
+  const p = pendingMedia[mediaId];
+  if (!p || !p.meta || p.reqTimer || p.reqs >= 6) return;
+  // الأجزاء retained وتُسلَّم عند الاشتراك غالبًا؛ إن تأخرت اطلب الناقص
+  p.reqTimer = setTimeout(() => {
+    p.reqTimer = null; p.reqs++;
+    const missing = P.missingMediaChunks(p.parts, p.meta.chunks);
+    if (missing.length && p.from)
+      sendInbox(p.from, P.mediaReqMessage({ mediaId, missing,
+        ts:Date.now(), from:myCode(), fromName:S.name || '' }));
+    scheduleMediaReq(mediaId);
+  }, 4000);
+}
+async function tryCompleteMedia(mediaId) {
+  const p = pendingMedia[mediaId];
+  if (!p || !p.meta) return;
+  if (P.missingMediaChunks(p.parts, p.meta.chunks).length) {
+    scheduleMediaReq(mediaId); return;
+  }
+  clearTimeout(p.reqTimer);
+  let size = 0; for (let i = 0; i < p.meta.chunks; i++) size += p.parts[i].length;
+  const data = new Uint8Array(size); let off = 0;
+  for (let i = 0; i < p.meta.chunks; i++) {
+    data.set(p.parts[i], off); off += p.parts[i].length;
+  }
+  const blob = new Blob([data.subarray(0, p.meta.size)],
+    { type:p.meta.mime || 'application/octet-stream' });
+  await mediaPut(mediaId, blob);
+  const m = chatOf(p.from).find(x => x.mediaId === mediaId);
+  if (m) { m.status = 'done'; m.received = p.meta.chunks;
+    m.read = ui.chatPeer === p.from; save(); }
+  delete pendingMedia[mediaId];
+  ackChat(p.from, p.meta.msgId); // المُرسِل يمسح الأجزاء المحفوظة عند التأكيد
+  clearRetained(await P.chatTopicFor(myCode(), p.from, p.meta.msgId));
+  if (ui.chatPeer !== p.from)
+    notify(contactName(p.from),
+      p.meta.kind === 'photo' ? '📷 صورة' : p.meta.kind === 'video'
+        ? '🎥 مقطع فيديو' : '📄 مستند: ' + (p.meta.name || ''),
+      { tag:'chat-' + p.from, peer:p.from, kind:'message' });
+  if (ui.chatPeer === p.from) sendReadReceipt(p.from);
+  renderChat(); renderTabs(); renderChatList();
+}
+async function sendMedia(peer, prep) {
+  const m = { id:newMsgId(), mediaId:newMsgId() + newMsgId(), peer:P.normalizeCode(peer),
+    mine:true, kind:'media', mediaKind:prep.kind, mime:prep.blob.type || prep.mime,
+    name:prep.name || '', width:prep.width || 0, height:prep.height || 0,
+    durationMs:prep.durationMs || 0, caption:prep.caption || '', thumb:prep.thumb || '',
+    size:prep.blob.size, chunks:P.mediaChunkCount(prep.blob.size),
+    time:Date.now(), status:'pending', progress:0 };
+  await mediaPut(m.mediaId, prep.blob);
+  mediaUrls[m.mediaId] = URL.createObjectURL(prep.blob);
+  chatOf(peer).push(m); save(); publishChatMessage(m);
+  maybeClosedAppPush(peer, 'message'); renderChat(); renderChatList();
+}
+// تجهيز صورة: ضغط JPEG بحد أقصى 1600px ونحو 1.5MB + مصغّرة ≤20KB
+function canvasBlob(canvas, quality) {
+  return new Promise(res => canvas.toBlob(res, 'image/jpeg', quality));
+}
+async function thumbFrom(source, w, h) {
+  for (const dim of [320, 240, 160]) {
+    const scale = Math.min(1, dim / Math.max(w, h));
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(w * scale));
+    c.height = Math.max(1, Math.round(h * scale));
+    c.getContext('2d').drawImage(source, 0, 0, c.width, c.height);
+    for (const q of [0.7, 0.55, 0.4]) {
+      const blob = await canvasBlob(c, q);
+      if (!blob) continue;
+      const b64 = b64encode(await blob.arrayBuffer());
+      if (b64.length <= P.MEDIA_THUMB_MAX_B64) return b64;
+    }
+  }
+  return '';
+}
+async function preparePhoto(file) {
+  let bmp = null;
+  try { bmp = await createImageBitmap(file); } catch (_) {}
+  if (!bmp) bmp = await new Promise((res, rej) => {
+    const img = new Image(), url = URL.createObjectURL(file);
+    img.onload = () => { URL.revokeObjectURL(url); res(img); };
+    img.onerror = rej; img.src = url;
+  });
+  const w0 = bmp.width || bmp.naturalWidth, h0 = bmp.height || bmp.naturalHeight;
+  let dim = P.MEDIA_PHOTO_MAX_DIM, blob = null, w = w0, h = h0;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const scale = Math.min(1, dim / Math.max(w0, h0));
+    w = Math.max(1, Math.round(w0 * scale)); h = Math.max(1, Math.round(h0 * scale));
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    c.getContext('2d').drawImage(bmp, 0, 0, w, h);
+    for (const q of [0.85, 0.75, 0.65, 0.55, 0.45]) {
+      blob = await canvasBlob(c, q);
+      if (blob && blob.size <= P.MEDIA_PHOTO_MAX_BYTES) break;
+    }
+    if (blob && blob.size <= P.MEDIA_PHOTO_MAX_BYTES) break;
+    dim = Math.round(dim * 0.75);
+  }
+  if (!blob || blob.size > P.MEDIA_PHOTO_MAX_BYTES)
+    throw new Error('الصورة كبيرة جدًا حتى بعد الضغط');
+  return { kind:'photo', blob, mime:'image/jpeg', width:w, height:h,
+    thumb: await thumbFrom(bmp, w0, h0) };
+}
+async function prepareVideo(file) {
+  if (file.size > P.MEDIA_VIDEO_MAX_BYTES)
+    throw new Error('المقطع أكبر من 6MB — اختر مقطعًا أقصر أو أخف');
+  const url = URL.createObjectURL(file);
+  try {
+    const v = document.createElement('video');
+    v.muted = true; v.playsInline = true; v.preload = 'metadata'; v.src = url;
+    await new Promise((res, rej) => {
+      v.onloadedmetadata = res; v.onerror = rej;
+      setTimeout(rej, 10000);
+    });
+    const durationMs = Math.round((v.duration || 0) * 1000);
+    if (durationMs > P.MEDIA_VIDEO_MAX_MS + 500)
+      throw new Error('المقطع أطول من 30 ثانية — قصّه قبل الإرسال');
+    let thumb = '';
+    try { // لقطة مصغّرة من أول المقطع
+      await new Promise(res => { v.onseeked = res;
+        setTimeout(res, 2000); v.currentTime = Math.min(0.1, v.duration / 2); });
+      if (v.videoWidth) thumb = await thumbFrom(v, v.videoWidth, v.videoHeight);
+    } catch (_) {}
+    return { kind:'video', blob:file, mime:file.type || 'video/mp4',
+      width:v.videoWidth || 0, height:v.videoHeight || 0, durationMs, thumb };
+  } finally { URL.revokeObjectURL(url); }
+}
+async function attachFile(file, asDocument) {
+  if (!file || !ui.chatPeer) return;
+  try {
+    let prep;
+    if (asDocument) {
+      if (file.size > P.MEDIA_DOCUMENT_MAX_BYTES)
+        throw new Error('المستند أكبر من 10MB — لا يمكن إرساله');
+      if (!file.size) throw new Error('الملف فارغ');
+      prep = { kind:'document', blob:file,
+        mime:file.type || 'application/octet-stream',
+        name:P.sanitizeFilename(file.name) };
+    } else if ((file.type || '').startsWith('image/')) prep = await preparePhoto(file);
+    else if ((file.type || '').startsWith('video/')) prep = await prepareVideo(file);
+    else throw new Error('اختر صورة أو مقطع فيديو، أو أرسله كمستند');
+    const caption = prompt('تعليق اختياري — اتركه فارغًا واضغط موافق للإرسال دون تعليق، أو إلغاء لعدم الإرسال');
+    if (caption === null) return;
+    prep.caption = caption.trim().slice(0, 500);
+    await sendMedia(ui.chatPeer, prep);
+  } catch (e) { alert(e.message || 'تعذّر تجهيز الملف'); }
 }
 function flushOutbox() {
   // فقط ما لم يُنشر فعلًا (pending/failed). «أُرسلت» محفوظة retained عند
@@ -424,10 +657,23 @@ async function handleChat(msg, from, fromName) {
   if (msg.type === 'chat_ack') {
     const m = chatOf(from).find(x => x.id === msg.msgId);
     if (m && m.status !== 'read') { m.status = 'delivered'; save(); renderChat(); }
+    if (m && m.kind === 'media') clearMediaChunks(from, m); // وصلت: امسح المحفوظ
+    return;
+  }
+  if (msg.type === 'media_req' && P.isMediaReq(msg)) {
+    // الطرف ينقصه أجزاء: أعد نشرها من نسختي المحلية
+    for (const list of Object.values(S.chats)) {
+      const m = list.find(x => x.mine && x.kind === 'media'
+        && x.mediaId === msg.mediaId);
+      if (m) { publishMedia(m, msg.missing.filter(i => i < m.chunks)); break; }
+    }
     return;
   }
   if (msg.type === 'chat_read') {
-    for (const m of chatOf(from)) if (m.mine && m.time <= msg.upTo) m.status = 'read';
+    for (const m of chatOf(from)) if (m.mine && m.time <= msg.upTo) {
+      m.status = 'read';
+      if (m.kind === 'media') clearMediaChunks(from, m);
+    }
     save(); clearRetained(await P.readTopicFor(myCode(), from)); renderChat(); return;
   }
   upsertContact(fromName, from);
@@ -451,6 +697,31 @@ async function handleChat(msg, from, fromName) {
     if (id) { ackChat(from, id); clearRetained(await P.chatTopicFor(myCode(), from, id)); }
     if (ui.chatPeer === from) sendReadReceipt(from);
     return;
+  }
+  if (msg.type === 'media') {
+    if (!P.isMediaMessage(msg)) return;
+    const p = pendingMedia[msg.mediaId]
+      || (pendingMedia[msg.mediaId] = { parts:{}, from, reqs:0 });
+    p.meta = msg; p.from = from;
+    if (!list.some(x => x.id === msg.msgId)) {
+      list.push({ id:msg.msgId, mediaId:msg.mediaId, peer:from, mine:false,
+        kind:'media', mediaKind:msg.kind, mime:msg.mime, name:msg.name || '',
+        size:msg.size, chunks:msg.chunks, width:msg.width, height:msg.height,
+        durationMs:msg.durationMs, caption:msg.caption || '', thumb:msg.thumb || '',
+        received:Object.keys(p.parts).length, time:msg.ts, status:'receiving',
+        read: ui.chatPeer === from });
+      list.sort((a,b) => a.time - b.time); save();
+      renderChat(); renderTabs(); renderChatList();
+    }
+    if (await mediaGet(msg.mediaId)) { // عندي نسخة كاملة أصلًا (تكرار الوصف)
+      const m = list.find(x => x.id === msg.msgId);
+      if (m && m.status === 'receiving') { m.status = 'done'; save(); renderChat(); }
+      ackChat(from, msg.msgId);
+      clearRetained(await P.chatTopicFor(myCode(), from, msg.msgId));
+      if (ui.chatPeer === from) sendReadReceipt(from);
+      return;
+    }
+    tryCompleteMedia(msg.mediaId); return;
   }
   if (msg.type !== 'chat') return;
   if (msg.kind === 'voice') {
@@ -1224,6 +1495,9 @@ function renderChatList() {
     const last = list.at(-1), typing = presenceLabel(c.code);
     const preview = typing.includes('يكتب') || typing.includes('يسجل') ? typing
       : last ? (last.kind === 'voice' ? '🎤 رسالة صوتية'
+        : last.kind === 'media' ? (last.mediaKind === 'photo' ? '📷 صورة'
+          : last.mediaKind === 'video' ? '🎥 مقطع فيديو'
+          : '📄 مستند: ' + (last.name || ''))
         : last.kind === 'contact' ? '👤 بطاقة جهة: ' + last.cardName : last.body) : '';
     return `<div class="card"><div class="row"><b>${esc(c.name)}</b>${rowButtons(c.code, c.name)}</div>
       <div class="muted">${esc(preview)}</div>
@@ -1448,6 +1722,40 @@ function pickRecipient(cardName, cardCode) {
   $('#pickerList button')?.focus();
 }
 function closePicker() { pendingCard = null; $('#picker').hidden = true; }
+const fmtSize = n => n >= 1e6 ? (n / 1e6).toFixed(1) + ' MB'
+  : Math.max(1, Math.round(n / 1000)) + ' KB';
+function mediaHtml(m) {
+  const url = mediaUrls[m.mediaId] || '';
+  const thumb = m.thumb ? 'data:image/jpeg;base64,' + m.thumb : '';
+  if (m.status === 'done' || (m.mine && m.status !== 'cancelled')) ensureMediaUrl(m);
+  let inner = '';
+  if (m.mediaKind === 'photo') {
+    const src = url || thumb;
+    inner = src ? `<img class="mediaimg" src="${src}" data-media-open="${m.id}" alt="صورة">`
+      : '📷 صورة';
+  } else if (m.mediaKind === 'video') {
+    inner = url
+      ? `<video class="mediavid" src="${url}" controls playsinline preload="metadata"${thumb ? ` poster="${thumb}"` : ''}></video>`
+      : (thumb ? `<img class="mediaimg" src="${thumb}" alt="مقطع فيديو">` : '🎥 مقطع فيديو');
+  } else {
+    inner = `<button class="btn small alt docbtn" data-media-download="${m.id}">📄 ${esc(m.name || 'مستند')}</button>`;
+  }
+  const info = [];
+  if (m.size) info.push(fmtSize(m.size));
+  if (m.mediaKind === 'video' && m.durationMs)
+    info.push(Math.round(m.durationMs / 1000) + ' ث');
+  if (!m.mine && m.status === 'receiving')
+    info.push('جارٍ الاستلام ' + Math.round((m.received || 0) / Math.max(1, m.chunks) * 100) + '%');
+  if (m.mine && m.progress != null && m.status === 'pending')
+    info.push('جارٍ الإرسال ' + m.progress + '%');
+  return inner
+    + (m.caption ? `<div>${linkify(m.caption)}</div>` : '')
+    + (info.length ? `<div class="muted">${info.join(' • ')}</div>` : '')
+    + (m.status === 'done' || m.mine
+      ? `<button class="btn small alt" data-media-download="${m.id}">⬇ حفظ</button>` : '')
+    + (m.mine && m.status === 'pending'
+      ? `<button class="btn small danger" data-media-cancel="${m.id}">إلغاء الإرسال</button>` : '');
+}
 function renderChat() {
   const view = $('#chatView');
   if (!ui.chatPeer) { view.hidden = true; $('#tabs').hidden = false; return; }
@@ -1457,6 +1765,7 @@ function renderChat() {
   const list = chatOf(ui.chatPeer);
   $('#messages').innerHTML = list.map(m => `<div class="bubble ${m.mine ? 'mine' : 'theirs'}">
     ${m.kind === 'contact' ? contactCardHtml(m)
+      : m.kind === 'media' ? mediaHtml(m)
       : m.kind === 'voice'
       ? (m.status === 'receiving' ? '🎤 جارٍ استلام رسالة صوتية…'
         : `<button class="btn small alt" data-play="${m.id}">▶ تشغيل</button> 🎤 ${m.duration || ''} ث${m.mine && m.progress != null && m.status==='pending' ? ' • جارٍ الإرسال ' + m.progress + '%' : ''}`)
@@ -1525,7 +1834,10 @@ document.addEventListener('click', async e => {
     del = e.target.closest('[data-del]'), acc = e.target.closest('[data-accept]'),
     dec = e.target.closest('[data-decline]'), play = e.target.closest('[data-play]'),
     shareCard = e.target.closest('[data-sharecard]'), addCard = e.target.closest('[data-addcard]'),
-    pick = e.target.closest('[data-pick]'), retry = e.target.closest('[data-retry]');
+    pick = e.target.closest('[data-pick]'), retry = e.target.closest('[data-retry]'),
+    mediaOpen = e.target.closest('[data-media-open]'),
+    mediaDl = e.target.closest('[data-media-download]'),
+    mediaCancel = e.target.closest('[data-media-cancel]');
   if (callBtn) startCall(callBtn.dataset.call, callBtn.dataset.name);
   if (chatBtn) openChat(chatBtn.dataset.chat);
   if (del && confirm('حذف هذه الجهة؟')) { S.contacts = S.contacts.filter(c => c.code !== del.dataset.del); save(); render(); }
@@ -1546,6 +1858,32 @@ document.addEventListener('click', async e => {
   if (retry && ui.chatPeer) { // إعادة نشر بنفس msgId/الموضوع فلا تتكرر عند الطرف
     const m = chatOf(ui.chatPeer).find(x => x.id === retry.dataset.retry);
     if (m && m.status === 'failed') { m.status = 'pending'; save(); renderChat(); publishChatMessage(m); } }
+  if (mediaCancel && ui.chatPeer) {
+    const m = chatOf(ui.chatPeer).find(x => x.id === mediaCancel.dataset.mediaCancel);
+    if (m && m.status === 'pending') { mediaCancels.add(m.id);
+      if (!publishing.has(m.id)) { m.status = 'cancelled'; m.progress = null;
+        save(); renderChat(); clearMediaChunks(m.peer, m); } }
+  }
+  if ((mediaOpen || mediaDl) && ui.chatPeer) {
+    const id = (mediaOpen || mediaDl).dataset.mediaOpen
+      || (mediaOpen || mediaDl).dataset.mediaDownload;
+    const m = chatOf(ui.chatPeer).find(x => x.id === id);
+    if (m) {
+      const url = await ensureMediaUrl(m);
+      if (!url) { alert('الملف لم يكتمل استلامه بعد'); }
+      else if (mediaOpen) { $('#mediaViewerImg').src = url;
+        $('#mediaViewer').hidden = false; }
+      else { const a = document.createElement('a'); a.href = url;
+        a.download = m.mediaKind === 'document' ? P.sanitizeFilename(m.name)
+          : 'ittisalna-' + m.mediaId + (m.mediaKind === 'photo' ? '.jpg' : '.mp4');
+        document.body.appendChild(a); a.click(); a.remove(); }
+    }
+  }
+  if (e.target.id === 'attachBtn') $('#attachMenu').hidden = !$('#attachMenu').hidden;
+  if (e.target.id === 'attachMediaBtn') { $('#attachMenu').hidden = true; $('#mediaInput').click(); }
+  if (e.target.id === 'attachDocBtn') { $('#attachMenu').hidden = true; $('#docInput').click(); }
+  if (e.target.id === 'mediaViewer' || e.target.id === 'mediaViewerClose')
+    $('#mediaViewer').hidden = true;
   if (e.target.id === 'pickerClose' || e.target.id === 'picker') closePicker();
 });
 function openChat(code) {
@@ -1565,6 +1903,10 @@ $('#addBtn').onclick = () => {
   if (c.length < 8) { alert('الرمز غير صحيح'); return; }
   upsertContact(name.trim(), c); sendAddRequest(c); render();
 };
+$('#mediaInput').addEventListener('change', e => {
+  attachFile(e.target.files[0], false); e.target.value = ''; });
+$('#docInput').addEventListener('change', e => {
+  attachFile(e.target.files[0], true); e.target.value = ''; });
 $('#sendBtn').onclick = () => {
   const v = $('#chatInput').value.trim(); if (!v || !ui.chatPeer) return;
   $('#chatInput').value = ''; delete S.drafts[ui.chatPeer]; save();

@@ -75,6 +75,17 @@ background:var(--bg);z-index:6;display:flex;flex-direction:column}
 .bubble.mine{background:var(--bubble-mine);align-self:flex-start}
 .bubble.theirs{background:var(--bubble-theirs);align-self:flex-end;border:1px solid var(--border)}
 .bubble a{color:var(--link)}
+.mediaimg,.mediavid{display:block;max-width:100%;max-height:320px;border-radius:12px;margin-bottom:6px}
+.mediavid{width:100%;background:#000}
+.docbtn{max-width:100%;overflow-wrap:anywhere;white-space:normal;text-align:right}
+.bubble .btn{margin:4px 0 0 6px}
+#attachMenu{flex:none;display:flex;gap:8px;padding:8px calc(12px + env(safe-area-inset-right)) 0 calc(12px + env(safe-area-inset-left));background:var(--card)}
+#attachMenu[hidden]{display:none}
+#attachMenu .btn{flex:1}
+#mediaViewer{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:18;display:flex;align-items:center;justify-content:center}
+#mediaViewer[hidden]{display:none}
+#mediaViewer img{max-width:100%;max-height:100%;object-fit:contain}
+#mediaViewerClose{position:absolute;top:calc(12px + env(safe-area-inset-top));inset-inline-start:12px}
 .meta{font-size:12px;color:var(--muted);margin-top:4px}.meta .read{color:#1e88e5;font-weight:bold}
 .inputrow{flex:none;display:flex;gap:8px;padding:10px calc(12px + env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) calc(12px + env(safe-area-inset-left));background:var(--card);border-top:1px solid var(--border)}
 .inputrow .btn{flex:none;white-space:nowrap}
@@ -158,11 +169,23 @@ button{min-height:44px}
     <button class="btn" id="chatCallBtn">📞 اتصال</button>
   </div>
   <div id="messages"></div>
+  <div id="attachMenu" hidden>
+    <button class="btn alt" id="attachMediaBtn">📷 صورة أو فيديو</button>
+    <button class="btn alt" id="attachDocBtn">📄 مستند</button>
+  </div>
   <div class="inputrow">
+    <button class="btn alt" id="attachBtn" title="إرفاق صورة أو فيديو أو مستند">📎</button>
     <button class="btn alt" id="recBtn" title="رسالة صوتية">🎤</button>
     <input id="chatInput" placeholder="اكتب رسالة…" autocomplete="off">
     <button class="btn" id="sendBtn">إرسال</button>
   </div>
+</div>
+
+<input type="file" id="mediaInput" accept="image/*,video/*" hidden>
+<input type="file" id="docInput" hidden>
+<div id="mediaViewer" hidden>
+  <img id="mediaViewerImg" alt="صورة">
+  <button class="btn danger" id="mediaViewerClose">إغلاق</button>
 </div>
 
 <nav id="tabs">
