@@ -362,6 +362,10 @@ const call = { state:'idle', pc:null, stream:null, peer:'', peerName:'', callId:
 const endedCalls = new Set();
 const hangup = { callId:'', to:'', type:'bye', reason:null, timer:null, attempts:0 };
 let ringtone = null;
+// مكالمة انتظار واحدة: عرض وارد أثناء مكالمة حالية، بلا رفض «مشغول»
+// حتى يرفضها المستخدم أو ينهي الحالية ويرد، أو يلغي المتصل/تنتهي المهلة.
+let waiting = null; // {peer, peerName, callId, sdp, expiresAt, timer}
+let waitingBeep = null;
 
 function newPc() {
   const pc = new RTCPeerConnection({ iceServers: P.STUN_SERVERS });
@@ -470,11 +474,23 @@ async function startCall(code, name) {
 function onOffer(msg, from, fromName) {
   const cid = msg.callId;
   if (endedCalls.has(cid)) { sendAck(from, cid); return; }
-  if (cid === call.callId && call.state === 'ringing') return;
+  if (cid === call.callId && call.state !== 'idle') return; // تكرار عرض المكالمة الحالية
+  if (waiting && cid === waiting.callId) return; // تكرار عرض مكالمة الانتظار
   upsertContact(fromName, from);
-  if (call.state !== 'idle') {
+  const action = P.callWaitingAction(call.state, !!waiting, from === call.peer);
+  if (action === 'busy') {
     sendInbox(from, { type:'reject', callId:cid, reason:'busy' });
+    endedCalls.add(cid); earlyIce.delete(cid);
     addHistory(fromName, from, 'missed'); render(); return;
+  }
+  if (action === 'wait') {
+    // لا رفض: المتصل يبقى يرنّ عنده، وعندي شريط انتظار مع تنبيه خفيف.
+    // مرشحات ICE منه تُحفظ في earlyIce برقم مكالمته حتى الرد.
+    waiting = { peer:from, peerName:fromName, callId:cid, sdp:msg.sdp,
+      expiresAt:Date.now() + P.WAITING_TIMEOUT_MS, timer:null };
+    waiting.timer = setTimeout(() => expireWaiting(cid), P.WAITING_TIMEOUT_MS);
+    notify('مكالمة واردة أثناء مكالمة', fromName);
+    startWaitingBeep(); renderCall(); return;
   }
   call.peer = from; call.peerName = fromName; call.callId = cid; call.outgoing = false;
   call.pendingOffer = msg.sdp; call.pendingIce = []; call.remoteSet = false; adoptEarlyIce();
@@ -482,21 +498,78 @@ function onOffer(msg, from, fromName) {
   notify('مكالمة واردة', fromName); startRingtone();
   armCallTimeout(45000);
 }
+// إنهاء مكالمة الانتظار محليًا (رفض/إلغاء/مهلة) مع تسجيلها في السجل
+function clearWaiting(kind) {
+  if (!waiting) return null;
+  const w = waiting; waiting = null;
+  clearTimeout(w.timer); stopWaitingBeep();
+  // عند الرد/الترقية تبقى مرشحات ICE المبكرة لتُعتمد في المكالمة الجديدة
+  if (kind) { endedCalls.add(w.callId); earlyIce.delete(w.callId);
+    addHistory(w.peerName, w.peer, kind); }
+  return w;
+}
+function expireWaiting(cid) {
+  if (!waiting || waiting.callId !== cid) return;
+  clearWaiting('missed'); render();
+}
+function rejectWaiting() {
+  const w = clearWaiting('rejected');
+  if (!w) return;
+  // reject عادية (declined) في البريد + محفوظة على موضوع bye كالرفض العادي،
+  // دون احتلال قناة الإنهاء المتكرر الخاصة بالمكالمة الحالية.
+  const m = { type:'reject', callId:w.callId, reason:'declined' };
+  sendInbox(w.peer, { ...m });
+  P.byeTopicFor(w.peer, myCode()).then(t => sendEncrypted(w.peer, { ...m }, t, true));
+  render();
+}
+async function answerWaiting() { // إنهاء الحالية والرد على المنتظرة
+  if (!waiting) return;
+  const w = clearWaiting(null); // بلا تسجيل: ستُسجَّل كمكالمة واردة عند انتهائها
+  unlockAudio();
+  if (call.state !== 'idle') {
+    const { peer, callId } = call;
+    try { call.dc && call.dc.readyState === 'open' && call.dc.send(P.dcByeMessage(callId)); } catch(_){}
+    sendHangupRepeated(peer, callId, 'bye', null);
+    endCallLocal('انتهت المكالمة');
+  }
+  call.peer = w.peer; call.peerName = w.peerName; call.callId = w.callId; call.outgoing = false;
+  call.pendingOffer = w.sdp; call.pendingIce = []; call.remoteSet = false; adoptEarlyIce();
+  ui.callMessage = '';
+  setCallState('ringing', '📞 مكالمة واردة من ' + w.peerName);
+  await acceptCall();
+}
+// إن انتهت المكالمة الحالية من نفسها وبقيت منتظرة: تصبح رنينًا عاديًا
+// بمهلتها المتبقية، مع رد/رفض كأي مكالمة واردة.
+function promoteWaiting() {
+  if (!waiting || call.state !== 'idle') return;
+  const w = clearWaiting(null);
+  call.peer = w.peer; call.peerName = w.peerName; call.callId = w.callId; call.outgoing = false;
+  call.pendingOffer = w.sdp; call.pendingIce = []; call.remoteSet = false; adoptEarlyIce();
+  ui.callMessage = '';
+  setCallState('ringing', '📞 مكالمة واردة من ' + w.peerName);
+  notify('مكالمة واردة', w.peerName); startRingtone();
+  armCallTimeout(Math.max(1000, w.expiresAt - Date.now()));
+}
 async function acceptCall() {
   stopRingtone(); unlockAudio();
+  const cid = call.callId;
   try {
     call.stream = await getMic();
+    if (call.callId !== cid || call.state === 'idle') { // ألغى المتصل أثناء فتح الميكروفون
+      call.stream.getTracks().forEach(t => t.stop()); call.stream = null; return; }
     call.pc = newPc();
     call.stream.getTracks().forEach(t => call.pc.addTrack(t, call.stream));
     await call.pc.setRemoteDescription({ type:'offer', sdp:call.pendingOffer });
     call.remoteSet = true; flushIce();
     const ans = await call.pc.createAnswer();
     await call.pc.setLocalDescription(ans);
+    if (call.callId !== cid || call.state === 'idle') return; // أُلغيت أثناء الرد
     await sendInbox(call.peer,
       { type:'answer', callId:call.callId, sdp:P.mungeSdp(call.pc.localDescription.sdp) });
     setCallState('connecting', 'جارٍ الاتصال…');
     armCallTimeout(30000);
   } catch (e) {
+    if (call.callId !== cid || call.state === 'idle') return;
     const msg = call.stream ? 'تعذّر الرد على المكالمة (' + (e.name || e) + ')' : micErrorMessage(e);
     rejectCall(); ui.callMessage = msg; renderCall();
     setTimeout(() => { ui.callMessage=''; renderCall(); }, 6000);
@@ -534,6 +607,11 @@ function sendAck(to, cid) { sendInbox(to, { type:'bye_ack', callId:cid }); }
 function onByeReject(msg, from, fromName) {
   sendAck(from, msg.callId);
   P.byeTopicFor(myCode(), from).then(clearRetained);
+  if (waiting && msg.callId === waiting.callId) {
+    // ألغى المتصل المنتظر (أو انتهت مهلته عنده): يختفي الشريط وتُسجَّل فائتة،
+    // والمكالمة الحالية لا تتأثر.
+    clearWaiting('missed'); render(); return;
+  }
   if (msg.callId === call.callId && call.state !== 'idle') {
     const wasRinging = call.state === 'ringing';
     endCallLocal(msg.type === 'reject'
@@ -589,6 +667,7 @@ function endCallLocal(message, forceKind) {
   try { call.stream && call.stream.getTracks().forEach(t => t.stop()); } catch(_){}
   try { call.pc && call.pc.close(); } catch(_){}
   Object.assign(call, { state:'idle', pc:null, stream:null, dc:null, startedAt:0, pendingOffer:null });
+  if (waiting) { promoteWaiting(); render(); publishPresence(); return; }
   ui.callMessage = message; render(); publishPresence();
   setTimeout(() => { ui.callMessage = ''; renderCall(); }, 4000);
 }
@@ -618,6 +697,23 @@ function startRingtone() {
   navigator.vibrate?.([300,200,300]);
 }
 function stopRingtone() { if (ringtone) { clearInterval(ringtone); ringtone = null; } }
+// تنبيه انتظار خفيف أثناء المكالمة: صفارة قصيرة هادئة كل 4 ثوانٍ
+// (أخف من الجرس حتى لا يزعج المكالمة الحالية) + اهتزاز قصير.
+function startWaitingBeep() {
+  stopWaitingBeep();
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    const ctx = audioCtx;
+    const beep = () => { if (!waiting || ctx.state !== 'running') return;
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.frequency.value = 660; g.gain.value = 0.04; o.connect(g).connect(ctx.destination);
+      o.start(); o.stop(ctx.currentTime + 0.15); };
+    beep(); waitingBeep = setInterval(beep, 4000);
+  } catch(_){}
+  navigator.vibrate?.([80]);
+}
+function stopWaitingBeep() { if (waitingBeep) { clearInterval(waitingBeep); waitingBeep = null; } }
 function notify(title, body) {
   if ('Notification' in window && Notification.permission === 'granted' && document.visibilityState !== 'visible')
     new Notification(title, { body });
@@ -853,9 +949,14 @@ function renderCall() {
       ? '<button class="btn green" id="acceptBtn">✅ رد</button><button class="btn danger" id="rejectBtn">🚫 رفض</button>'
       : '<button class="btn danger" id="hangBtn">📵 إنهاء</button>') +
     (call.state === 'inCall' ? '<button class="btn alt" id="muteBtn">🔇 كتم</button>' : '') +
-    (ui.audioBlocked ? '<button class="btn green" id="audioBtn">🔊 اضغط لتشغيل الصوت</button>' : '');
+    (ui.audioBlocked ? '<button class="btn green" id="audioBtn">🔊 اضغط لتشغيل الصوت</button>' : '') +
+    (waiting ? `<div class="waiting"><span>📞 مكالمة واردة من ${esc(waiting.peerName)} (انتظار)</span>` +
+      '<button class="btn danger" id="waitRejectBtn">رفض</button>' +
+      '<button class="btn green" id="waitAnswerBtn">إنهاء الحالية والرد</button></div>' : '');
   const a = $('#acceptBtn'), r = $('#rejectBtn'), h = $('#hangBtn'), mu = $('#muteBtn');
   if (a) a.onclick = acceptCall; if (r) r.onclick = rejectCall; if (h) h.onclick = hangupCall;
+  const wr = $('#waitRejectBtn'), wa = $('#waitAnswerBtn');
+  if (wr) wr.onclick = rejectWaiting; if (wa) wa.onclick = answerWaiting;
   const ab = $('#audioBtn');
   if (ab) ab.onclick = () => { unlockAudio();
     $('#remoteAudio').play().then(() => { ui.audioBlocked = false; renderCall(); }).catch(()=>{}); };

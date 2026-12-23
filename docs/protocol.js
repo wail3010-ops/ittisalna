@@ -200,3 +200,16 @@ export function iceCandidateFromMsg(msg) {
     sdpMLineIndex: typeof msg.mline === 'number' ? msg.mline : null,
     candidate: msg.candidate };
 }
+
+// انتظار مكالمة (call waiting) — البروتوكول نفسه دون أي رسالة جديدة:
+// عرض وارد أثناء مكالمة/اتصال لا يُرفض «مشغول» بل ينتظر (والمتصل يبقى
+// في حالة الاتصال/الرنين عنده)، والرفض/الإنهاء برسائل reject/bye نفسها
+// كما في أندرويد. مكالمة انتظار واحدة فقط؛ ما زاد يأخذ reject busy.
+export const WAITING_TIMEOUT_MS = 45000; // مثل مهلة الرنين العادية
+export function callWaitingAction(state, hasWaiting, samePeer) {
+  if (state === 'idle') return 'ring';
+  if (!hasWaiting && !samePeer
+      && (state === 'inCall' || state === 'connecting' || state === 'calling'))
+    return 'wait';
+  return 'busy'; // رنين وارد لم يُردّ بعد، أو انتظار ممتلئ، أو نفس الطرف الحالي
+}
