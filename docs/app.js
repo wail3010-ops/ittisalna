@@ -3554,7 +3554,7 @@ function refreshContactsSettings() {
   if (ui.tab === 'settings') renderSettings();
 }
 // صفحة الإعدادات ⚙️: كل ما ليس جهاتٍ بذاتها، بتحذيراته كما هي.
-const WEB_VERSION = 'v28'; // يوافق كاش sw.js ittisalna-v28
+const WEB_VERSION = 'v29'; // يوافق كاش sw.js ittisalna-v29
 function renderSettings() {
   const el = $('#settingsList'); if (!el) return;
   el.innerHTML = `<div class="card">
@@ -5213,6 +5213,8 @@ function renderGames() {
       <button class="kindplay" data-game-new="${kind}">🎮 العب</button></div>
       <div class="kinddesc">${m.desc} • ${m.min === m.max ? m.min + ' لاعبين'
         : m.min + '-' + m.max + ' لاعبين'}</div>
+      <button class="btn small alt kindrules"
+        data-game-rules="${kind}">؟ طريقة اللعب</button>
       ${rec ? `<div class="kindrec">🏆 نقاطي: فوز ${rec.wins} • خسارة ${rec.losses}
         • تعادل ${rec.draws} • نقاط ${rec.points}</div>` : ''}</div>`;
   }).join('') + '</div>';
@@ -5380,32 +5382,21 @@ function scoreboardHtml(game) {
       ${game.accepted.includes(p.code) ? '' : ' • بانتظار القبول'}</span>`;
   }).join('') + '</div>';
 }
-const OKEY_RULES_HTML = `<details class="rules"><summary>📖 قواعد أوكي التركية</summary>
-106 قطع: 4 ألوان (أحمر/أسود/برتقالي/أخضر مزرق) أرقام 1-13 بنسختين
-+ جوكران كاذبان. تُكشف قطعة <b>المؤشر</b>، و<b>الأوكي</b> هو قطعة نفس
-لون المؤشر برقمه +1 (بعد 13 يأتي 1) بنسختيه ويحل محل أي قطعة،
-و<b>الجوكر الكاذب</b> يحل محل وجه الأوكي فقط. البادئ يأخذ 15 قطعة
-ويرمي أولًا دون سحب، والباقون 14. في دورك اسحب من الرزمة أو خذ آخر
-قطعة مرمية، ثم ارمِ قطعة. <b>الإنهاء:</b> رتّب 14 قطعة مجموعات
-(3-4 نفس الرقم بألوان مختلفة) أو سلاسل (3+ نفس اللون متتالية؛
-12-13-1 صحيحة وتنتهي عند 1، و13-1-2 غير صحيحة) أو 7 أزواج
-(çift)، ثم ارمِ القطعة الأخيرة. <b>النقاط:</b> الفائز +100، وكل خاسر يخسر مجموع قيم قطعه
-(الرقم كما هو، والأوكي 25 والجوكر الكاذب بوجه الأوكي)؛ الإنهاء
-بالأزواج يضاعف الكل ×2، والإنهاء برمي الأوكي نفسه يضاعف ×2،
-ويجتمعان ×4. <b>gösterme:</b> قبل أول رمية، من بيده قطعة مطابقة
-للمؤشر يُظهرها فيأخذ +50. إن نفدت الكومة فتعادل. رتّب رفّك بالسحب أو لمس قطعتين للتبديل أو أزرار
-الفرز.</details>`;
-const HUROOF_RULES_HTML = `<details class="rules"><summary>📖 قواعد حروف</summary>
-لوحة سداسية 5×5 فيها 25 حرفًا عربيًا بلا تكرار، وفريقان:
-<b>🟢 الأخضر</b> يصل <b>أعلى</b> اللوحة <b>بأسفلها</b> (الحدّان
-الأخضران)، و<b>🔴 الأحمر</b> يصل <b>يمينها بيسارها</b> (الحدّان
-الأحمران). الأخضر يبدأ. في دور فريقك اختر أي حرف غير مملوك،
-فيظهر سؤال إجابته تبدأ بذلك الحرف ولكم <b>30 ثانية</b> للإجابة
-(أي لاعب من الفريق يستطيع الاختيار والإجابة). الإجابة الصحيحة
-تلوّن الخلية بلون فريقك <b>ويبقى الدور لكم</b>، والخاطئة أو
-انتهاء الوقت ينقل الدور للفريق الآخر وتبقى الخلية حرة. أول فريق
-يصل طرفيه بسلسلة متصلة من خلاياه يفوز. المضيف هو الحكم ويستطيع
-تجاوز الإجابة (صحيحة/خاطئة) أثناء السؤال.</details>`;
+// v1.37: شرح «؟ طريقة اللعب» لكل لعبة (النصوص في games.js
+// GAME_RULES) — نافذة بخط كبير وزر إغلاق واضح.
+function showGameRules(kind) {
+  const meta = G.GAME_KINDS[kind] || G.REMOVED_GAME_KINDS[kind];
+  const body = G.GAME_RULES[kind];
+  if (!meta || !body) return;
+  $('#groupModalTitle').textContent =
+    '؟ طريقة لعب ' + meta.icon + ' ' + meta.label;
+  $('#groupModalBody').innerHTML =
+    `<div class="gamerules">${esc(body)}</div>`;
+  const box = $('#groupModalBtns');
+  box.innerHTML = '<button class="btn" data-gmodal="close">إغلاق</button>';
+  box.querySelector('[data-gmodal]').onclick = closeGroupModal;
+  $('#groupModal').hidden = false;
+}
 function renderGameView() {
   try { renderGameViewInner(); } catch (err) { gameError(err); }
 }
@@ -5468,8 +5459,6 @@ function renderGameViewInner() {
              رفض الجولة</button>` : ''}</div>`;
     }
   }
-  if (game.kind === 'okey') html += OKEY_RULES_HTML;
-  if (game.kind === 'huroof') html += HUROOF_RULES_HTML;
   body.innerHTML = html;
   syncGameSoundBtn();
   maybeGameOutcomeSound(game);
@@ -5916,9 +5905,11 @@ document.addEventListener('click', e => {
   const btn = e.target.closest('[data-game-new],[data-game-peer],'
     + '[data-game-group],[data-game-open],[data-game-accept],'
     + '[data-game-decline],[data-game-start],[data-game-rematch],'
-    + '[data-game-remove],[data-game-banner-dismiss],[data-gmove]');
+    + '[data-game-remove],[data-game-banner-dismiss],[data-gmove],'
+    + '[data-game-rules]');
   if (!btn) return;
   const d = btn.dataset;
+  if (d.gameRules) { showGameRules(d.gameRules); return; }
   if (d.gameNew) { openGameCreate({ kind: d.gameNew }); return; }
   if (d.gamePeer) {
     openGameCreate({ peer: d.gamePeer, peerName: d.name }); return;
@@ -6132,6 +6123,11 @@ document.addEventListener('click', e => {
   }
 });
 $('#gameBackBtn').onclick = () => { ui.gameId = null; ui.tab = 'games'; render(); };
+const _grb = $('#gameRulesBtn');
+if (_grb) _grb.onclick = () => {
+  const game = ui.gameId && S.games[ui.gameId];
+  if (game) showGameRules(game.kind);
+};
 const _gsb = $('#gameSoundBtn');
 if (_gsb) _gsb.onclick = () => {
   S.gameSound = S.gameSound === false; save();

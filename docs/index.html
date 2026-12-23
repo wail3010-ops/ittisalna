@@ -330,8 +330,11 @@ html[data-theme=dark] .gamekindcard .kindrec{color:hsl(var(--hue,174) 85% 75%)}
 .gameactivecard.warn{border-inline-start-color:#ef6c00}
 @media (prefers-reduced-motion:reduce){.hexcell.pickable,.hexcell.asking,
 .scoreboard .chip.huroofteam1.turn,.scoreboard .chip.huroofteam2.turn{animation:none}}
-details.rules{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:12px;margin:12px 0;line-height:2}
-details.rules summary{font-weight:bold;cursor:pointer;font-size:17px}
+/* v1.37: زر وشرح «؟ طريقة اللعب» بخط كبير */
+#gameView .chathead{flex-wrap:wrap}
+#gameRulesBtn{font-size:17px;font-weight:bold}
+.gamerules{font-size:19px;line-height:2;white-space:pre-line}
+.kindrules{margin-top:9px}
 .game-countdown{display:inline-block;min-width:10ch;text-align:center;font-variant-numeric:tabular-nums;font-weight:700}
 .game-countdown.urgent{color:#e65100}
 </style>
@@ -403,6 +406,7 @@ details.rules summary{font-weight:bold;cursor:pointer;font-size:17px}
   <div class="chathead">
     <button class="btn alt" id="gameBackBtn">رجوع</button>
     <div class="who"><b id="gameTitle">🎮 لعبة</b><div class="muted" id="gameSub"></div></div>
+    <button class="btn" id="gameRulesBtn">؟ طريقة اللعب</button>
     <button class="btn alt" id="gameSoundBtn" aria-label="كتم أصوات الألعاب" title="أصوات الألعاب">🔊</button>
     <button class="btn danger" id="gameQuitBtn">إنهاء اللعبة</button>
   </div>
