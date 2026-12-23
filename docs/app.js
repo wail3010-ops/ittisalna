@@ -132,7 +132,9 @@ if (!S.handledAdds || typeof S.handledAdds !== 'object') S.handledAdds = {};
 // الألعاب: ألعاب نشطة/دعوات محليًا + نقاط متراكمة لكل لعبة
 if (!S.games || typeof S.games !== 'object' || Array.isArray(S.games)) S.games = {};
 for (const [id, g] of Object.entries(S.games))
-  if (!g || !G.isGameKind(g.kind) || !Array.isArray(g.players)
+  // لعبة مُزالة (شطرنج) تبقى محفوظة لتظهر برسالة الإزالة وزر حذف
+  if (!g || (!G.isGameKind(g.kind) && !G.isRemovedGameKind(g.kind))
+      || !Array.isArray(g.players)
       || g.status === 'quit') delete S.games[id];
 if (!S.gameScores || typeof S.gameScores !== 'object') S.gameScores = {};
 const isContact = code => P.isContactCode(S.contacts, code);
@@ -3196,17 +3198,21 @@ function renderStatus() {
   $('#status').textContent = connected ? '🟢 متصل وجاهز لاستقبال المكالمات' : '⏳ جارٍ الاتصال…';
   $('#status').className = connected ? 'ok' : 'wait';
 }
+// شريط سفلي بأيقونات فقط (طلب وائل): 📞 💬 👥 🎮 كبيرة، والشارة
+// فوق الأيقونة، والاسم العربي في aria-label/title لقارئ الشاشة.
+const TAB_ICONS = { calls:['📞','المكالمات'], chat:['💬','الدردشة'],
+  contacts:['👥','الجهات'], games:['🎮','الألعاب'] };
 function renderTabs() {
-  const u = totalUnread(), req = S.addRequests.length;
+  const counts = { chat: totalUnread(), contacts: S.addRequests.length,
+    games: gameBadgeCount() };
   document.querySelectorAll('#tabs button').forEach(b => {
+    const [icon, label] = TAB_ICONS[b.dataset.tab] || ['•', ''];
+    const n = counts[b.dataset.tab] || 0;
     b.classList.toggle('active', b.dataset.tab === ui.tab && !ui.chatPeer && !ui.chatGroup && !ui.gameId);
-    if (b.dataset.tab === 'chat') b.innerHTML = `💬 الدردشة${u ? ` <b class="badge">${u}</b>` : ''}`;
-    if (b.dataset.tab === 'games') {
-      const n = gameBadgeCount();
-      b.innerHTML = `🎮 الألعاب${n ? ` <b class="badge">${n}</b>` : ''}`;
-    }
-    if (b.dataset.tab === 'contacts')
-      b.innerHTML = `👥 الجهات${req ? ` <b class="badge">${req}</b>` : ''}`;
+    b.setAttribute('aria-label', n ? `${label} (${n})` : label);
+    b.title = label;
+    b.innerHTML = `<span aria-hidden="true">${icon}</span>`
+      + (n ? `<b class="badge" aria-hidden="true">${n}</b>` : '');
   });
 }
 // طلبات إضافة معلّقة (حقيقية أو محوَّلة من محاولة حجبها «جهاتي فقط»):
@@ -4387,7 +4393,8 @@ const isMyGameTurn = game => game.status === 'playing' && game.state
     : game.state.turn === myCode())
   && !(game.kind === 'wordguess' && game.host === myCode());
 function gameBadgeCount() {
-  return gameList().filter(g => g.status === 'invited' || isMyGameTurn(g)).length;
+  return gameList().filter(g => G.isGameKind(g.kind)
+    && (g.status === 'invited' || isMyGameTurn(g))).length;
 }
 async function clearGameTopic(code, gameId) {
   const topic = await P.gameTopicFor(code, gameId);
@@ -4523,6 +4530,11 @@ function createGame(kind, others, opts = {}) {
   const players = [{ code: myCode(), name: S.name || 'أنا' },
     ...others.filter(p => p.code !== myCode() && !isBlocked(p.code))];
   const meta = G.GAME_KINDS[kind];
+  if (!meta) { // لعبة مُزالة/مجهولة لا تُنشأ
+    alert(G.isRemovedGameKind(kind)
+      ? G.REMOVED_GAME_KINDS[kind].message : 'لعبة غير متاحة');
+    return null;
+  }
   if (players.length < meta.min || players.length > meta.max) {
     alert('عدد اللاعبين في «' + meta.label + '» من ' + meta.min
       + ' إلى ' + meta.max); return null;
@@ -4593,11 +4605,39 @@ async function hostStartGame(game, force = false) {
   game.diceSecret = null;
   save(); publishGameState(game); render();
 }
+
+// حماية الألعاب: حالة قديمة/ناقصة لا تُسقط التطبيق ولا تترك شاشة
+// فارغة؛ تُطبَّع المصفوفات، وأي خطأ يظهر رسالة عربية مع رجوع آمن.
+function normalizeGame(game) {
+  if (!game || typeof game !== 'object') return null;
+  if (!Array.isArray(game.players)) game.players = [];
+  game.players = game.players.filter(p => p && p.code);
+  if (!Array.isArray(game.accepted)) game.accepted = [];
+  return game;
+}
+function gameError(err) {
+  try { console.error('game error', err); } catch (_) {}
+  ui.gameId = null; ui.tab = 'games';
+  gameBannerMsg = '⚠️ تعذّر فتح اللعبة. حدّث التطبيق عند الطرفين ثم حاول مرة أخرى.';
+  try { render(); } catch (_) {
+    const v = $('#gameView'); if (v) v.hidden = true;
+    const t = $('#tabs'); if (t) t.hidden = false;
+    alert(gameBannerMsg);
+  }
+}
 function acceptGame(game) {
-  if (!game.accepted.includes(myCode())) game.accepted.push(myCode());
-  game.status = 'waiting'; game.updated = Date.now(); save();
-  for (const p of game.players) sendGameTo(p.code, game, 'accept');
-  ui.gameId = game.id; render();
+  try {
+    if (game && G.isRemovedGameKind(game.kind)) {
+      gameBannerMsg = G.REMOVED_GAME_KINDS[game.kind].message;
+      ui.gameId = null; ui.tab = 'games'; render(); return;
+    }
+    if (!normalizeGame(game) || !G.GAME_KINDS[game.kind])
+      throw new Error('unknown game');
+    if (!game.accepted.includes(myCode())) game.accepted.push(myCode());
+    game.status = 'waiting'; game.updated = Date.now(); save();
+    for (const p of game.players) sendGameTo(p.code, game, 'accept');
+    ui.gameId = game.id; render();
+  } catch (err) { gameError(err); }
 }
 function declineGame(game) {
   for (const p of game.players) sendGameTo(p.code, game, 'decline');
@@ -4735,7 +4775,14 @@ function diceRoll(game) {
 }
 
 async function handleGameMsg(msg, retained) {
-  if (!P.isGameMessage(msg) || !G.isGameKind(msg.kind)) return;
+  if (!P.isGameMessage(msg)) return;
+  // لعبة مُزالة (شطرنج): دعواتها وحركاتها تُتجاهل صامتًا،
+  // وتُمسح نسختها المحفوظة حتى لا تعود عند كل اتصال.
+  if (G.isRemovedGameKind(msg.kind)) {
+    if (retained) queueGameClear(msg.gameId);
+    return;
+  }
+  if (!G.isGameKind(msg.kind)) return;
   const from = P.normalizeCode(msg.from);
   const players = P.normalizeGamePlayers(msg.players);
   if (!players.some(p => p.code === myCode())
@@ -4960,6 +5007,8 @@ setInterval(() => {
 }, 500);
 
 function gameStatusText(game) {
+  if (G.isRemovedGameKind(game.kind))
+    return G.REMOVED_GAME_KINDS[game.kind].message;
   const meta = G.GAME_KINDS[game.kind];
   if (game.status === 'invited')
     return 'دعوة من ' + gameName(game, game.host) + ' — تقبل؟';
@@ -4997,7 +5046,20 @@ function renderGames() {
       ${rec ? `<div class="muted">نقاطي: فوز ${rec.wins} • خسارة ${rec.losses}
         • تعادل ${rec.draws} • نقاط ${rec.points}</div>` : ''}</div>`;
   }).join('');
-  const active = gameList().map(game => {
+  const active = gameList()
+    .filter(g => normalizeGame(g)
+      && (G.GAME_KINDS[g.kind] || G.isRemovedGameKind(g.kind)))
+    .map(game => {
+    if (G.isRemovedGameKind(game.kind)) {
+      const rm = G.REMOVED_GAME_KINDS[game.kind];
+      return `<div class="card">
+        <div class="row"><b>${rm.icon} ${rm.label}</b>
+        <span class="rowbtns">
+        <button class="btn small danger" data-game-remove="${game.id}">حذف</button>
+        </span></div>
+        <div class="muted">${game.players.map(p => esc(gameName(game, p.code))).join('، ')}</div>
+        <div class="muted">${esc(rm.message)}</div></div>`;
+    }
     const m = G.GAME_KINDS[game.kind];
     return `<div class="card${game.status === 'invited' ? ' warn' : ''}">
       <div class="row"><b>${m.icon} ${m.label}</b>
@@ -5020,8 +5082,8 @@ function renderGameBanner() {
   if (call.state !== 'idle' || gcall.state !== 'idle') {
     bar.hidden = true; return; // شريط المكالمة أولى من شريط اللعبة
   }
-  const invite = gameList().find(g => g.status === 'invited');
-  const myTurn = gameList().find(g => isMyGameTurn(g) && ui.gameId !== g.id);
+  const invite = gameList().find(g => g.status === 'invited' && G.GAME_KINDS[g.kind]);
+  const myTurn = gameList().find(g => G.GAME_KINDS[g.kind] && isMyGameTurn(g) && ui.gameId !== g.id);
   if (invite && ui.gameId !== invite.id) {
     bar.hidden = false;
     bar.innerHTML = `<span>🎮 ${esc(gameName(invite, invite.host))}
@@ -5110,10 +5172,15 @@ function openGameCreate(opts = {}) {
   };
 }
 function openGame(gameId) {
-  if (!S.games[gameId]) return;
-  ui.gameId = gameId; ui.chatPeer = null; ui.chatGroup = null;
-  gameBannerMsg = '';
-  render();
+  try {
+    const game = normalizeGame(S.games[gameId]);
+    if (!game) return;
+    if (!G.GAME_KINDS[game.kind] && !G.isRemovedGameKind(game.kind))
+      throw new Error('unknown game kind');
+    ui.gameId = gameId; ui.chatPeer = null; ui.chatGroup = null;
+    gameBannerMsg = '';
+    render();
+  } catch (err) { gameError(err); }
 }
 function huroofTeamsHtml(game) {
   const st = game.state || {};
@@ -5170,9 +5237,24 @@ const HUROOF_RULES_HTML = `<details class="rules"><summary>📖 قواعد حر�
 يصل طرفيه بسلسلة متصلة من خلاياه يفوز. المضيف هو الحكم ويستطيع
 تجاوز الإجابة (صحيحة/خاطئة) أثناء السؤال.</details>`;
 function renderGameView() {
+  try { renderGameViewInner(); } catch (err) { gameError(err); }
+}
+function renderGameViewInner() {
   const view = $('#gameView'); if (!view) return;
-  const game = ui.gameId && S.games[ui.gameId];
+  const game = normalizeGame(ui.gameId && S.games[ui.gameId]);
   if (!game) { view.hidden = true; return; }
+  if (G.isRemovedGameKind(game.kind)) {
+    const rm = G.REMOVED_GAME_KINDS[game.kind];
+    view.hidden = false; $('#tabs').hidden = true;
+    $('#gameTitle').textContent = rm.icon + ' ' + rm.label;
+    $('#gameSub').textContent = rm.message;
+    $('#gameBody').innerHTML = `<div class="card center">
+      <p>${esc(rm.message)}</p>
+      <button class="btn danger" data-game-remove="${game.id}">حذف هذه اللعبة</button>
+      </div>`;
+    return;
+  }
+  if (!G.GAME_KINDS[game.kind]) throw new Error('unknown game kind');
   view.hidden = false; $('#tabs').hidden = true;
   const m = G.GAME_KINDS[game.kind];
   $('#gameTitle').textContent = m.icon + ' ' + m.label;
@@ -5648,7 +5730,7 @@ document.addEventListener('click', e => {
   const btn = e.target.closest('[data-game-new],[data-game-peer],'
     + '[data-game-group],[data-game-open],[data-game-accept],'
     + '[data-game-decline],[data-game-start],[data-game-rematch],'
-    + '[data-game-banner-dismiss],[data-gmove]');
+    + '[data-game-remove],[data-game-banner-dismiss],[data-gmove]');
   if (!btn) return;
   const d = btn.dataset;
   if (d.gameNew) { openGameCreate({ kind: d.gameNew }); return; }
@@ -5661,6 +5743,11 @@ document.addEventListener('click', e => {
     return;
   }
   if (d.gameBannerDismiss) { gameBannerMsg = ''; renderGameBanner(); return; }
+  if (d.gameRemove) { // حذف محلي للعبة مُزالة (شطرنج) بلا إرسال
+    delete S.games[d.gameRemove]; queueGameClear(d.gameRemove);
+    if (ui.gameId === d.gameRemove) { ui.gameId = null; ui.tab = 'games'; }
+    save(); render(); return;
+  }
   const game = S.games[d.gameOpen || d.gameAccept || d.gameDecline
     || d.gameStart || d.gameRematch] || open;
   if (d.gameOpen) { openGame(d.gameOpen); return; }
@@ -5861,7 +5948,10 @@ document.addEventListener('click', e => {
 $('#gameBackBtn').onclick = () => { ui.gameId = null; ui.tab = 'games'; render(); };
 $('#gameQuitBtn').onclick = () => {
   const game = ui.gameId && S.games[ui.gameId];
-  if (game && confirm('إنهاء لعبة «' + G.GAME_KINDS[game.kind].label
+  if (!game) return;
+  const label = (G.GAME_KINDS[game.kind]
+    || G.REMOVED_GAME_KINDS[game.kind] || {}).label || 'لعبة';
+  if (confirm('إنهاء لعبة «' + label
       + '» عند جميع اللاعبين ومسح حالتها المحفوظة؟')) quitGame(game);
 };
 

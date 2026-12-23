@@ -99,8 +99,6 @@ export const GAME_KINDS = {
     desc:'سباق إلى 100 بالسلالم والثعابين' },
   checkers: { label:'داما', icon:'👑', min:2, max:2, hostAuth:false,
     desc:'أسر إلزامي وترقية لملك' },
-  chess: { label:'شطرنج', icon:'♟️', min:2, max:2, hostAuth:false,
-    desc:'حركات قانونية (بلا تبييت/أسر بالتجاوز، ترقية لوزير)' },
   dominoes: { label:'دومينو', icon:'🁢', min:2, max:4, hostAuth:true,
     desc:'طابِق الطرفين وافرغ يدك' },
   ludo: { label:'لودو مبسط', icon:'🏠', min:2, max:4, hostAuth:false,
@@ -122,6 +120,14 @@ export const GAME_KINDS = {
 };
 export const GAME_KIND_LIST = Object.keys(GAME_KINDS);
 export const isGameKind = k => Object.prototype.hasOwnProperty.call(GAME_KINDS, k);
+// ألعاب أُزيلت بطلب المستخدم: ليست في القائمة، دعواتها وحركاتها
+// تُتجاهل، ولعبة قديمة محفوظة تظهر برسالة الإزالة فقط (لا لعب).
+export const REMOVED_GAME_KINDS = {
+  chess: { label:'شطرنج', icon:'♟️',
+    message:'♟️ أُزيلت لعبة الشطرنج من «اتصالنا» ولم تعد متاحة للعب.' },
+};
+export const isRemovedGameKind = k =>
+  Object.prototype.hasOwnProperty.call(REMOVED_GAME_KINDS, k);
 
 const clone = o => JSON.parse(JSON.stringify(o));
 export const playerCodes = players => (players || []).map(p => p.code);
