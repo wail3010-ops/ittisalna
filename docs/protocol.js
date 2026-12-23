@@ -13,6 +13,9 @@
 //             reject{reason:busy|declined} bye bye_ack add_request
 //             ringing (تأكيد أن العرض وصل ويرنّ عند المستقبِل؛
 //             أندرويد القديم لا يعرفه فيتجاهله بلا أي أثر)
+//             video_offer{sdp} video_answer{sdp} video_off
+//             (ترقية مكالمة صوتية جارية إلى فيديو قليل البيانات؛
+//             مرشحات ICE تستمر برسائل ice نفسها وبنفس callId)
 // يعمل في المتصفح وفي Node (WebCrypto) حتى يُختبر آليًا بنفس الكود.
 
 const subtle = globalThis.crypto && globalThis.crypto.subtle;
@@ -100,7 +103,15 @@ export async function decryptMessage(myCode, data) {
  * تقييد Opus بنحو 12 كيلوبت/ثانية أحادي القناة مع DTX/FEC —
  * نفس سطر fmtp الذي يضعه أندرويد في mungeSdp.
  */
+export const VIDEO_MAX_BITRATE_BPS = 250000; // سقف فيديو ~250 كيلوبت/ث
 export function mungeSdp(sdp) {
+  // سقف عرض نطاق قسم الفيديو (b=AS بالكيلوبت/ث) حتى لا يتجاوز الطرف
+  // الآخر ~250kbps مهما كانت كاميرته؛ يُستبدل أي سقف موجود.
+  if (/^m=video /m.test(sdp)) {
+    sdp = sdp.replace(/^b=AS:\d+\r?\n/gm, '');
+    sdp = sdp.replace(/^(m=video [^\r\n]*)(\r\n|\n)/m,
+      '$1$2b=AS:' + Math.round(VIDEO_MAX_BITRATE_BPS / 1000) + '$2');
+  }
   const m = /a=rtpmap:(\d+) opus\/48000\/2/.exec(sdp);
   if (!m) return sdp;
   const pt = m[1];
@@ -254,4 +265,54 @@ export function chatStatusLabel(m) {
     case 'failed': return '⚠️ تعذّر الإرسال';
     default: return '⏳ جارٍ الإرسال…';
   }
+}
+
+
+// رفض المكالمة عند المتصل: «تم الرفض» صريحة ومميزة عن «مشغول»
+// في واجهة المتصل وفي سجل المكالمات (kind مختلف لكلٍّ منهما).
+export function rejectOutcome(reason) {
+  return reason === 'busy'
+    ? { kind:'busy', label:'الطرف الآخر مشغول بمكالمة' }
+    : { kind:'declined', label:'🚫 تم الرفض' };
+}
+
+// مكالمات فيديو قليلة البيانات: تبدأ المكالمة صوتًا، وتفعيل الكاميرا
+// أثناءها إعادة تفاوض (renegotiation) على نفس RTCPeerConnection:
+//   المفعِّل  -> {type:'video_offer', callId, sdp}   (بريد مشفر)
+//   الطرف     -> {type:'video_answer', callId, sdp}  (رد تلقائي: يعرض
+//                الفيديو الوارد فورًا، وكاميرته لا تعمل إلا إن وافق؛
+//                إن وافق لاحقًا أرسل video_offer خاصًا به بنفس الطريقة)
+//   إيقاف الكاميرا -> {type:'video_off', callId} (النسخ القديمة تتجاهله)
+// مرشحات ICE الجديدة تستمر برسائل {type:'ice',callId,...} نفسها.
+// السقف: 320x240 بمعدل 15-20 إطارًا و~250kbps (قيود getUserMedia
+// + معلمات المُرسِل RTCRtpSender + b=AS:250 في SDP المُرسل).
+export const VIDEO_WIDTH = 320;
+export const VIDEO_HEIGHT = 240;
+export const VIDEO_FPS_IDEAL = 15;
+export const VIDEO_FPS_MAX = 20;
+/** قيود كاميرا قليلة البيانات (facingMode: 'user' أمامية/'environment' خلفية). */
+export function videoConstraints(facingMode) {
+  return { audio:false, video:{
+    width:{ ideal:VIDEO_WIDTH, max:VIDEO_WIDTH },
+    height:{ ideal:VIDEO_HEIGHT, max:VIDEO_HEIGHT },
+    frameRate:{ ideal:VIDEO_FPS_IDEAL, max:VIDEO_FPS_MAX },
+    facingMode:{ ideal: facingMode || 'user' } } };
+}
+/** تقدير بيانات الفيديو بالميجابايت/ساعة عند السقف (إرسالًا، دون الصوت). */
+export function videoDataEstimateMBPerHour() {
+  return Math.round(VIDEO_MAX_BITRATE_BPS / 8 * 3600 / 1e6); // ~113
+}
+export const VIDEO_DATA_TEXT = 'فيديو قليل البيانات: حتى ~250kbps'
+  + ' (نحو ' + videoDataEstimateMBPerHour() + 'MB/ساعة إرسالًا)';
+export function videoSignalMessage(type, { callId, sdp, from, fromName, ts }) {
+  const m = { type, callId: String(callId || ''),
+    from: normalizeCode(from), fromName: fromName || '', ts: ts || 0 };
+  if (sdp != null) m.sdp = String(sdp);
+  return m;
+}
+export function isVideoSignal(msg) {
+  if (!msg || !msg.callId) return false;
+  if (msg.type === 'video_off') return true;
+  return (msg.type === 'video_offer' || msg.type === 'video_answer')
+    && typeof msg.sdp === 'string' && msg.sdp.includes('m=video');
 }

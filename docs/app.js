@@ -1,5 +1,6 @@
-// «اتصالنا» — نسخة آيفون (ويب/PWA) متوافقة مع أندرويد v1.11+
-// نفس البروتوكول: رمز دعوة، MQTT مشفر AES-GCM، WebRTC صوت Opus ~12kbps،
+// «اتصالنا» — نسخة آيفون (ويب/PWA) متوافقة مع أندرويد v1.16+
+// نفس البروتوكول: رمز دعوة، MQTT مشفر AES-GCM، WebRTC صوت Opus ~12kbps
+// وفيديو اختياري قليل البيانات (~250kbps) بإعادة تفاوض video_offer/answer،
 // دردشة نصية/صوتية محفوظة retained، حضور/يكتب، وضع داكن.
 import * as P from './protocol.js';
 import { MqttWsClient } from './mqtt.js';
@@ -124,6 +125,9 @@ async function handleMqttMessage(topic, payload, retained) {
   else if (msg.type === 'offer') onOffer(msg, from, fromName);
   else if (msg.type === 'ringing') onRinging(msg, from);
   else if (msg.type === 'answer') onAnswer(msg);
+  else if (msg.type === 'video_offer') onVideoOffer(msg, from);
+  else if (msg.type === 'video_answer') onVideoAnswer(msg, from);
+  else if (msg.type === 'video_off') onVideoOff(msg, from);
   else if (msg.type === 'ice') onIce(msg);
   else if (msg.type === 'reject' || msg.type === 'bye') onByeReject(msg, from, fromName);
   else if (msg.type === 'bye_ack') onByeAck(msg);
@@ -374,7 +378,11 @@ async function sendReadReceipt(peer) {
 // ---------- المكالمات (WebRTC) ----------
 const call = { state:'idle', pc:null, stream:null, peer:'', peerName:'', callId:'',
   outgoing:false, pendingIce:[], remoteSet:false, timer:null, startedAt:0, dc:null,
-  ringingAck:false, ackTimer:null };
+  ringingAck:false, ackTimer:null,
+  // فيديو قليل البيانات: كاميرتي/فيديو الطرف/إعادة التفاوض الجارية
+  videoStream:null, videoSender:null, videoFacing:'user', remoteVideo:false,
+  videoPrompt:false, videoNegotiating:false, videoOfferSent:false, remoteVideoStream:null,
+  videoWanted:false, videoTimer:null };
 const endedCalls = new Set();
 const hangup = { callId:'', to:'', type:'bye', reason:null, timer:null, attempts:0 };
 let ringtone = null;
@@ -389,8 +397,24 @@ function newPc() {
     { type:'ice', callId:call.callId, mid:e.candidate.sdpMid,
       mline:e.candidate.sdpMLineIndex, candidate:e.candidate.candidate }); };
   pc.ontrack = e => {
+    const stream = (e.streams && e.streams[0]) || new MediaStream([e.track]);
+    if (e.track.kind === 'video') {
+      // فيديو الطرف الآخر (صامت هنا؛ صوته يأتي من remoteAudio حتى لا يتكرر)
+      const rv = $('#remoteVideo'); rv.srcObject = stream;
+      call.remoteVideoStream = stream; // إعادة التفعيل قد لا تُطلق ontrack من جديد
+      call.remoteVideo = true;
+      if (!call.videoStream) call.videoPrompt = true; // كاميرتي لا تعمل إلا بموافقتي
+      rv.play().catch(()=>{});
+      e.track.onunmute = () => { call.remoteVideo = true;
+        if (!call.videoStream) call.videoPrompt = true;
+        updateVideoStage(); renderCall(); };
+      e.track.onended = () => { call.remoteVideo = false; call.videoPrompt = false;
+        call.remoteVideoStream = null; rv.srcObject = null;
+        updateVideoStage(); renderCall(); };
+      updateVideoStage(); renderCall(); return;
+    }
     const a = $('#remoteAudio');
-    a.srcObject = (e.streams && e.streams[0]) || new MediaStream([e.track]);
+    a.srcObject = stream;
     a.play().then(() => { ui.audioBlocked = false; renderCall(); })
       .catch(() => { ui.audioBlocked = true; renderCall(); }); // زر 🔊 في شريط المكالمة
   };
@@ -462,6 +486,237 @@ function unlockAudio() {
   if (a && !a.srcObject) a.play().catch(()=>{});
 }
 document.addEventListener('pointerdown', unlockAudio);
+
+// ---------- فيديو قليل البيانات (إعادة تفاوض على نفس الاتصال) ----------
+// تبدأ المكالمة صوتًا؛ تشغيل الكاميرا يرسل video_offer، والطرف يرد
+// تلقائيًا video_answer ويعرض الفيديو الوارد، وكاميرته لا تعمل إلا إن
+// ضغط «تشغيل كاميرتي» فيرسل عندها video_offer خاصًا به. السقف
+// 320x240 و15-20 إطارًا و~250kbps (قيود الكاميرا + معلمات المُرسِل
+// + b=AS:250 في SDP). ICE يستمر برسائل ice نفسها وبنفس callId.
+function updateVideoStage() {
+  const stage = $('#videoStage'), rv = $('#remoteVideo'), lv = $('#localVideo');
+  if (!stage || !rv || !lv) return;
+  if (call.remoteVideo && !rv.srcObject && call.remoteVideoStream)
+    rv.srcObject = call.remoteVideoStream;
+  rv.hidden = !(call.remoteVideo && rv.srcObject);
+  lv.hidden = !(call.videoStream && lv.srcObject);
+  lv.classList.toggle('mirror', call.videoFacing === 'user');
+  stage.hidden = rv.hidden && lv.hidden;
+}
+function stopLocalVideoTracks() {
+  try { call.videoStream && call.videoStream.getTracks().forEach(t => t.stop()); } catch(_){}
+  call.videoStream = null;
+  const lv = $('#localVideo'); if (lv) lv.srcObject = null;
+}
+function clearVideo() {
+  clearTimeout(call.videoTimer);
+  stopLocalVideoTracks();
+  const rv = $('#remoteVideo'); if (rv) rv.srcObject = null;
+  Object.assign(call, { videoSender:null, remoteVideo:false, videoPrompt:false,
+    videoNegotiating:false, videoOfferSent:false, videoWanted:false,
+    remoteVideoStream:null });
+  updateVideoStage();
+}
+function cameraErrorMessage(e) {
+  const name = e && e.name || '';
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
+    return 'الكاميرا غير متاحة هنا: افتح الرابط في سفاري مباشرة أو من أيقونة الشاشة الرئيسية';
+  if (name === 'NotAllowedError' || name === 'SecurityError')
+    return 'رفضت إذن الكاميرا: اسمح بها من إعدادات سفاري (Aa ← إعدادات الموقع ← الكاميرا) ثم حاول';
+  if (name === 'NotFoundError' || name === 'OverconstrainedError')
+    return 'لم يُعثر على كاميرا في الجهاز (' + name + ')';
+  if (name === 'NotReadableError' || name === 'AbortError')
+    return 'الكاميرا مشغولة بتطبيق آخر، أغلقه وحاول (' + name + ')';
+  return 'تعذّر فتح الكاميرا (' + (name || e) + ')';
+}
+async function getCamera(facing) {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
+    throw new Error('getUserMedia unsupported');
+  try {
+    return await navigator.mediaDevices.getUserMedia(P.videoConstraints(facing));
+  } catch (e) {
+    // سفاري قد يرفض بعض القيود (max/frameRate)؛ خفّف تدريجيًا قبل الاستسلام
+    if (!e || !['OverconstrainedError','TypeError','NotFoundError'].includes(e.name)) throw e;
+    try {
+      return await navigator.mediaDevices.getUserMedia({ audio:false, video:{
+        width:P.VIDEO_WIDTH, height:P.VIDEO_HEIGHT,
+        frameRate:P.VIDEO_FPS_MAX, facingMode:facing } });
+    } catch (e2) {
+      if (!e2 || !['OverconstrainedError','TypeError','NotFoundError'].includes(e2.name)) throw e2;
+      return navigator.mediaDevices.getUserMedia({ audio:false, video:true });
+    }
+  }
+}
+async function applyVideoCap(sender) {
+  try {
+    const params = sender.getParameters();
+    if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+    params.encodings[0].maxBitrate = P.VIDEO_MAX_BITRATE_BPS;
+    params.encodings[0].maxFramerate = P.VIDEO_FPS_MAX;
+    await sender.setParameters(params);
+  } catch(_){} // سفاري قد يرفض بعض المعلمات؛ قيود الكاميرا وb=AS يكفيان
+}
+const videoTransceiver = () => call.pc && call.pc.getTransceivers().find(t =>
+  !t.stopped && (t.sender === call.videoSender || t.sender.track?.kind === 'video'
+  || t.receiver.track?.kind === 'video'));
+function videoMessage(text) {
+  ui.videoMessage = text; renderCall();
+  if (text) setTimeout(() => { if (ui.videoMessage === text) { ui.videoMessage = ''; renderCall(); } }, 6000);
+}
+async function sendVideoOffer() {
+  if (!call.pc || call.state === 'idle') return false;
+  call.videoNegotiating = true; call.videoOfferSent = true;
+  try {
+    const offer = await call.pc.createOffer();
+    await call.pc.setLocalDescription(offer);
+    if (call.state === 'idle') return false;
+    const sent = await sendInbox(call.peer, P.videoSignalMessage('video_offer', {
+      callId:call.callId, sdp:P.mungeSdp(call.pc.localDescription.sdp),
+      from:myCode(), fromName:S.name || 'مستخدم آيفون', ts:Date.now() }));
+    if (!sent) throw new Error('send failed');
+    // نسخة قديمة عند الطرف تتجاهل video_offer: لا نعلّق المكالمة للأبد
+    clearTimeout(call.videoTimer);
+    const cid = call.callId;
+    call.videoTimer = setTimeout(async () => {
+      if (call.state === 'idle' || call.callId !== cid || !call.videoOfferSent) return;
+      try { if (call.pc?.signalingState === 'have-local-offer')
+        await call.pc.setLocalDescription({ type:'rollback' }); } catch(_){}
+      try { call.videoSender && call.pc?.removeTrack(call.videoSender); } catch(_){}
+      call.videoSender = null; call.videoOfferSent = false; call.videoNegotiating = false;
+      stopLocalVideoTracks(); updateVideoStage();
+      videoMessage('الطرف الآخر لم يستجب للفيديو — قد تكون نسخته قديمة. المكالمة الصوتية مستمرة');
+    }, 12000);
+    return true;
+  } catch (e) {
+    call.videoNegotiating = false; call.videoOfferSent = false;
+    videoMessage('تعذّر تفعيل الفيديو (' + (e.name || e) + ')، المكالمة الصوتية مستمرة');
+    return false;
+  }
+}
+async function enableVideo() {
+  if (call.state !== 'inCall') return; // تبدأ صوتًا، والفيديو بعد اتصال الصوت
+  if (call.videoStream) return;
+  unlockAudio(); call.videoPrompt = false;
+  let stream;
+  try { stream = await getCamera(call.videoFacing); }
+  catch (e) { videoMessage(cameraErrorMessage(e)); return; }
+  if (call.state === 'idle' || !call.pc) { stream.getTracks().forEach(t => t.stop()); return; }
+  call.videoStream = stream;
+  const lv = $('#localVideo'); lv.srcObject = stream; lv.play().catch(()=>{});
+  updateVideoStage(); renderCall();
+  const track = stream.getVideoTracks()[0];
+  if (!track) { stopLocalVideoTracks(); videoMessage('لا توجد صورة من الكاميرا'); return; }
+  try {
+    const tr = videoTransceiver();
+    if (tr) { // مسار موجود (كنت أشاهد فقط): فعّل الإرسال عليه
+      tr.direction = 'sendrecv';
+      await tr.sender.replaceTrack(track);
+      call.videoSender = tr.sender;
+    } else {
+      call.videoSender = call.pc.addTrack(track, stream);
+    }
+    await applyVideoCap(call.videoSender);
+  } catch (e) {
+    stopLocalVideoTracks(); updateVideoStage();
+    videoMessage('تعذّر تفعيل الفيديو (' + (e.name || e) + ')'); return;
+  }
+  if (call.videoNegotiating && !call.videoOfferSent) {
+    call.videoWanted = true; renderCall(); return; // بعد جواب العرض الوارد
+  }
+  await sendVideoOffer();
+  renderCall();
+}
+async function disableVideo() {
+  if (!call.videoStream && !call.videoSender) return;
+  stopLocalVideoTracks();
+  try { await call.videoSender?.replaceTrack(null); } catch(_){}
+  sendInbox(call.peer, P.videoSignalMessage('video_off', {
+    callId:call.callId, from:myCode(), fromName:S.name || 'مستخدم آيفون', ts:Date.now() }));
+  ui.videoMessage = ''; updateVideoStage(); renderCall();
+}
+async function switchCamera() {
+  const next = call.videoFacing === 'user' ? 'environment' : 'user';
+  if (!call.videoStream) { call.videoFacing = next; renderCall(); return; }
+  const prev = call.videoFacing;
+  stopLocalVideoTracks(); // سفاري لا يفتح كاميرتين معًا غالبًا
+  try {
+    const stream = await getCamera(next);
+    if (call.state === 'idle') { stream.getTracks().forEach(t => t.stop()); return; }
+    call.videoFacing = next; call.videoStream = stream;
+    const lv = $('#localVideo'); lv.srcObject = stream; lv.play().catch(()=>{});
+    await call.videoSender?.replaceTrack(stream.getVideoTracks()[0]);
+    if (call.videoSender) await applyVideoCap(call.videoSender);
+  } catch (e) {
+    call.videoFacing = prev;
+    try { // حاول استعادة الكاميرا السابقة حتى لا تنقطع الصورة
+      const stream = await getCamera(prev);
+      call.videoStream = stream;
+      const lv = $('#localVideo'); lv.srcObject = stream; lv.play().catch(()=>{});
+      await call.videoSender?.replaceTrack(stream.getVideoTracks()[0]);
+    } catch(_){}
+    videoMessage(cameraErrorMessage(e));
+  }
+  updateVideoStage(); renderCall();
+}
+async function onVideoOffer(msg, from) {
+  if (!P.isVideoSignal(msg) || msg.callId !== call.callId || from !== call.peer
+      || call.state === 'idle' || !call.pc) return;
+  if (call.videoOfferSent && call.pc.signalingState === 'have-local-offer') {
+    // فعّلنا الفيديو معًا في نفس اللحظة (glare): صاحب الرمز الأصغر يتراجع
+    // عن عرضه ويرد على عرض الطرف ثم يعيد إرسال عرضه، والآخر يتجاهل
+    // العرض الوارد وينتظر جواب عرضه — فلا يدور الطرفان في حلقة.
+    if (myCode() > call.peer) return;
+    try { await call.pc.setLocalDescription({ type:'rollback' }); } catch(_){ return; }
+    clearTimeout(call.videoTimer);
+    call.videoOfferSent = false; call.videoWanted = !!call.videoStream;
+  }
+  call.videoNegotiating = true;
+  try {
+    await call.pc.setRemoteDescription({ type:'offer', sdp:msg.sdp });
+    call.remoteSet = true; flushIce();
+    call.remoteVideo = true;
+    if (!call.videoStream) call.videoPrompt = true;
+    const tr = videoTransceiver();
+    if (tr && call.videoStream) tr.direction = 'sendrecv';
+    const ans = await call.pc.createAnswer();
+    await call.pc.setLocalDescription(ans);
+    if (call.state === 'idle') return;
+    await sendInbox(call.peer, P.videoSignalMessage('video_answer', {
+      callId:call.callId, sdp:P.mungeSdp(call.pc.localDescription.sdp),
+      from:myCode(), fromName:S.name || 'مستخدم آيفون', ts:Date.now() }));
+    if (call.videoSender) await applyVideoCap(call.videoSender);
+    ui.videoMessage = '';
+  } catch (e) {
+    videoMessage('تعذّر استقبال الفيديو (' + (e.name || e) + ')، المكالمة الصوتية مستمرة');
+  } finally {
+    call.videoNegotiating = false; updateVideoStage(); renderCall();
+  }
+  if (call.videoWanted && call.videoStream && call.state !== 'idle') {
+    call.videoWanted = false; await sendVideoOffer(); renderCall();
+  }
+}
+async function onVideoAnswer(msg, from) {
+  if (!P.isVideoSignal(msg) || msg.callId !== call.callId || from !== call.peer
+      || call.state === 'idle' || !call.pc) return;
+  try {
+    await call.pc.setRemoteDescription({ type:'answer', sdp:msg.sdp });
+    call.remoteSet = true; flushIce();
+    clearTimeout(call.videoTimer);
+    call.videoOfferSent = false; call.videoNegotiating = false;
+    ui.videoMessage = '';
+  } catch (e) {
+    call.videoOfferSent = false; call.videoNegotiating = false;
+    videoMessage('تعذّر إكمال الفيديو (' + (e.name || e) + ')، المكالمة الصوتية مستمرة');
+  }
+  updateVideoStage(); renderCall();
+}
+function onVideoOff(msg, from) {
+  if (msg.callId !== call.callId || from !== call.peer) return;
+  call.remoteVideo = false; call.videoPrompt = false;
+  const rv = $('#remoteVideo'); if (rv) rv.srcObject = null;
+  updateVideoStage(); renderCall();
+}
+
 async function startCall(code, name) {
   if (call.state !== 'idle') return;
   unlockAudio();
@@ -469,7 +724,7 @@ async function startCall(code, name) {
     renderCall(); setTimeout(() => { ui.callMessage=''; renderCall(); }, 4000); return; }
   call.peer = P.normalizeCode(code); call.peerName = name || contactName(code);
   call.callId = newMsgId(); call.outgoing = true; call.pendingIce = []; call.remoteSet = false; adoptEarlyIce();
-  call.ringingAck = false; clearTimeout(call.ackTimer);
+  call.ringingAck = false; clearTimeout(call.ackTimer); ui.videoMessage = '';
   setCallState('calling', P.outgoingCallLabel(call.peerName, false, 0));
   try {
     call.stream = await getMic();
@@ -599,6 +854,8 @@ async function acceptCall() {
     call.stream.getTracks().forEach(t => call.pc.addTrack(t, call.stream));
     await call.pc.setRemoteDescription({ type:'offer', sdp:call.pendingOffer });
     call.remoteSet = true; flushIce();
+    if ((call.pendingOffer || '').includes('m=video')) {
+      call.remoteVideo = true; call.videoPrompt = true; }
     const ans = await call.pc.createAnswer();
     await call.pc.setLocalDescription(ans);
     if (call.callId !== cid || call.state === 'idle') return; // أُلغيت أثناء الرد
@@ -619,6 +876,8 @@ async function onAnswer(msg) {
     await call.pc.setRemoteDescription({ type:'answer', sdp:msg.sdp });
   } catch (e) { endCallLocal('تعذّر إكمال الاتصال (' + (e.name || e) + ')'); return; }
   call.remoteSet = true; flushIce();
+  if ((msg.sdp || '').includes('m=video')) {
+    call.remoteVideo = true; call.videoPrompt = true; }
   clearTimeout(call.ackTimer);
   setCallState('connecting', 'جارٍ إكمال الاتصال…');
   armCallTimeout(30000);
@@ -629,7 +888,10 @@ function onIce(msg) {
   const c = P.iceCandidateFromMsg(msg);
   if (!c || !msg.callId || endedCalls.has(msg.callId)) return;
   if (msg.callId === call.callId && call.state !== 'idle') {
-    if (call.pc && call.remoteSet) call.pc.addIceCandidate(c).catch(()=>{});
+    // أثناء إعادة تفاوض الفيديو تُحفظ المرشحات حتى يُثبَّت الوصف الجديد،
+    // وإلا رفضها المتصفح لأن قسم الفيديو لم يُعرف بعد.
+    if (call.pc && call.remoteSet && !call.videoNegotiating)
+      call.pc.addIceCandidate(c).catch(()=>{});
     else call.pendingIce.push(c);
   } else {
     const list = earlyIce.get(msg.callId) || [];
@@ -641,7 +903,7 @@ function adoptEarlyIce() {
   const list = earlyIce.get(call.callId);
   if (list) { call.pendingIce.push(...list); earlyIce.delete(call.callId); }
 }
-function flushIce() { for (const c of call.pendingIce) call.pc.addIceCandidate(c).catch(()=>{}); call.pendingIce = []; }
+function flushIce() { if (!call.pc) return; for (const c of call.pendingIce) call.pc.addIceCandidate(c).catch(()=>{}); call.pendingIce = []; }
 function sendAck(to, cid) { sendInbox(to, { type:'bye_ack', callId:cid }); }
 function onByeReject(msg, from, fromName) {
   sendAck(from, msg.callId);
@@ -653,9 +915,15 @@ function onByeReject(msg, from, fromName) {
   }
   if (msg.callId === call.callId && call.state !== 'idle') {
     const wasRinging = call.state === 'ringing';
-    endCallLocal(msg.type === 'reject'
-      ? (msg.reason === 'busy' ? 'الطرف الآخر مشغول بمكالمة' : 'رفض الطرف الآخر المكالمة')
-      : (wasRinging ? 'مكالمة فائتة من ' + call.peerName : 'انتهت المكالمة'), wasRinging ? 'missed' : null);
+    if (msg.type === 'reject') {
+      // «تم الرفض» واضحة للمتصل ومميزة عن «مشغول» في الشاشة والسجل
+      const outcome = P.rejectOutcome(msg.reason);
+      navigator.vibrate?.([200]);
+      endCallLocal(outcome.label, outcome.kind);
+    } else {
+      endCallLocal(wasRinging ? 'مكالمة فائتة من ' + call.peerName : 'انتهت المكالمة',
+        wasRinging ? 'missed' : null);
+    }
   } else if (msg.callId && !endedCalls.has(msg.callId) && from !== myCode()) {
     endedCalls.add(msg.callId);
     if (Date.now() - (msg.ts || 0) < 180000) { upsertContact(fromName, from); addHistory(fromName, from, 'missed'); render(); }
@@ -703,6 +971,7 @@ function endCallLocal(message, forceKind) {
   addHistory(call.peerName, call.peer, kind, dur);
   endedCalls.add(call.callId);
   stopRingtone(); clearTimeout(call.timer); clearTimeout(call.ackTimer); call.ringingAck = false;
+  clearVideo(); ui.videoMessage = '';
   clearInterval(dcPingTimer); ui.audioBlocked = false;
   try { call.stream && call.stream.getTracks().forEach(t => t.stop()); } catch(_){}
   try { call.pc && call.pc.close(); } catch(_){}
@@ -760,8 +1029,8 @@ function notify(title, body) {
 }
 
 // ---------- الواجهة ----------
-const ui = { tab:'calls', chatPeer:null, callLabel:'', callMessage:'', audioBlocked:false };
-const KIND = { incoming:'📥 واردة', outgoing:'📤 صادرة', missed:'📵 فائتة', rejected:'🚫 مرفوضة' };
+const ui = { tab:'calls', chatPeer:null, callLabel:'', callMessage:'', audioBlocked:false, videoMessage:'' };
+const KIND = { incoming:'📥 واردة', outgoing:'📤 صادرة', missed:'📵 فائتة', rejected:'🚫 مرفوضة', declined:'🚫 تم الرفض', busy:'📵 مشغول' };
 const fmtTime = t => new Date(t).toLocaleString('ar', { day:'numeric', month:'numeric', hour:'numeric', minute:'2-digit' });
 const unread = code => chatOf(code).filter(m => !m.mine && !m.read).length;
 const totalUnread = () => S.contacts.reduce((n,c) => n + unread(c.code), 0);
@@ -801,7 +1070,7 @@ function renderCalls() {
     `<div>${esc(r.name)} <button class="btn small" data-accept="${r.code}">قبول</button>
      <button class="btn small danger" data-decline="${r.code}">رفض</button></div>`).join('')}</div>` : '')
     + (S.history.length ? S.history.map(h => `<div class="card">
-      <div class="row"><b class="${h.kind==='missed'||h.kind==='rejected'?'red':''}">${esc(h.name)}</b>${rowButtons(h.code, h.name)}</div>
+      <div class="row"><b class="${['missed','rejected','declined','busy'].includes(h.kind)?'red':''}">${esc(h.name)}</b>${rowButtons(h.code, h.name)}</div>
       <div class="muted">${KIND[h.kind] || h.kind} • ${fmtTime(h.time)}${h.dur ? ' • المدة ' + h.dur + ' ث' : ''}</div>
       <div class="muted presence" data-presence="${h.code}">${esc(presenceLabel(h.code))}</div></div>`).join('')
     : '<p class="muted center">لا مكالمات بعد. أضف شخصًا بعلامة + ثم اتصل به.</p>');
@@ -994,6 +1263,18 @@ function renderCall() {
       ? '<button class="btn green" id="acceptBtn">✅ رد</button><button class="btn danger" id="rejectBtn">🚫 رفض</button>'
       : '<button class="btn danger" id="hangBtn">📵 إنهاء</button>') +
     (call.state === 'inCall' ? '<button class="btn alt" id="muteBtn">🔇 كتم</button>' : '') +
+    (call.state === 'inCall'
+      ? (call.videoStream
+          ? '<button class="btn alt" id="videoBtn">📹 إيقاف الكاميرا</button>' +
+            '<button class="btn alt" id="switchCamBtn">🔄 تبديل الكاميرا</button>'
+          : '<button class="btn alt" id="videoBtn">📹 تشغيل الفيديو</button>')
+      : '') +
+    (call.videoPrompt && !call.videoStream && call.state === 'inCall'
+      ? '<div class="videoprompt"><span>📹 الطرف الآخر فعّل الفيديو</span>' +
+        '<button class="btn green" id="camOnBtn">تشغيل كاميرتي</button>' +
+        '<button class="btn alt" id="watchOnlyBtn">مشاهدة فقط</button></div>' : '') +
+    ((call.videoStream || call.remoteVideo || ui.videoMessage)
+      ? `<div class="videonote">${esc(ui.videoMessage || P.VIDEO_DATA_TEXT)}</div>` : '') +
     (ui.audioBlocked ? '<button class="btn green" id="audioBtn">🔊 اضغط لتشغيل الصوت</button>' : '') +
     (waiting ? `<div class="waiting"><span>📞 مكالمة واردة من ${esc(waiting.peerName)} (انتظار)</span>` +
       '<button class="btn danger" id="waitRejectBtn">رفض</button>' +
@@ -1007,6 +1288,13 @@ function renderCall() {
     $('#remoteAudio').play().then(() => { ui.audioBlocked = false; renderCall(); }).catch(()=>{}); };
   if (mu) mu.onclick = () => { const t = call.stream?.getAudioTracks()[0];
     if (t) { t.enabled = !t.enabled; mu.textContent = t.enabled ? '🔇 كتم' : '🔊 إلغاء الكتم'; } };
+  const vb = $('#videoBtn'), sc = $('#switchCamBtn');
+  if (vb) vb.onclick = () => call.videoStream ? disableVideo() : enableVideo();
+  if (sc) sc.onclick = switchCamera;
+  const co = $('#camOnBtn'), wo = $('#watchOnlyBtn');
+  if (co) co.onclick = enableVideo;
+  if (wo) wo.onclick = () => { call.videoPrompt = false; renderCall(); };
+  updateVideoStage();
 }
 function render() {
   renderStatus(); renderTabs(); renderCalls(); renderChatList(); renderContacts(); renderChat(); renderCall();

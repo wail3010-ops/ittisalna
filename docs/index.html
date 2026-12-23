@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>اتصالنا</title>
-<meta name="description" content="مكالمات صوتية ودردشة مجانية بين العائلة والأصدقاء عبر الإنترنت، باستهلاك بيانات قليل جدًا.">
+<meta name="description" content="مكالمات صوتية وفيديو قليل البيانات ودردشة مجانية بين العائلة والأصدقاء عبر الإنترنت، باستهلاك بيانات قليل جدًا.">
 <meta name="theme-color" content="#00695c">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -51,6 +51,19 @@ background:var(--card);border:2px solid var(--teal);border-radius:16px;padding:1
 border-top:1px solid var(--border);padding-top:10px}
 #callBar .waiting span{flex:1;min-width:0;overflow-wrap:anywhere}
 #callBar .waiting .btn{white-space:normal}
+#callBar .videoprompt{flex-basis:100%;display:flex;gap:10px;align-items:center;flex-wrap:wrap;
+border-top:1px solid var(--border);padding-top:10px}
+#callBar .videoprompt span{flex:1;min-width:0;overflow-wrap:anywhere}
+#callBar .videonote{flex-basis:100%;font-size:13px;color:var(--muted)}
+/* مسرح الفيديو: الوارد بملء الشاشة تحت شريط المكالمة، ومعاينتي صغيرة بالأسفل */
+#videoStage{position:fixed;top:var(--vvtop);left:0;right:0;height:100vh;height:-webkit-fill-available;height:100dvh;height:var(--vvh);
+background:#000;z-index:8}
+#videoStage[hidden]{display:none}
+#remoteVideo{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
+#localVideo{position:absolute;bottom:calc(14px + env(safe-area-inset-bottom));inset-inline-end:calc(14px + env(safe-area-inset-right));
+width:min(128px,34vw);aspect-ratio:4/3;object-fit:cover;background:#111;border:2px solid #fff;border-radius:14px;z-index:2}
+#localVideo[hidden],#remoteVideo[hidden]{display:none}
+#localVideo.mirror{transform:scaleX(-1)}
 #chatView{position:fixed;top:var(--vvtop);left:0;right:0;height:100vh;height:-webkit-fill-available;height:100dvh;height:var(--vvh);
 background:var(--bg);z-index:6;display:flex;flex-direction:column}
 #chatView[hidden]{display:none}
@@ -130,6 +143,10 @@ button{min-height:44px}
 </main>
 
 <div id="callBar" hidden></div>
+<div id="videoStage" hidden>
+  <video id="remoteVideo" autoplay playsinline muted hidden></video>
+  <video id="localVideo" autoplay playsinline muted hidden></video>
+</div>
 <audio id="remoteAudio" autoplay playsinline></audio>
 
 <div id="chatView" hidden>
