@@ -141,7 +141,7 @@ export const GAME_RULES = {
   wordguess: "المضيف يختار كلمة عربية سرية لا تُرسل لأحد، والباقون يخمنون حروفها بالتناوب.\nالحرف الصحيح +10، ومن يكمل الكلمة +50 إضافية ويفوز. عند 6 حروف خاطئة يفوز المضيف.",
   dice: "تناوبوا رمي النرد، ويُضاف الرقم إلى مجموعك.\nأول من يصل مجموعه إلى 50 يفوز، ورمية 6 تمنحك دورًا إضافيًا.",
   colorcards: "7 بطاقات لكل لاعب. العب بطاقة تطابق اللون الحالي أو الرقم أو الحركة، أو بطاقة برية واختر اللون.\n«تخطي» يتجاوز التالي، «عكس» يعكس الاتجاه (ومع لاعبين يعمل كتخطي)، +٢ والبرية +٤ تجعلان التالي يسحب ويخسر دوره.\nإن لم تستطع اللعب اسحب بطاقة: يمكنك لعبها فورًا أو تمرير الدور. نادِ «بطاقة أخيرة!» قبل أن تبقى ببطاقة واحدة وإلا سحبت بطاقتين. أول من يفرغ يده يفوز.",
-  okey: "• المؤشر والأوكي: تُكشف بلاطة «المؤشر» أعلى الشاشة، و«الأوكي ★» هو بلاطة نفس لونها برقم أكبر بواحد (بعد 13 يأتي 1). الأوكي بري: يحل محل أي بلاطة تحتاجها.\n• البلاطة المزيفة (الجوكر الكاذب): ليست برية؛ تعمل فقط كبلاطة الأوكي نفسها بلونها ورقمها.\n• البداية: البادئ يأخذ 15 بلاطة ويرمي أولًا دون سحب، والباقون 14 بلاطة.\n• دورك: اسحب بلاطة من الرزمة أو خذ آخر مرمية بزر «خذها»، ثم اختر بلاطة من رفّك وارمها بزر «ارمِ القطعة المختارة».\n• المجموعات الصحيحة: 3 أو 4 بلاطات بنفس الرقم وألوان مختلفة (مثل أحمر 7، أسود 7، فيروزي 7)، أو تسلسل 3 فأكثر بنفس اللون وأرقام متتالية (مثل أحمر 4-5-6). يجوز 12-13-1 ولا يجوز 13-1-2.\n• الفوز: عندما تكون بلاطاتك 14 مجموعةً كاملة أو 7 أزواج متطابقة، اضغط «🏁 إنهاء» وسيتحقق التطبيق من ترتيبك تلقائيًا.\n• النقاط: الفائز +100، وكل خاسر يخسر مجموع أرقام بلاطاته المتبقية (الأوكي = 25). الإنهاء بـ7 أزواج أو برمي الأوكي نفسه يضاعف النقاط، وإظهار بلاطة مطابقة للمؤشر قبل أول رمية (gösterme) يعطي +50. نفاد الرزمة = تعادل.\n• ترتيب رفّك: اسحب البلاطات بإصبعك، أو اضغط بلاطتين لتبديل مكانيهما، أو استخدم «فرز بالألوان» و«فرز بالأرقام»، وزر «💡 ترتيب مقترح» يعرض ترتيبًا صحيحًا إن وُجد.",
+  okey: "• المؤشر والأوكي: تُكشف بلاطة «المؤشر» أعلى الشاشة، و«الأوكي ★» هو بلاطة نفس لونها برقم أكبر بواحد (بعد 13 يأتي 1). الأوكي بري: يحل محل أي بلاطة تحتاجها.\n• البلاطة المزيفة (الجوكر الكاذب): ليست برية؛ تعمل فقط كبلاطة الأوكي نفسها بلونها ورقمها.\n• البداية: البادئ يأخذ 15 بلاطة ويرمي أولًا دون سحب، والباقون 14 بلاطة.\n• دورك: اسحب بلاطة من الرزمة أو خذ آخر مرمية بزر «خذها»، ثم ارمِ بضغطة واحدة: البلاطة المقترحة مميّزة بإطار أخضر نابض وزر «ارمِ المقترحة»، أو المس أي بلاطة لتحديدها ثم المسها مجددًا لرميها.\n• المجموعات الصحيحة: 3 أو 4 بلاطات بنفس الرقم وألوان مختلفة (مثل أحمر 7، أسود 7، فيروزي 7)، أو تسلسل 3 فأكثر بنفس اللون وأرقام متتالية (مثل أحمر 4-5-6). يجوز 12-13-1 ولا يجوز 13-1-2.\n• الفوز: عندما تكون بلاطاتك 14 مجموعةً كاملة أو 7 أزواج متطابقة، اضغط «🏁 إنهاء» وسيتحقق التطبيق من ترتيبك تلقائيًا.\n• النقاط: الفائز +100، وكل خاسر يخسر مجموع أرقام بلاطاته المتبقية (الأوكي = 25). الإنهاء بـ7 أزواج أو برمي الأوكي نفسه يضاعف النقاط، وإظهار بلاطة مطابقة للمؤشر قبل أول رمية (gösterme) يعطي +50. نفاد الرزمة = تعادل.\n• ترتيب رفّك: اسحب البلاطات بإصبعك، أو اضغط بلاطتين لتبديل مكانيهما، والترتيب التلقائي يجمع مجموعاتك ويفصلها بفراغات عند كل سحب (وزر «🪄 ترتيب تلقائي» يعيده)، وإن صارت يدك جاهزة للفوز ظهر تنبيه ذهبي وبلاطة الإنهاء مميّزة.",
   gomoku: "لوحة 15×15: ضع حجرك بالتناوب.\nأول من يصنع خمسة متتالية أفقيًا أو عموديًا أو قطريًا يفوز.",
   snakes: "ارمِ النرد وتقدم بعدد الرقم: السلالم تصعدك والثعابين تنزلك.\nالوصول إلى 100 يجب أن يكون دقيقًا (الزائد يرتد للخلف)، ورمية 6 تمنح دورًا إضافيًا.",
   checkers: "حرّك قطعة قطريًا للأمام، والأسر إلزامي: اقفز فوق قطعة الخصم إلى خانة فارغة، ويمكنك الأسر للخلف ومتابعة الأسر بنفس القطعة في نفس الدور.\nالوصول لآخر صف يرقّي القطعة لملك يتحرك قطريًا في كل الاتجاهات. اسر كل قطع الخصم أو اتركه بلا حركات لتفوز.",
@@ -672,6 +672,166 @@ export function solveOkeyHand(tiles, okeyFace) {
     return result;
   };
   return solve(tiles);
+}
+// ---------- أوكي سهلة اللعب (محلي فقط، لا يغيّر البروتوكول) ----------
+// ترتيب تلقائي: أكبر تغطية ممكنة بمجموعات/سلاسل صحيحة (أو أزواج
+// çift إن غطّت أكثر)، والباقي «فضلات» منفصلة، مع اقتراح رمي أضعف
+// فضلة (الأقل ارتباطًا ببقية اليد، ولا يُقترح الأوكي أبدًا ما دام
+// بديل موجودًا)، وكشف يد الفوز الجاهزة وبلاطة رميها الأخيرة.
+const okeySortMeld = (group, okeyFace) => {
+  const eff = group.map(t => ({ t, e: okeyEffective(t, okeyFace) }));
+  const fixed = eff.filter(x => x.e);
+  const sameNum = fixed.length > 1
+    && fixed.every(x => x.e.num === fixed[0].e.num);
+  const has13 = fixed.some(x => x.e.num === 13);
+  const rank = x => !x.e ? 99 : sameNum
+    ? OKEY_COLORS.indexOf(x.e.color)
+    : (x.e.num === 1 && has13 ? 14 : x.e.num);
+  return eff.sort((a, b) => rank(a) - rank(b)).map(x => x.t);
+};
+function okeyUsefulness(tile, hand, okeyFace) {
+  const e = okeyEffective(tile, okeyFace);
+  if (!e) return 100; // الأوكي البري: لا يُرمى
+  let score = isFalseJoker(tile) ? 40 : 0;
+  for (const other of hand) {
+    if (other.id === tile.id) continue;
+    const o = okeyEffective(other, okeyFace);
+    if (!o) { score += 1; continue; }
+    if (o.color === e.color && o.num === e.num) score += 4; // زوج
+    else if (o.num === e.num) score += 3; // مجموعة نفس الرقم
+    else if (o.color === e.color) {
+      const d = Math.abs(o.num - e.num);
+      const wrap = (e.num === 1 && o.num >= 12)
+        || (o.num === 1 && e.num >= 12);
+      if (d === 1 || wrap) score += 3;
+      else if (d === 2) score += 1;
+    }
+  }
+  return score;
+}
+export function arrangeOkeyHand(tiles, okeyFace) {
+  const hand = Array.isArray(tiles) ? [...tiles] : [];
+  const empty = { groups: [], leftovers: hand, suggestedDiscard: null,
+    winning: false, winningDiscard: null, pairs: false };
+  if (!hand.length || !okeyFace) return empty;
+  const n = hand.length;
+  // كل المجموعات الصحيحة بحجم 3-5 كأقنعة بتات (سلسلة أطول تنقسم
+  // لمجموعات 3-5 صحيحة، فلا حاجة لأحجام أكبر)
+  const candByTile = Array.from({ length: n }, () => []);
+  const combos = (start, chosen, size) => {
+    if (chosen.length === size) {
+      if (isValidOkeyMeld(chosen.map(i => hand[i]), okeyFace)) {
+        const mask = chosen.reduce((m, i) => m | (1 << i), 0);
+        for (const i of chosen) candByTile[i].push(mask);
+      }
+      return;
+    }
+    for (let i = start; i < n; i++) {
+      chosen.push(i); combos(i + 1, chosen, size); chosen.pop();
+    }
+  };
+  for (let size = 3; size <= Math.min(5, n); size++) combos(0, [], size);
+  const pop = x => { let c = 0; while (x) { x &= x - 1; c++; } return c; };
+  const lowest = mask => 31 - Math.clz32(mask & -mask);
+  const maskTiles = mask => hand.filter((_, i) => mask & (1 << i));
+  // تغطية كاملة بمجموعات (بحث بأول بلاطة + مذكرة أقنعة)
+  const exactMemo = new Map();
+  const exact = mask => {
+    if (!mask) return [];
+    if (exactMemo.has(mask)) return exactMemo.get(mask);
+    let result = null;
+    const i = lowest(mask);
+    for (const cand of candByTile[i]) {
+      if ((cand & mask) !== cand) continue;
+      const sub = exact(mask ^ cand);
+      if (sub) { result = [cand, ...sub]; break; }
+    }
+    exactMemo.set(mask, result);
+    return result;
+  };
+  // تغطية كاملة بأزواج çift
+  const pairMemo = new Map();
+  const exactPairs = mask => {
+    if (!mask) return [];
+    if (pairMemo.has(mask)) return pairMemo.get(mask);
+    let result = null;
+    const i = lowest(mask);
+    for (let j = i + 1; j < n && !result; j++) {
+      if (!(mask & (1 << j))) continue;
+      if (!isValidOkeyPair(hand[i], hand[j], okeyFace)) continue;
+      const sub = exactPairs(mask ^ (1 << i) ^ (1 << j));
+      if (sub) result = [(1 << i) | (1 << j), ...sub];
+    }
+    pairMemo.set(mask, result);
+    return result;
+  };
+  const full = (1 << n) - 1;
+  const finish = (masks, discardIdx, pairs) => ({
+    groups: masks.map(m => okeySortMeld(maskTiles(m), okeyFace)),
+    leftovers: discardIdx == null ? [] : [hand[discardIdx]],
+    suggestedDiscard: discardIdx == null ? null : hand[discardIdx],
+    winning: true,
+    winningDiscard: discardIdx == null ? null : hand[discardIdx],
+    pairs });
+  if (n === 14) {
+    const pairs = exactPairs(full);
+    if (pairs) return finish(pairs, null, true);
+    const melds = exact(full);
+    if (melds) return finish(melds, null, false);
+  }
+  if (n === 15) {
+    for (let d = 0; d < n; d++) {
+      const rest = full ^ (1 << d);
+      const pairs = exactPairs(rest);
+      if (pairs) return finish(pairs, d, true);
+      const melds = exact(rest);
+      if (melds) return finish(melds, d, false);
+    }
+  }
+  // أكبر تغطية جزئية بمجموعات
+  const bestMemo = new Map();
+  const best = mask => {
+    if (!mask) return { masks: [], covered: 0 };
+    if (bestMemo.has(mask)) return bestMemo.get(mask);
+    const i = lowest(mask);
+    let result = best(mask ^ (1 << i)); // تركها فضلة
+    for (const cand of candByTile[i]) {
+      if ((cand & mask) !== cand) continue;
+      const sub = best(mask ^ cand);
+      const covered = sub.covered + pop(cand);
+      if (covered > result.covered)
+        result = { masks: [cand, ...sub.masks], covered };
+    }
+    bestMemo.set(mask, result);
+    return result;
+  };
+  let { masks, covered } = best(full);
+  let pairs = false;
+  // وضع الأزواج إن غطّى أكثر بوضوح (طريق çift)
+  const usedPair = new Set(), pairMasks = [];
+  for (let i = 0; i < n; i++) {
+    if (usedPair.has(i)) continue;
+    for (let j = i + 1; j < n; j++) {
+      if (usedPair.has(j)) continue;
+      if (!okeyEffective(hand[i], okeyFace)
+          || !okeyEffective(hand[j], okeyFace)) continue;
+      if (!isValidOkeyPair(hand[i], hand[j], okeyFace)) continue;
+      usedPair.add(i); usedPair.add(j);
+      pairMasks.push((1 << i) | (1 << j));
+      break;
+    }
+  }
+  if (pairMasks.length * 2 > covered + 2) {
+    masks = pairMasks; covered = pairMasks.length * 2; pairs = true;
+  }
+  const inGroup = masks.reduce((m, x) => m | x, 0);
+  const leftovers = hand.filter((_, i) => !(inGroup & (1 << i)))
+    .sort((a, b) =>
+      okeyUsefulness(a, hand, okeyFace) - okeyUsefulness(b, hand, okeyFace)
+      || okeyTilePoints(b, okeyFace) - okeyTilePoints(a, okeyFace));
+  return { groups: masks.map(m => okeySortMeld(maskTiles(m), okeyFace)),
+    leftovers, suggestedDiscard: leftovers[0] || null,
+    winning: false, winningDiscard: null, pairs };
 }
 export function validateOkeyFinish(hand, discardId, meldIdGroups, okeyFace) {
   const discard = hand.find(t => t.id === discardId);
