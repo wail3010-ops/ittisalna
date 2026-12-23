@@ -17,7 +17,10 @@ let S = JSON.parse(localStorage.getItem(LS) || 'null') || {
   handledAdds:{}, presenceCache:{}, theme:'system', showPresence:true,
   outgoingAdds:[], drafts:{}, ntfyTopic:'', pushSub:null, blocked:[],
   familyGroups:[], familyMembers:{}, familyDismissed:{},
-  familyKnown:{}, familyAlerts:[]
+  familyKnown:{}, familyAlerts:[],
+  directoryEnabled:false, directoryNotifyNew:true, directoryMembers:[],
+  directoryDismissed:[], directoryKnown:{ codes:[], initialDone:false },
+  directoryAlerts:[], directoryPendingClear:false
 };
 const save = () => localStorage.setItem(LS, JSON.stringify(S));
 if (!S.code) { S.code = P.generateCode(); save(); }
@@ -80,6 +83,24 @@ S.familyAlerts = S.familyAlerts.filter(a => a
   && P.normalizeCode(a.code).length >= 8);
 const familyGroup = code =>
   S.familyGroups.find(g => g.code === P.normalizeCode(code)) || null;
+// دليل المسجلين العالمي: اختياري ومطفأ افتراضيًا؛ بطاقتي retained
+// مشفرة، والأعضاء المعروفون/المتجاهَلون/التنبيهات محلية فقط
+S.directoryEnabled = S.directoryEnabled === true;
+S.directoryNotifyNew = S.directoryNotifyNew !== false;
+S.directoryMembers = (Array.isArray(S.directoryMembers) ? S.directoryMembers : [])
+  .filter(m => P.isDirectoryMemberMessage(m))
+  .map(m => P.directoryMemberMessage(m));
+S.directoryDismissed = P.normalizeDirectoryDismissed(S.directoryDismissed);
+{
+  const known = S.directoryKnown || {};
+  S.directoryKnown = {
+    codes: [...new Set((Array.isArray(known.codes) ? known.codes : [])
+      .map(P.normalizeCode).filter(c => c.length >= 8))],
+    initialDone: !!known.initialDone };
+}
+S.directoryAlerts = (Array.isArray(S.directoryAlerts) ? S.directoryAlerts : [])
+  .filter(a => a && P.normalizeCode(a.code).length >= 8);
+S.directoryPendingClear = S.directoryPendingClear === true;
 const contactName = code => (S.contacts.find(c => c.code === P.normalizeCode(code)) || {}).name || 'متصل جديد';
 function upsertContact(name, code) {
   code = P.normalizeCode(code); if (!code || code === myCode()) return;
@@ -323,6 +344,117 @@ function addFamilySuggestion(name, code) {
   save(); render();
 }
 
+// ---------- دليل المسجلين العالمي ----------
+// اختياري ومطفأ افتراضيًا: لا اشتراك ولا نشر إلا عند التفعيل الصريح.
+// الإضافة من الاقتراح ترسل طلب إضافة عاديًا، وللطرف الآخر قبول/تجاهل.
+const directoryHashToCode = new Map(); // sha256(memberCode) -> memberCode
+let directorySyncTimer = null;
+function beginDirectoryInitialSync() {
+  if (!S.directoryEnabled || S.directoryKnown.initialDone
+      || directorySyncTimer) return;
+  // البطاقات الحالية تصل retained دفعة واحدة بعد الاشتراك؛ ننتظر
+  // اكتمالها (15 ثانية) حتى لا يُنبَّه عن كل مسجّل قديم كأنه جديد.
+  directorySyncTimer = setTimeout(() => {
+    directorySyncTimer = null;
+    if (!S.directoryEnabled || S.directoryKnown.initialDone) return;
+    S.directoryKnown.codes = [...new Set([...S.directoryKnown.codes,
+      myCode(), ...S.directoryMembers.map(m => m.code)])];
+    S.directoryKnown.initialDone = true; save(); renderContacts();
+  }, P.DIRECTORY_INITIAL_SYNC_MS);
+}
+async function publishDirectoryMember() {
+  if (!S.directoryEnabled || !mqtt || !connected || !S.name) return false;
+  const topic = await P.directoryMemberTopicFor(myCode());
+  const payload = await P.encryptDirectoryMessage(
+    { name:S.name, code:myCode(), ts:Date.now() });
+  return !!(mqtt && mqtt.publish(topic, payload, true));
+}
+async function subscribeDirectory() {
+  if (!S.directoryEnabled || !mqtt || !connected) return;
+  beginDirectoryInitialSync();
+  mqtt.subscribe([P.DIRECTORY_MEMBER_PATTERN]);
+  await publishDirectoryMember();
+}
+async function clearDirectoryCard() {
+  // مسح بطاقتي المحفوظة؛ وإن كنت غير متصل تُمسح عند أول اتصال قادم
+  if (mqtt && connected) {
+    clearRetained(await P.directoryMemberTopicFor(myCode()));
+    S.directoryPendingClear = false;
+  } else S.directoryPendingClear = true;
+  save();
+}
+async function clearPendingDirectoryClear() {
+  if (!S.directoryPendingClear || S.directoryEnabled
+      || !mqtt || !connected) return;
+  clearRetained(await P.directoryMemberTopicFor(myCode()));
+  S.directoryPendingClear = false; save();
+}
+async function setDirectoryEnabled(on) {
+  if (on && !S.directoryEnabled
+      && !confirm('تفعيل «إظهاري في دليل المسجلين»؟\n' + P.DIRECTORY_PRIVACY_TEXT))
+    return;
+  S.directoryEnabled = !!on;
+  if (on) {
+    S.directoryPendingClear = false; save();
+    await subscribeDirectory();
+  } else {
+    clearTimeout(directorySyncTimer); directorySyncTimer = null;
+    if (mqtt) mqtt.unsubscribe([P.DIRECTORY_MEMBER_PATTERN]);
+    await clearDirectoryCard();
+  }
+  save(); renderContacts();
+}
+async function handleDirectoryMember(topic, payload) {
+  const parsed = P.parseDirectoryMemberTopic(topic);
+  if (!parsed || !S.directoryEnabled) return;
+  if (!payload.length) { // عضو أوقف الدليل: بطاقته المحفوظة مُسحت
+    const code = directoryHashToCode.get(parsed.memberHash);
+    if (code) {
+      S.directoryMembers = S.directoryMembers.filter(m => m.code !== code);
+      S.directoryKnown.codes =
+        S.directoryKnown.codes.filter(c => c !== code);
+      S.directoryAlerts = S.directoryAlerts.filter(a => a.code !== code);
+      save(); renderContacts();
+    }
+    return;
+  }
+  const member = await P.decryptDirectoryMessage(payload);
+  if (!member) return;
+  // البطاقة يجب أن تكون على موضوع صاحبها فعلًا، لا منتحلة لرمز غيره
+  if (await P.sha256Hex(member.code) !== parsed.memberHash) return;
+  directoryHashToCode.set(parsed.memberHash, member.code);
+  const old = S.directoryMembers.find(m => m.code === member.code);
+  if (old) Object.assign(old, member); else S.directoryMembers.push(member);
+  const isNew = !S.directoryKnown.codes.includes(member.code);
+  if (isNew) S.directoryKnown.codes.push(member.code);
+  if (isNew && S.directoryKnown.initialDone && S.directoryNotifyNew
+      && member.code !== myCode()
+      && !S.contacts.some(c => c.code === member.code)
+      && !isBlocked(member.code)
+      && !S.directoryDismissed.includes(member.code)
+      && !S.directoryAlerts.some(a => a.code === member.code)) {
+    S.directoryAlerts.push({ code:member.code, name:member.name, ts:Date.now() });
+    notify('🌐 دليل المسجلين',
+      `سجّل ${member.name} في اتصالنا — هل تريد إضافته؟`,
+      { tag:'directory-' + member.code, peer:'', kind:'add' });
+  }
+  save(); renderContacts();
+}
+function dismissDirectorySuggestion(code) {
+  code = P.normalizeCode(code);
+  if (!S.directoryDismissed.includes(code)) S.directoryDismissed.push(code);
+  S.directoryAlerts = S.directoryAlerts.filter(a => a.code !== code);
+  save(); renderContacts();
+}
+function addDirectorySuggestion(name, code) {
+  code = P.normalizeCode(code);
+  if (isBlocked(code)) { alert('🚫 هذا الشخص محظور عندك — ألغِ الحظر من الجهات أولًا'); return; }
+  // إضافة = طلب إضافة عادي؛ للطرف الآخر حرية القبول أو التجاهل
+  upsertContact(name, code); sendAddRequest(code);
+  S.directoryAlerts = S.directoryAlerts.filter(a => a.code !== code);
+  save(); render();
+}
+
 async function connectMqtt() {
   if (mqtt && (connected)) return;
   const topics = [await P.topicFor(myCode()), await P.addTopicPattern(myCode()),
@@ -331,6 +463,7 @@ async function connectMqtt() {
   for (const c of S.contacts) if (!isBlocked(c.code)) topics.push(await P.presenceTopicFor(c.code));
   await refreshFamilyTopicMap();
   for (const g of S.familyGroups) topics.push(await P.familyMemberTopicPattern(g.code));
+  if (S.directoryEnabled) topics.push(P.DIRECTORY_MEMBER_PATTERN);
   const client = new MqttWsClient(P.BROKER_WSS_URL, {
     onConnected: async () => {
       if (mqtt !== client) return; // عميل قديم، تجاهل
@@ -340,6 +473,7 @@ async function connectMqtt() {
       if (hangup.callId) sendHangupOnce();
       flushOutbox(); publishPresence();
       clearPendingFamilyLeaves(); publishAllFamilyMembers();
+      clearPendingDirectoryClear(); subscribeDirectory();
     },
     onDisconnected: () => { if (mqtt !== client) return;
       connected = false; renderStatus();
@@ -348,6 +482,7 @@ async function connectMqtt() {
       for (const code of Object.keys(familySyncTimers)) {
         clearTimeout(familySyncTimers[code]); delete familySyncTimers[code];
       }
+      clearTimeout(directorySyncTimer); directorySyncTimer = null;
       clearTimeout(reconnectTimer); reconnectTimer = setTimeout(connectMqtt, 3000); },
     onMessage: (topic, payload, retained) => {
       // معالجة متسلسلة: فك التشفير غير المتزامن قد يقدّم ICE على العرض
@@ -365,6 +500,9 @@ async function connectMqtt() {
 }
 
 async function handleMqttMessage(topic, payload, retained) {
+  if (P.parseDirectoryMemberTopic(topic)) { // بطاقة دليل أو مسحها عند الإيقاف
+    await handleDirectoryMember(topic, payload); return;
+  }
   if (P.parseFamilyMemberTopic(topic)) { // بطاقة عضو أو مسحها عند مغادرته
     await handleFamilyMember(topic, payload); return;
   }
@@ -1959,6 +2097,50 @@ function wireFamilyCard() {
       joinFamilyGroup(name.trim() || 'مجموعة العائلة', code);
   };
 }
+// بطاقة دليل المسجلين: إظهاري اختياري مطفأ افتراضيًا مع تحذير خصوصية،
+// وتنبيه عند تسجيل شخص جديد، واقتراحات إضافة/تجاهل.
+function directoryCardHtml() {
+  const suggestions = S.directoryEnabled
+    ? P.directorySuggestions({ members:S.directoryMembers,
+        contacts:S.contacts, blocked:S.blocked, myCode:myCode(),
+        dismissed:S.directoryDismissed }) : [];
+  const alerts = S.directoryEnabled ? S.directoryAlerts.filter(a =>
+    !S.contacts.some(c => c.code === a.code) && !isBlocked(a.code)
+    && !S.directoryDismissed.includes(a.code)) : [];
+  return `<div class="card">
+    <div><b>🌐 دليل المسجلين</b></div>
+    <div class="note">فعّله ليظهر اسمك في دليل مستخدمي «اتصالنا»،
+    وتصلك اقتراحات بمن سجّل حديثًا فتضيف من تريد أو تتجاهل.
+    <br>${esc(P.DIRECTORY_PRIVACY_TEXT)}</div>
+    <div style="margin:8px 0">
+      <button class="btn small${S.directoryEnabled ? '' : ' alt'}"
+        id="directoryToggle">🌐 إظهاري في دليل المسجلين: ${S.directoryEnabled ? 'مفعّل ✓' : 'مطفأ'}</button>
+      <button class="btn small alt" id="directoryNotifyToggle"
+        ${S.directoryEnabled ? '' : 'disabled'}>🔔 تنبيهي عند تسجيل شخص جديد: ${S.directoryNotifyNew ? 'مفعّل' : 'مطفأ'}</button>
+    </div>
+    ${alerts.map(a => `<div class="card warn" style="margin:8px 0">
+      <div>👋 سجّل <b>${esc(a.name)}</b> في اتصالنا — هل تريد إضافته؟</div>
+      <button class="btn small" data-directory-add="${a.code}" data-name="${esc(a.name)}">➕ إضافة</button>
+      <button class="btn small alt" data-directory-dismiss="${a.code}">تجاهل</button>
+    </div>`).join('')}
+    ${S.directoryEnabled
+      ? (suggestions.length ? `<div><b>💡 اقتراحات من الدليل</b></div>`
+          + suggestions.map(s => `<div class="row" style="margin-top:8px">
+              <b>${esc(s.name)}</b>
+              <button class="btn small" data-directory-add="${s.code}" data-name="${esc(s.name)}">➕ إضافة</button>
+              <button class="btn small alt" data-directory-dismiss="${s.code}">تجاهل</button></div>`).join('')
+        : '<div class="muted">لا اقتراحات جديدة الآن.</div>')
+      : ''}
+  </div>`;
+}
+function wireDirectoryCard() {
+  const t = $('#directoryToggle');
+  if (t) t.onclick = () => setDirectoryEnabled(!S.directoryEnabled);
+  const n = $('#directoryNotifyToggle');
+  if (n) n.onclick = () => {
+    S.directoryNotifyNew = !S.directoryNotifyNew; save(); renderContacts();
+  };
+}
 function renderContacts() {
   const el = $('#contactsList'); if (!el) return;
   el.innerHTML = `<div class="card center"><div class="muted">باركودك — يمسحه صديقك بكاميرا جواله فيُضاف إلى جهاته</div>
@@ -1974,6 +2156,7 @@ function renderContacts() {
     <button class="btn small alt" id="presenceToggle">👁 إظهار حالتي: ${S.showPresence ? 'مفعّل' : 'مخفي'}</button></div></div>`
     + notificationsCardHtml()
     + familyCardHtml()
+    + directoryCardHtml()
     + S.contacts.map(c => `<div class="card"><div class="row"><b>${esc(c.name)}${blockedBadge(c.code)}</b>${rowButtons(c.code, c.name)}</div>
       <div class="muted" dir="ltr">${P.formatCode(c.code)}</div>
       <div class="muted presence">${esc(presenceLabel(c.code))}</div>
@@ -1990,7 +2173,8 @@ function renderContacts() {
   };
   $('#sendMyCard').onclick = () => pickRecipient(S.name || 'بطاقتي', myCode());
   $('#editName').onclick = () => { const n = prompt('اسمك', S.name);
-    if (n) { S.name = n.trim(); save(); render(); publishAllFamilyMembers(); } };
+    if (n) { S.name = n.trim(); save(); render();
+      publishAllFamilyMembers(); publishDirectoryMember(); } };
   $('#themePick').onclick = () => { S.theme = S.theme === 'system' ? 'light' : S.theme === 'light' ? 'dark' : 'system';
     save(); applyTheme(); renderContacts(); };
   $('#presenceToggle').onclick = async () => { S.showPresence = !S.showPresence; save();
@@ -1998,6 +2182,7 @@ function renderContacts() {
     renderContacts(); };
   wireNotificationsCard();
   wireFamilyCard();
+  wireDirectoryCard();
 }
 function contactCardHtml(m) {
   const code = P.normalizeCode(m.cardCode);
@@ -2313,7 +2498,11 @@ document.addEventListener('click', async e => {
     famDismiss = e.target.closest('[data-family-dismiss]'),
     famShare = e.target.closest('[data-family-share]'),
     famCopy = e.target.closest('[data-family-copy]'),
-    famLeave = e.target.closest('[data-family-leave]');
+    famLeave = e.target.closest('[data-family-leave]'),
+    dirAdd = e.target.closest('[data-directory-add]'),
+    dirDismiss = e.target.closest('[data-directory-dismiss]');
+  if (dirAdd) addDirectorySuggestion(dirAdd.dataset.name, dirAdd.dataset.directoryAdd);
+  if (dirDismiss) dismissDirectorySuggestion(dirDismiss.dataset.directoryDismiss);
   if (famAdd) addFamilySuggestion(famAdd.dataset.name, famAdd.dataset.familyAdd);
   if (famDismiss) dismissFamilySuggestion(
     (famDismiss.dataset.groups || '').split(',').filter(Boolean),

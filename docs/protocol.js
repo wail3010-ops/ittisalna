@@ -919,3 +919,89 @@ export const FAMILY_PRIVACY_TEXT =
   'رمز المجموعة سرّي بمثابة كلمة سر: من يعرفه يستطيع الانضمام ورؤية '
   + 'اسمك ورمز دعوتك واقتراح إضافتك، فلا تنشره علنًا وشاركه مع عائلتك '
   + 'فقط. بطاقات الأعضاء مشفرة برمز المجموعة، والمغادرة تمسح بطاقتك.';
+
+// دليل المسجلين العالمي (اختياري، مطفأ افتراضيًا) — بروتوكول مشترك:
+// من يفعّل «إظهاري في دليل المسجلين» ينشر بطاقته retained على
+// familycall/v1/directory/member/<sha256(myCode)> مشفرة AES-GCM بمفتاح
+// SHA-256("FamilyCall-directory-v1") وحمولة JSON {name,code,ts} فقط،
+// والاشتراك بنمط .../member/+ فقط عند التفعيل. الإيقاف يمسح البطاقة
+// المحفوظة (حمولة فارغة retained). المفتاح ثابت معروف لكل نسخ التطبيق
+// فالتشفير يمنع قراءة الوسيط العابرة فقط؛ أي مستخدم مفعّل للدليل يرى
+// الاسم ورمز الدعوة ويستطيع إرسال طلب إضافة — لذا التحذير قبل التفعيل.
+export const DIRECTORY_INITIAL_SYNC_MS = 15000;
+export const DIRECTORY_MEMBER_PATTERN = 'familycall/v1/directory/member/+';
+export async function directoryMemberTopicFor(memberCode) {
+  return 'familycall/v1/directory/member/'
+    + (await sha256Hex(normalizeCode(memberCode)));
+}
+/** يحلّل موضوع بطاقة دليل واردًا: يعيد {memberHash} أو null. */
+export function parseDirectoryMemberTopic(topic) {
+  const m = /^familycall\/v1\/directory\/member\/([0-9a-f]{64})$/
+    .exec(String(topic || ''));
+  return m ? { memberHash:m[1] } : null;
+}
+export function directoryMemberMessage({ name, code, ts }) {
+  return familyMemberMessage({ name, code, ts });
+}
+export function isDirectoryMemberMessage(msg) {
+  return isFamilyMemberMessage(msg);
+}
+async function directoryKey() {
+  return keyForMaterial('directory', 'FamilyCall-directory-v1');
+}
+/** تشفير بطاقة دليل: IV(12)||ciphertext+tag كالرسائل. */
+export async function encryptDirectoryMessage(msgObj) {
+  const iv = new Uint8Array(12);
+  globalThis.crypto.getRandomValues(iv);
+  const key = await directoryKey();
+  const cipher = await subtle.encrypt(
+    { name:'AES-GCM', iv, tagLength:128 }, key,
+    enc.encode(JSON.stringify(directoryMemberMessage(msgObj))));
+  const out = new Uint8Array(12 + cipher.byteLength);
+  out.set(iv, 0);
+  out.set(new Uint8Array(cipher), 12);
+  return out;
+}
+/** فك بطاقة دليل. يعيد {name,code,ts} نظيفة أو null. */
+export async function decryptDirectoryMessage(data) {
+  try {
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    if (bytes.length <= 12) return null;
+    const key = await directoryKey();
+    const plain = await subtle.decrypt(
+      { name:'AES-GCM', iv:bytes.slice(0, 12), tagLength:128 }, key, bytes.slice(12));
+    const msg = JSON.parse(dec.decode(plain));
+    return isDirectoryMemberMessage(msg) ? directoryMemberMessage(msg) : null;
+  } catch (_) { return null; }
+}
+/** قائمة رموز متجاهَلة في الدليل نظيفة بلا تكرار. */
+export function normalizeDirectoryDismissed(list) {
+  return [...new Set((Array.isArray(list) ? list : [])
+    .map(normalizeCode).filter(c => c.length >= 8 && c.length <= 16))];
+}
+/**
+ * اقتراحات من دليل المسجلين: ليسوا جهات ولا محظورين ولا أنا
+ * ولا متجاهَلين. members: [{name,code,ts}].
+ */
+export function directorySuggestions({ members, contacts, blocked,
+    myCode, dismissed }) {
+  const mine = normalizeCode(myCode);
+  const contactCodes = new Set((Array.isArray(contacts) ? contacts : [])
+    .map(c => normalizeCode(c && c.code)));
+  const dismissedSet = new Set(normalizeDirectoryDismissed(dismissed));
+  const byCode = new Map();
+  for (const m of Array.isArray(members) ? members : []) {
+    if (!isDirectoryMemberMessage(m)) continue;
+    const code = normalizeCode(m.code);
+    if (code === mine || contactCodes.has(code)
+        || isBlockedCode(blocked, code) || dismissedSet.has(code)) continue;
+    if (!byCode.has(code)) byCode.set(code, { name:String(m.name).trim(),
+      code, ts:Number(m.ts) || 0 });
+  }
+  return [...byCode.values()].sort((a, b) => a.name.localeCompare(b.name, 'ar'));
+}
+export const DIRECTORY_PRIVACY_TEXT =
+  '⚠️ عند التفعيل يظهر اسمك ورمز دعوتك لكل مستخدمي «اتصالنا» '
+  + 'المفعّلين للدليل، ويستطيع أيٌّ منهم إرسال طلب إضافة إليك '
+  + '(لك حرية القبول أو التجاهل أو الحظر). لا تفعّله إن لم ترد أن '
+  + 'يجدك من لا يعرف رمزك. إيقافه يمسح بطاقتك من الدليل.';

@@ -68,6 +68,14 @@ export function buildSubscribePacket(packetId, topic) {
   return packet(0x82, body);
 }
 
+export function buildUnsubscribePacket(packetId, topic) {
+  const body = concat([
+    new Uint8Array([(packetId >> 8) & 0xff, packetId & 0xff]),
+    encodeUtf(topic),
+  ]);
+  return packet(0xa2, body); // UNSUBSCRIBE
+}
+
 export function buildPublishPacket(packetId, topic, payload, retained) {
   const body = concat([
     encodeUtf(topic),
@@ -232,7 +240,18 @@ export class MqttWsClient {
   }
 
   subscribe(topics) {
-    for (const t of topics) { this.topics.push(t); if (this.connected) this.sendRaw(buildSubscribePacket(this.nextId(), t)); }
+    for (const t of topics) {
+      if (this.topics.includes(t)) continue;
+      this.topics.push(t);
+      if (this.connected) this.sendRaw(buildSubscribePacket(this.nextId(), t));
+    }
+  }
+
+  unsubscribe(topics) {
+    for (const t of topics) {
+      this.topics = this.topics.filter(x => x !== t);
+      if (this.connected) this.sendRaw(buildUnsubscribePacket(this.nextId(), t));
+    }
   }
 
   close() {
