@@ -15,7 +15,9 @@ const LS = 'ittisalna-web-v1';
 let S = JSON.parse(localStorage.getItem(LS) || 'null') || {
   name:'', code:'', contacts:[], history:[], chats:{}, addRequests:[],
   handledAdds:{}, presenceCache:{}, theme:'system', showPresence:true,
-  outgoingAdds:[], drafts:{}, ntfyTopic:'', pushSub:null, blocked:[]
+  outgoingAdds:[], drafts:{}, ntfyTopic:'', pushSub:null, blocked:[],
+  familyGroups:[], familyMembers:{}, familyDismissed:{},
+  familyKnown:{}, familyAlerts:[]
 };
 const save = () => localStorage.setItem(LS, JSON.stringify(S));
 if (!S.code) { S.code = P.generateCode(); save(); }
@@ -56,6 +58,28 @@ function confirmToggleBlock(code, name) {
     if (confirm(P.unblockConfirmText(label))) setBlocked(code, label, false);
   } else if (confirm(P.blockConfirmText(label))) setBlocked(code, label, true);
 }
+// مجموعة العائلة: مجموعاتي وأعضاؤها المعروفون والمتجاهَلون وتنبيهات
+// المنضمين الجدد — كلها محلية، والبطاقات نفسها retained مشفرة برمز المجموعة
+S.familyGroups = P.normalizeFamilyGroups(S.familyGroups);
+S.familyDismissed = P.normalizeFamilyDismissed(S.familyDismissed);
+if (!S.familyMembers || typeof S.familyMembers !== 'object') S.familyMembers = {};
+if (!S.familyKnown || typeof S.familyKnown !== 'object') S.familyKnown = {};
+if (!Array.isArray(S.familyAlerts)) S.familyAlerts = [];
+for (const g of S.familyGroups) {
+  const members = Array.isArray(S.familyMembers[g.code]) ? S.familyMembers[g.code] : [];
+  S.familyMembers[g.code] = members.filter(m => P.isFamilyMemberMessage(m))
+    .map(m => P.familyMemberMessage(m));
+  const known = S.familyKnown[g.code] || {};
+  S.familyKnown[g.code] = {
+    codes: [...new Set((Array.isArray(known.codes) ? known.codes : [])
+      .map(P.normalizeCode).filter(c => c.length >= 8))],
+    initialDone: !!known.initialDone };
+}
+S.familyAlerts = S.familyAlerts.filter(a => a
+  && S.familyGroups.some(g => g.code === P.normalizeCode(a.groupCode))
+  && P.normalizeCode(a.code).length >= 8);
+const familyGroup = code =>
+  S.familyGroups.find(g => g.code === P.normalizeCode(code)) || null;
 const contactName = code => (S.contacts.find(c => c.code === P.normalizeCode(code)) || {}).name || 'متصل جديد';
 function upsertContact(name, code) {
   code = P.normalizeCode(code); if (!code || code === myCode()) return;
@@ -114,7 +138,9 @@ for (const [code, r] of Object.entries(S.presenceCache)) presence[code] = { ...r
 
 let sendQueue = Promise.resolve();
 function enqueueSend(run) {
-  return enqueueSend(run);
+  const result = sendQueue.then(run, run);
+  sendQueue = result.catch(() => {});
+  return result;
 }
 // جزء وسائط خام مشفر (بلا JSON) على موضوعه retained، بنفس تسلسل الإرسال
 function sendRawEncrypted(toCode, bytes, topic) {
@@ -143,12 +169,168 @@ async function subscribePresence(code) {
   if (mqtt && connected) mqtt.subscribe([await P.presenceTopicFor(code)]);
 }
 
+// ---------- مجموعة العائلة ----------
+const familyHashToGroup = new Map(); // sha256(groupCode) -> groupCode
+const familyMemberHashToCode = new Map(); // groupCode|sha256(memberCode) -> memberCode
+const familySyncTimers = {};
+async function refreshFamilyTopicMap() {
+  familyHashToGroup.clear();
+  for (const g of S.familyGroups)
+    familyHashToGroup.set(await P.sha256Hex(g.code), g.code);
+}
+function beginFamilyInitialSync(group) {
+  const known = S.familyKnown[group.code]
+    || (S.familyKnown[group.code] = { codes:[], initialDone:false });
+  if (known.initialDone || familySyncTimers[group.code]) return;
+  // الأعضاء الحاليون يصلون retained دفعة واحدة بعد الاشتراك؛ ننتظر
+  // اكتمال الدفعة حتى لا يُنبَّه عن كل عضو قديم كأنه منضم جديد.
+  familySyncTimers[group.code] = setTimeout(() => {
+    delete familySyncTimers[group.code];
+    const k = S.familyKnown[group.code];
+    if (!k || k.initialDone) return;
+    k.codes = [...new Set([...k.codes, myCode(),
+      ...(S.familyMembers[group.code] || []).map(m => m.code)])];
+    k.initialDone = true; save(); renderContacts();
+  }, 5000);
+}
+async function publishFamilyMember(group) {
+  if (!mqtt || !connected || !S.name) return false;
+  const topic = await P.familyMemberTopicFor(group.code, myCode());
+  const payload = await P.encryptFamilyMessage(group.code,
+    { name:S.name, code:myCode(), ts:Date.now() });
+  return !!(mqtt && mqtt.publish(topic, payload, true));
+}
+async function subscribeFamilyGroup(group) {
+  await refreshFamilyTopicMap();
+  if (mqtt && connected) {
+    beginFamilyInitialSync(group);
+    const pattern = await P.familyMemberTopicPattern(group.code);
+    if (!mqtt.topics.includes(pattern)) mqtt.subscribe([pattern]);
+    await publishFamilyMember(group);
+  }
+}
+async function publishAllFamilyMembers() {
+  await refreshFamilyTopicMap();
+  for (const g of S.familyGroups) {
+    beginFamilyInitialSync(g);
+    await publishFamilyMember(g);
+  }
+}
+async function clearPendingFamilyLeaves() {
+  const pending = Array.isArray(S.familyPendingLeaves) ? S.familyPendingLeaves : [];
+  if (!pending.length || !mqtt || !connected) return;
+  S.familyPendingLeaves = [];
+  for (const code of pending)
+    if (!familyGroup(code))
+      clearRetained(await P.familyMemberTopicFor(code, myCode()));
+  save();
+}
+async function handleFamilyMember(topic, payload) {
+  const parsed = P.parseFamilyMemberTopic(topic);
+  if (!parsed) return;
+  if (!familyHashToGroup.size) await refreshFamilyTopicMap();
+  const groupCode = familyHashToGroup.get(parsed.groupHash);
+  const group = groupCode && familyGroup(groupCode);
+  if (!group) return; // مجموعة غادرناها: تجاهل ما يصل من اشتراك قديم
+  const mapKey = groupCode + '|' + parsed.memberHash;
+  if (!payload.length) { // عضو غادر: بطاقته المحفوظة مُسحت
+    const code = familyMemberHashToCode.get(mapKey);
+    if (code) {
+      S.familyMembers[groupCode] = (S.familyMembers[groupCode] || [])
+        .filter(m => m.code !== code);
+      const known = S.familyKnown[groupCode];
+      if (known) known.codes = known.codes.filter(c => c !== code);
+      S.familyAlerts = S.familyAlerts.filter(a =>
+        !(a.groupCode === groupCode && a.code === code));
+      save(); renderContacts();
+    }
+    return;
+  }
+  const member = await P.decryptFamilyMessage(groupCode, payload);
+  if (!member) return;
+  // البطاقة يجب أن تكون على موضوع صاحبها فعلًا، لا منتحلة لرمز غيره
+  if (await P.sha256Hex(member.code) !== parsed.memberHash) return;
+  familyMemberHashToCode.set(mapKey, member.code);
+  const members = S.familyMembers[groupCode] || (S.familyMembers[groupCode] = []);
+  const old = members.find(m => m.code === member.code);
+  if (old) Object.assign(old, member); else members.push(member);
+  const known = S.familyKnown[groupCode]
+    || (S.familyKnown[groupCode] = { codes:[], initialDone:false });
+  const isNew = !known.codes.includes(member.code);
+  if (isNew) known.codes.push(member.code);
+  const dismissed = (S.familyDismissed[groupCode] || []).includes(member.code);
+  if (isNew && known.initialDone && member.code !== myCode()
+      && !S.contacts.some(c => c.code === member.code)
+      && !isBlocked(member.code) && !dismissed
+      && !S.familyAlerts.some(a => a.groupCode === groupCode && a.code === member.code)) {
+    S.familyAlerts.push({ groupCode, groupName:group.name,
+      code:member.code, name:member.name, ts:Date.now() });
+    notify('👨‍👩‍👧 مجموعة العائلة',
+      `انضم ${member.name} إلى مجموعة ${group.name} — هل تريد إضافته؟`,
+      { tag:'family-' + groupCode + '-' + member.code, peer:'', kind:'add' });
+  }
+  save(); renderContacts();
+}
+function joinFamilyGroup(name, code) {
+  code = P.normalizeCode(code);
+  if (!P.isValidFamilyCode(code)) { alert('رمز المجموعة غير صحيح: 16 خانة بصيغة XXXX-XXXX-XXXX-XXXX'); return false; }
+  const existing = familyGroup(code);
+  if (existing) {
+    if (name) existing.name = String(name).trim().slice(0, 60) || existing.name;
+  } else {
+    S.familyGroups.push({ name:String(name || '').trim().slice(0, 60) || 'مجموعة العائلة', code });
+    S.familyMembers[code] = S.familyMembers[code] || [];
+    S.familyKnown[code] = S.familyKnown[code] || { codes:[], initialDone:false };
+  }
+  S.familyPendingLeaves = (S.familyPendingLeaves || []).filter(c => c !== code);
+  save();
+  subscribeFamilyGroup(familyGroup(code));
+  ui.tab = 'contacts'; ui.chatPeer = null; render();
+  return true;
+}
+async function leaveFamilyGroup(code) {
+  code = P.normalizeCode(code);
+  const group = familyGroup(code);
+  if (!group) return;
+  if (!confirm(`مغادرة مجموعة «${group.name}»؟ ستُمسح بطاقتك منها ولن تصلك اقتراحات أعضائها.`)) return;
+  // امسح بطاقتي المحفوظة؛ وإن كنت غير متصل تُمسح عند أول اتصال قادم
+  const topic = await P.familyMemberTopicFor(code, myCode());
+  if (mqtt && connected) clearRetained(topic);
+  else {
+    S.familyPendingLeaves = [...new Set([...(S.familyPendingLeaves || []), code])];
+  }
+  clearTimeout(familySyncTimers[code]); delete familySyncTimers[code];
+  S.familyGroups = S.familyGroups.filter(g => g.code !== code);
+  delete S.familyMembers[code]; delete S.familyKnown[code];
+  delete S.familyDismissed[code];
+  S.familyAlerts = S.familyAlerts.filter(a => a.groupCode !== code);
+  save(); refreshFamilyTopicMap(); render();
+}
+function dismissFamilySuggestion(groupCodes, code) {
+  code = P.normalizeCode(code);
+  for (const g of groupCodes || []) {
+    const list = S.familyDismissed[g] || (S.familyDismissed[g] = []);
+    if (!list.includes(code)) list.push(code);
+  }
+  S.familyAlerts = S.familyAlerts.filter(a => a.code !== code);
+  save(); renderContacts();
+}
+function addFamilySuggestion(name, code) {
+  code = P.normalizeCode(code);
+  if (isBlocked(code)) { alert('🚫 هذا الشخص محظور عندك — ألغِ الحظر من الجهات أولًا'); return; }
+  upsertContact(name, code); sendAddRequest(code);
+  S.familyAlerts = S.familyAlerts.filter(a => a.code !== code);
+  save(); render();
+}
+
 async function connectMqtt() {
   if (mqtt && (connected)) return;
   const topics = [await P.topicFor(myCode()), await P.addTopicPattern(myCode()),
     await P.byeTopicPattern(myCode()), await P.chatTopicPattern(myCode()),
     await P.readTopicPattern(myCode()), await P.mediaTopicPattern(myCode())];
   for (const c of S.contacts) if (!isBlocked(c.code)) topics.push(await P.presenceTopicFor(c.code));
+  await refreshFamilyTopicMap();
+  for (const g of S.familyGroups) topics.push(await P.familyMemberTopicPattern(g.code));
   const client = new MqttWsClient(P.BROKER_WSS_URL, {
     onConnected: async () => {
       if (mqtt !== client) return; // عميل قديم، تجاهل
@@ -157,9 +339,15 @@ async function connectMqtt() {
       save();
       if (hangup.callId) sendHangupOnce();
       flushOutbox(); publishPresence();
+      clearPendingFamilyLeaves(); publishAllFamilyMembers();
     },
     onDisconnected: () => { if (mqtt !== client) return;
       connected = false; renderStatus();
+      // أول مزامنة مجموعة لم تكتمل: أعدها عند عودة الاتصال حتى لا
+      // يُنبَّه عن أعضاء قدامى وصلوا متأخرين كأنهم منضمون جدد
+      for (const code of Object.keys(familySyncTimers)) {
+        clearTimeout(familySyncTimers[code]); delete familySyncTimers[code];
+      }
       clearTimeout(reconnectTimer); reconnectTimer = setTimeout(connectMqtt, 3000); },
     onMessage: (topic, payload, retained) => {
       // معالجة متسلسلة: فك التشفير غير المتزامن قد يقدّم ICE على العرض
@@ -177,6 +365,9 @@ async function connectMqtt() {
 }
 
 async function handleMqttMessage(topic, payload, retained) {
+  if (P.parseFamilyMemberTopic(topic)) { // بطاقة عضو أو مسحها عند مغادرته
+    await handleFamilyMember(topic, payload); return;
+  }
   if (!payload.length) return;
   const mediaPart = P.parseMediaTopic(topic);
   if (mediaPart) { // جزء وسائط خام مشفر بمفتاح رمزي
@@ -1686,6 +1877,88 @@ function blockedListHtml() {
       <div class="muted" dir="ltr">${P.formatCode(e.code)}</div>`).join('')
     + '</div>';
 }
+// بطاقة مجموعة العائلة: إنشاء/انضمام بالرمز أو الرابط أو الباركود،
+// واقتراحات أعضاء ليسوا في جهاتي، وتنبيه منضم جديد بعد أول مزامنة.
+const familyQrCache = new Map();
+function familyQrSvg(group) {
+  const link = P.buildFamilyLink(group.code, group.name);
+  if (!familyQrCache.has(link)) {
+    try {
+      const qr = qrcode(0, 'M'); qr.addData(link); qr.make();
+      familyQrCache.set(link, qr.createSvgTag({ cellSize:5, margin:20, scalable:true,
+        alt:'باركود الانضمام إلى مجموعة ' + group.name }));
+    } catch (_) { familyQrCache.set(link, ''); }
+  }
+  return familyQrCache.get(link);
+}
+function familyCardHtml() {
+  const suggestions = P.familySuggestions({ groups:S.familyGroups,
+    membersByGroup:S.familyMembers, contacts:S.contacts,
+    blocked:S.blocked, myCode:myCode(), dismissed:S.familyDismissed });
+  const alerts = S.familyAlerts.filter(a =>
+    !S.contacts.some(c => c.code === a.code) && !isBlocked(a.code));
+  return `<div class="card">
+    <div><b>👨‍👩‍👧 مجموعة العائلة</b></div>
+    <div class="note">أنشئ مجموعة وشارك رابطها أو باركودها مع عائلتك،
+    فيظهر أعضاؤها هنا كاقتراحات إضافة، ويصلك تنبيه عند انضمام شخص جديد.
+    <br>🔒 ${esc(P.FAMILY_PRIVACY_TEXT)}</div>
+    ${alerts.map(a => `<div class="card warn" style="margin:8px 0">
+      <div>👋 انضم <b>${esc(a.name)}</b> إلى مجموعة <b>${esc(a.groupName)}</b> — هل تريد إضافته؟</div>
+      <button class="btn small" data-family-add="${a.code}" data-name="${esc(a.name)}">➕ إضافة</button>
+      <button class="btn small alt" data-family-dismiss="${a.code}" data-groups="${a.groupCode}">تجاهل</button>
+    </div>`).join('')}
+    <div style="margin:8px 0">
+      <button class="btn small" id="familyCreate">➕ إنشاء مجموعة</button>
+      <button class="btn small alt" id="familyJoin">الانضمام برمز مجموعة</button>
+    </div>
+    ${S.familyGroups.map(g => {
+      const members = S.familyMembers[g.code] || [];
+      const others = members.filter(m => m.code !== myCode());
+      return `<div class="card" style="margin:8px 0">
+        <div class="row"><b>👨‍👩‍👧 ${esc(g.name)}</b>
+          <span class="muted">${members.length} عضو</span></div>
+        <div class="muted" dir="ltr">${P.formatFamilyCode(g.code)}</div>
+        <div class="qrbox">${familyQrSvg(g)}</div>
+        <div class="note center">يمسح أهلك هذا الباركود أو يفتحون رابط الدعوة للانضمام</div>
+        <button class="btn small" data-family-share="${g.code}">📤 مشاركة رابط الدعوة</button>
+        <button class="btn small alt" data-family-copy="${g.code}">📋 نسخ الرابط</button>
+        <button class="btn small danger" data-family-leave="${g.code}">مغادرة المجموعة</button>
+        ${others.length ? `<div class="muted" style="margin-top:6px">الأعضاء: ${
+          others.map(m => esc(m.name)).join('، ')}</div>` : ''}
+      </div>`;
+    }).join('')}
+    ${suggestions.length ? `<div><b>💡 اقتراحات إضافة</b></div>`
+      + suggestions.map(s => `<div class="row" style="margin-top:8px">
+          <b>${esc(s.name)}</b>
+          <button class="btn small" data-family-add="${s.code}" data-name="${esc(s.name)}">➕ إضافة</button>
+          <button class="btn small alt" data-family-dismiss="${s.code}"
+            data-groups="${s.groupCodes.join(',')}">تجاهل</button></div>
+        <div class="muted">في مجموعة ${s.groups.map(esc).join('، ')}</div>`).join('')
+      : (S.familyGroups.length
+        ? '<div class="muted">لا اقتراحات جديدة الآن.</div>' : '')}
+  </div>`;
+}
+function wireFamilyCard() {
+  const create = $('#familyCreate'), join = $('#familyJoin');
+  if (create) create.onclick = () => {
+    const name = prompt('اسم المجموعة', 'عائلتنا');
+    if (!name || !name.trim()) return;
+    let code = P.generateFamilyCode();
+    while (familyGroup(code)) code = P.generateFamilyCode();
+    if (joinFamilyGroup(name.trim(), code))
+      alert('أُنشئت مجموعة «' + name.trim() + '» ✓\nشارك رابط الدعوة أو الباركود مع عائلتك من بطاقة المجموعة، ولا تنشر رمزها علنًا.');
+  };
+  if (join) join.onclick = () => {
+    const code = prompt('رمز المجموعة (مثال: XXXX-XXXX-XXXX-XXXX)');
+    if (!code) return;
+    if (!P.isValidFamilyCode(code)) { alert('رمز المجموعة غير صحيح: 16 خانة'); return; }
+    if (familyGroup(code)) { alert('أنت منضم لهذه المجموعة أصلًا'); return; }
+    const name = prompt('اسم المجموعة', 'مجموعة العائلة');
+    if (name === null) return;
+    if (confirm('الانضمام إلى المجموعة؟ سيظهر اسمك ورمز دعوتك لأعضاء المجموعة كاقتراح إضافة.\n🔒 ' + P.FAMILY_PRIVACY_TEXT))
+      joinFamilyGroup(name.trim() || 'مجموعة العائلة', code);
+  };
+}
 function renderContacts() {
   const el = $('#contactsList'); if (!el) return;
   el.innerHTML = `<div class="card center"><div class="muted">باركودك — يمسحه صديقك بكاميرا جواله فيُضاف إلى جهاته</div>
@@ -1700,6 +1973,7 @@ function renderContacts() {
     <div><button class="btn small alt" id="themePick">المظهر: ${{light:'☀️ فاتح',dark:'🌙 داكن',system:'📱 حسب النظام'}[S.theme]}</button>
     <button class="btn small alt" id="presenceToggle">👁 إظهار حالتي: ${S.showPresence ? 'مفعّل' : 'مخفي'}</button></div></div>`
     + notificationsCardHtml()
+    + familyCardHtml()
     + S.contacts.map(c => `<div class="card"><div class="row"><b>${esc(c.name)}${blockedBadge(c.code)}</b>${rowButtons(c.code, c.name)}</div>
       <div class="muted" dir="ltr">${P.formatCode(c.code)}</div>
       <div class="muted presence">${esc(presenceLabel(c.code))}</div>
@@ -1715,13 +1989,15 @@ function renderContacts() {
     await navigator.clipboard?.writeText(link); alert('نُسخ رابط الإضافة');
   };
   $('#sendMyCard').onclick = () => pickRecipient(S.name || 'بطاقتي', myCode());
-  $('#editName').onclick = () => { const n = prompt('اسمك', S.name); if (n) { S.name = n.trim(); save(); render(); } };
+  $('#editName').onclick = () => { const n = prompt('اسمك', S.name);
+    if (n) { S.name = n.trim(); save(); render(); publishAllFamilyMembers(); } };
   $('#themePick').onclick = () => { S.theme = S.theme === 'system' ? 'light' : S.theme === 'light' ? 'dark' : 'system';
     save(); applyTheme(); renderContacts(); };
   $('#presenceToggle').onclick = async () => { S.showPresence = !S.showPresence; save();
     if (mqtt) { await publishPresence(); mqtt.close(); connected = false; setTimeout(connectMqtt, 300); }
     renderContacts(); };
   wireNotificationsCard();
+  wireFamilyCard();
 }
 function contactCardHtml(m) {
   const code = P.normalizeCode(m.cardCode);
@@ -1764,7 +2040,30 @@ function processPendingAdd() {
 window.addEventListener('hashchange', () => {
   const add = P.parseAddLink(location.hash);
   if (add) { pendingAdd = add; processPendingAdd(); }
+  const fam = P.parseFamilyLink(location.hash);
+  if (fam) { pendingFamily = fam; processPendingFamily(); }
 });
+// رابط دعوة مجموعة #family=<CODE>&name=<groupName>: يُطلب الانضمام عند
+// الفتح (بعد إتمام الإعداد/الاسم إن كان أول فتح).
+let pendingFamily = P.parseFamilyLink(location.hash);
+function promptJoinFamily(fam) {
+  if (!fam) return;
+  if (familyGroup(fam.code)) {
+    ui.tab = 'contacts'; ui.chatPeer = null; render();
+    alert('أنت منضم لمجموعة «' + familyGroup(fam.code).name + '» أصلًا');
+    return;
+  }
+  if (confirm('الانضمام إلى مجموعة «' + fam.name + '» في اتصالنا؟\n'
+      + 'سيظهر اسمك ورمز دعوتك لأعضاء المجموعة كاقتراح إضافة، '
+      + 'وستصلك اقتراحات أعضائها وتنبيه عند انضمام شخص جديد.\n🔒 '
+      + P.FAMILY_PRIVACY_TEXT))
+    joinFamilyGroup(fam.name, fam.code);
+}
+function processPendingFamily() {
+  if (!pendingFamily || !S.name) return;
+  const fam = pendingFamily; pendingFamily = null; clearAddHash();
+  setTimeout(() => promptJoinFamily(fam), 300);
+}
 
 // مسح بالكاميرا داخل التطبيق: BarcodeDetector مسار سريع إن توفر،
 // وإلا jsQR المحلي على إطارات الكاميرا (سفاري/آيفون غالبًا بلا
@@ -1817,6 +2116,8 @@ async function startScan() {
   try { await video.play(); } catch (_) {}
   let notedForeign = false;
   const onDecoded = raw => { // يعيد true إن انتهى المسح
+    const fam = P.parseFamilyLink(raw || '');
+    if (fam) { stopScan(); promptJoinFamily(fam); return true; }
     const add = P.parseScannedQr(raw || '');
     if (add) { stopScan(); promptAddFriend(add); return true; }
     if (raw && !notedForeign) {
@@ -2007,7 +2308,32 @@ document.addEventListener('click', async e => {
     mediaOpen = e.target.closest('[data-media-open]'),
     mediaDl = e.target.closest('[data-media-download]'),
     mediaCancel = e.target.closest('[data-media-cancel]'),
-    blockBtn = e.target.closest('[data-block]');
+    blockBtn = e.target.closest('[data-block]'),
+    famAdd = e.target.closest('[data-family-add]'),
+    famDismiss = e.target.closest('[data-family-dismiss]'),
+    famShare = e.target.closest('[data-family-share]'),
+    famCopy = e.target.closest('[data-family-copy]'),
+    famLeave = e.target.closest('[data-family-leave]');
+  if (famAdd) addFamilySuggestion(famAdd.dataset.name, famAdd.dataset.familyAdd);
+  if (famDismiss) dismissFamilySuggestion(
+    (famDismiss.dataset.groups || '').split(',').filter(Boolean),
+    famDismiss.dataset.familyDismiss);
+  if (famShare || famCopy) {
+    const g = familyGroup((famShare || famCopy).dataset.familyShare
+      || (famShare || famCopy).dataset.familyCopy);
+    if (g) {
+      const link = P.buildFamilyLink(g.code, g.name);
+      if (famShare && navigator.share) {
+        try { await navigator.share({ title:'اتصالنا',
+          text:'انضم إلى مجموعة «' + g.name + '» في اتصالنا', url:link }); }
+        catch (_) {}
+      } else {
+        await navigator.clipboard?.writeText(link);
+        alert('نُسخ رابط دعوة المجموعة. شاركه مع عائلتك فقط، فمن يفتحه يستطيع الانضمام.');
+      }
+    }
+  }
+  if (famLeave) leaveFamilyGroup(famLeave.dataset.familyLeave);
   if (blockBtn) confirmToggleBlock(blockBtn.dataset.block, blockBtn.dataset.name);
   if (callBtn) startCall(callBtn.dataset.call, callBtn.dataset.name);
   if (chatBtn) openChat(chatBtn.dataset.chat);
@@ -2150,10 +2476,12 @@ if (!S.name) {
     S.name = n; save(); $('#setup').hidden = true; render(); connectMqtt();
     // إذن الإشعارات من زر «🔔 تفعيل الإشعارات» في الجهات (لا مفاجأة هنا)
     processPendingAdd(); // رابط باركود فُتح قبل الإعداد
+    processPendingFamily(); // رابط دعوة مجموعة فُتح قبل الإعداد
   };
 } else connectMqtt();
 applyTheme(); render();
 processPendingAdd();
+processPendingFamily();
 // ارتفاع المنطقة المرئية فعليًا (سفاري/PWA + لوحة المفاتيح) حتى لا يُقصّ شريط الكتابة أسفل الشاشة
 const setVvh = () => { const vv = window.visualViewport, st = document.documentElement.style;
   st.setProperty('--vvh', (vv?.height || window.innerHeight) + 'px');

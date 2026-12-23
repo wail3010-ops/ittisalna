@@ -61,14 +61,17 @@ export async function addTopicPattern(myCode) {
 }
 
 const keyCache = new Map();
-async function keyFor(code) {
-  const c = normalizeCode(code);
-  if (!keyCache.has(c)) {
-    const raw = await subtle.digest('SHA-256', enc.encode('FamilyCall-v1:' + c));
-    keyCache.set(c, await subtle.importKey('raw', raw, { name: 'AES-GCM' }, false,
+async function keyForMaterial(cacheKey, material) {
+  if (!keyCache.has(cacheKey)) {
+    const raw = await subtle.digest('SHA-256', enc.encode(material));
+    keyCache.set(cacheKey, await subtle.importKey('raw', raw, { name: 'AES-GCM' }, false,
       ['encrypt', 'decrypt']));
   }
-  return keyCache.get(c);
+  return keyCache.get(cacheKey);
+}
+async function keyFor(code) {
+  const c = normalizeCode(code);
+  return keyForMaterial(c, 'FamilyCall-v1:' + c);
 }
 
 /** تشفير رسالة JSON لرمز المستقبِل. يعيد Uint8Array بصيغة IV||ciphertext+tag. */
@@ -756,3 +759,163 @@ export function unblockConfirmText(name) {
   return 'إلغاء حظر «' + (name || 'هذا الشخص') + '»؟\n'
     + 'ستعود مكالماته ورسائله وحضوره كما كانت.';
 }
+
+// مجموعة العائلة (اكتشاف واقتراح أصدقاء) — بروتوكول مشترك مع أندرويد:
+// مجموعة {name,code} رمزها 16 خانة بصيغة XXXX-XXXX-XXXX-XXXX، والانضمام
+// بالرمز أو برابط #family=<CODE>&name=<groupName>. كل عضو ينشر بطاقته
+// retained على familycall/v1/family/<sha256(groupCode)>/member/<sha256(myCode)>
+// مشفرة AES-GCM بمفتاح SHA-256("FamilyCall-family:"+groupCode) وحمولة
+// JSON {name,code,ts} فقط، والاشتراك بنمط .../member/+. المغادرة تمسح
+// البطاقة المحفوظة (حمولة فارغة retained). رمز المجموعة بمثابة كلمة سر:
+// من يعرفه يستطيع الانضمام ورؤية أسماء الأعضاء ورموز دعوتهم، لذا لا يُنشر
+// علنًا؛ والبطاقات مشفرة فلا يقرأها الوسيط أو من لا يعرف الرمز.
+export const FAMILY_CODE_LENGTH = 16;
+const FAMILY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+export function generateFamilyCode(bytes) {
+  const buf = bytes ? new Uint8Array(bytes) : new Uint8Array(FAMILY_CODE_LENGTH);
+  if (!bytes) globalThis.crypto.getRandomValues(buf);
+  let out = '';
+  for (let i = 0; i < FAMILY_CODE_LENGTH; i++)
+    out += FAMILY_ALPHABET[buf[i % buf.length] % FAMILY_ALPHABET.length];
+  return out;
+}
+export function isValidFamilyCode(code) {
+  const c = normalizeCode(code);
+  return c.length === FAMILY_CODE_LENGTH
+    && [...c].every(ch => FAMILY_ALPHABET.includes(ch));
+}
+export function formatFamilyCode(code) {
+  const c = normalizeCode(code);
+  if (!isValidFamilyCode(c)) return c;
+  return [0, 4, 8, 12].map(i => c.slice(i, i + 4)).join('-');
+}
+/** قائمة مجموعات نظيفة [{name,code}] بلا تكرار ولا رموز غير صالحة. */
+export function normalizeFamilyGroups(list) {
+  const seen = new Set(), out = [];
+  for (const g of Array.isArray(list) ? list : []) {
+    const code = normalizeCode(g && g.code);
+    if (!isValidFamilyCode(code) || seen.has(code)) continue;
+    seen.add(code);
+    out.push({ name: String((g && g.name) || '').trim().slice(0, 60)
+      || 'مجموعة العائلة', code });
+  }
+  return out;
+}
+export function buildFamilyLink(code, name) {
+  return ADD_LINK_BASE + '#family=' + formatFamilyCode(code)
+    + '&name=' + encodeURIComponent(String(name || '').trim());
+}
+/** يحلّل رابط/هاش انضمام لمجموعة. يعيد {code,name} أو null. */
+export function parseFamilyLink(input) {
+  const s = String(input ?? '');
+  const hashAt = s.indexOf('#');
+  const frag = hashAt >= 0 ? s.slice(hashAt + 1) : s;
+  if (!/(^|&)family=/.test(frag)) return null;
+  let params;
+  try { params = new URLSearchParams(frag); } catch (_) { return null; }
+  const code = normalizeCode(params.get('family') || '');
+  if (!isValidFamilyCode(code)) return null;
+  const name = String(params.get('name') || '').trim().slice(0, 60);
+  return { code, name: name || 'مجموعة العائلة' };
+}
+export async function familyMemberTopicFor(groupCode, memberCode) {
+  return 'familycall/v1/family/' + (await sha256Hex(normalizeCode(groupCode)))
+    + '/member/' + (await sha256Hex(normalizeCode(memberCode)));
+}
+export async function familyMemberTopicPattern(groupCode) {
+  return 'familycall/v1/family/' + (await sha256Hex(normalizeCode(groupCode)))
+    + '/member/+';
+}
+/** يحلّل موضوع بطاقة عضو واردًا: يعيد {groupHash,memberHash} أو null. */
+export function parseFamilyMemberTopic(topic) {
+  const m = /^familycall\/v1\/family\/([0-9a-f]{64})\/member\/([0-9a-f]{64})$/
+    .exec(String(topic || ''));
+  return m ? { groupHash:m[1], memberHash:m[2] } : null;
+}
+export function familyMemberMessage({ name, code, ts }) {
+  return { name: String(name || '').trim().slice(0, 60),
+    code: normalizeCode(code), ts: Number(ts) || 0 };
+}
+export function isFamilyMemberMessage(msg) {
+  if (!msg || typeof msg !== 'object') return false;
+  const code = normalizeCode(msg.code);
+  return typeof msg.name === 'string' && msg.name.trim().length > 0
+    && msg.name.length <= 60 && code.length >= 8 && code.length <= 16
+    && [...code].every(ch => FAMILY_ALPHABET.includes(ch))
+    && Number.isFinite(Number(msg.ts));
+}
+async function familyKeyFor(groupCode) {
+  const c = normalizeCode(groupCode);
+  return keyForMaterial('family:' + c, 'FamilyCall-family:' + c);
+}
+/** تشفير بطاقة عضو بمفتاح المجموعة: IV(12)||ciphertext+tag كالرسائل. */
+export async function encryptFamilyMessage(groupCode, msgObj) {
+  const iv = new Uint8Array(12);
+  globalThis.crypto.getRandomValues(iv);
+  const key = await familyKeyFor(groupCode);
+  const cipher = await subtle.encrypt(
+    { name:'AES-GCM', iv, tagLength:128 }, key,
+    enc.encode(JSON.stringify(familyMemberMessage(msgObj))));
+  const out = new Uint8Array(12 + cipher.byteLength);
+  out.set(iv, 0);
+  out.set(new Uint8Array(cipher), 12);
+  return out;
+}
+/** فك بطاقة عضو بمفتاح المجموعة. يعيد {name,code,ts} نظيفة أو null. */
+export async function decryptFamilyMessage(groupCode, data) {
+  try {
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    if (bytes.length <= 12) return null;
+    const key = await familyKeyFor(groupCode);
+    const plain = await subtle.decrypt(
+      { name:'AES-GCM', iv:bytes.slice(0, 12), tagLength:128 }, key, bytes.slice(12));
+    const msg = JSON.parse(dec.decode(plain));
+    return isFamilyMemberMessage(msg) ? familyMemberMessage(msg) : null;
+  } catch (_) { return null; }
+}
+/** خريطة رموز متجاهَلة لكل مجموعة نظيفة: {groupCode:[memberCode,...]}. */
+export function normalizeFamilyDismissed(obj) {
+  const out = {};
+  if (!obj || typeof obj !== 'object') return out;
+  for (const [g, list] of Object.entries(obj)) {
+    const group = normalizeCode(g);
+    if (!isValidFamilyCode(group)) continue;
+    const codes = [...new Set((Array.isArray(list) ? list : [])
+      .map(normalizeCode).filter(c => c.length >= 8 && c.length <= 16))];
+    if (codes.length) out[group] = codes;
+  }
+  return out;
+}
+/**
+ * اقتراحات أصدقاء من أعضاء المجموعات: ليسوا جهات ولا محظورين ولا أنا
+ * ولا متجاهَلين في مجموعتهم. الشخص في أكثر من مجموعة يظهر مرة واحدة
+ * مع أسماء مجموعاته. membersByGroup: {groupCode:[{name,code,ts}]}.
+ */
+export function familySuggestions({ groups, membersByGroup, contacts,
+    blocked, myCode, dismissed }) {
+  const mine = normalizeCode(myCode);
+  const contactCodes = new Set((Array.isArray(contacts) ? contacts : [])
+    .map(c => normalizeCode(c && c.code)));
+  const dismissedMap = normalizeFamilyDismissed(dismissed);
+  const byCode = new Map();
+  for (const g of normalizeFamilyGroups(groups)) {
+    const members = (membersByGroup && membersByGroup[g.code]) || [];
+    for (const m of Array.isArray(members) ? members : []) {
+      if (!isFamilyMemberMessage(m)) continue;
+      const code = normalizeCode(m.code);
+      if (code === mine || contactCodes.has(code)
+          || isBlockedCode(blocked, code)
+          || (dismissedMap[g.code] || []).includes(code)) continue;
+      const old = byCode.get(code);
+      if (old) { if (!old.groups.includes(g.name)) old.groups.push(g.name);
+        if (!old.groupCodes.includes(g.code)) old.groupCodes.push(g.code); }
+      else byCode.set(code, { name:String(m.name).trim(), code,
+        groups:[g.name], groupCodes:[g.code], ts:Number(m.ts) || 0 });
+    }
+  }
+  return [...byCode.values()].sort((a, b) => a.name.localeCompare(b.name, 'ar'));
+}
+export const FAMILY_PRIVACY_TEXT =
+  'رمز المجموعة سرّي بمثابة كلمة سر: من يعرفه يستطيع الانضمام ورؤية '
+  + 'اسمك ورمز دعوتك واقتراح إضافتك، فلا تنشره علنًا وشاركه مع عائلتك '
+  + 'فقط. بطاقات الأعضاء مشفرة برمز المجموعة، والمغادرة تمسح بطاقتك.';
