@@ -2747,3 +2747,478 @@ function slide2048(grid, dir) {
 function grid2048Moves(grid) {
   return ['L','R','U','D'].some(d => slide2048(grid, d).changed);
 }
+
+// ---------- اللعب وحدك ضد الروبوت 🤖 (محلي فقط، بلا بروتوكول) ----------
+// الروبوت لاعب محلي يختار حركات قانونية بنفس applyGameMove؛ لا يُرسل
+// شيء عبر الشبكة. الصعوبة تتحكم في مهارة الاختيار واحتمال المعرفة.
+export const BOT_CODE = 'BOT';
+export const BOT2_CODE = 'BOT2';
+export const SOLO_DIFFICULTIES = {
+  easy:   { label:'سهل 😊', skill:0.30 },
+  medium: { label:'متوسط 🙂', skill:0.62 },
+  hard:   { label:'صعب 🔥', skill:0.92 },
+};
+// كل الألعاب الـ21 متاحة وحدك؛ «برا السالفة» بروبوتين، و«تخمين
+// الكلمة» الروبوت صاحب الكلمة، و«رسم وتخمين» أنت ترسم وهو يخمّن.
+export const SOLO_GAME_KINDS = [...GAME_KIND_LIST];
+export const isSoloGameKind = k => SOLO_GAME_KINDS.includes(k);
+
+export function botNextAction(kind, stateIn, players, bot, priv = {},
+    difficulty = 'medium', rng = Math.random, mem = {}, now = Date.now()) {
+  if (!stateIn || stateIn.status !== 'playing') return null;
+  const codes = playerCodes(players);
+  if (!codes.includes(bot)) return null;
+  const st = canonicalizeState(kind, stateIn, players, stateIn.gameId);
+  const skill = (SOLO_DIFFICULTIES[difficulty] || SOLO_DIFFICULTIES.medium).skill;
+  const act = (move, action = 'move') => ({ actor: bot, move, action });
+  const pick = arr => arr[Math.floor(rng() * arr.length)];
+  // أفضل مرشح باحتمال المهارة، وإلا عشوائي (سهل يخطئ أكثر)
+  const bestOf = scored => {
+    if (!scored.length) return null;
+    if (rng() > skill) return pick(scored).v;
+    const top = Math.max(...scored.map(s => s.s));
+    return pick(scored.filter(s => s.s >= top - 1e-9)).v;
+  };
+  const knows = () => rng() < skill;
+  const myTurn = st.turnCode === bot;
+  const hand = (priv.hands && priv.hands[bot]) || [];
+  const salt = () => Math.floor(rng() * 1e12).toString(36)
+    + Math.floor(rng() * 1e12).toString(36);
+
+  switch (kind) {
+    case 'tictactoe': {
+      if (!myTurn) return null;
+      const me = st.marks[bot], foe = me === 'X' ? 'O' : 'X';
+      const score = (board, turn) => {
+        const w = tictactoeWinner(board);
+        if (w) return w.mark === me ? 10 : w.mark === 'draw' ? 0 : -10;
+        const vals = board.map((v, i) => v ? null : i).filter(v => v != null)
+          .map(i => { const b = [...board];
+            b[i] = turn; return score(b, turn === me ? foe : me); });
+        return turn === me ? Math.max(...vals) : Math.min(...vals);
+      };
+      const empty = st.board.map((v, i) => v ? null : i).filter(v => v != null);
+      const cell = bestOf(empty.map(i => {
+        const b = [...st.board]; b[i] = me;
+        return { v:i, s:score(b, foe) + (i === 4 ? 0.5 : 0) };
+      }));
+      return cell == null ? null : act({ cell });
+    }
+    case 'connect4': {
+      if (!myTurn) return null;
+      const me = st.marks[bot], foe = me === 'R' ? 'Y' : 'R';
+      const cols = [0,1,2,3,4,5,6].filter(c => connect4DropRow(st.board, c) >= 0);
+      const winsWith = mark => cols.filter(c => {
+        const b = [...st.board];
+        b[connect4DropRow(b, c) * C4_COLS + c] = mark;
+        const w = connect4Winner(b);
+        return w && w.mark === mark;
+      });
+      const myWin = winsWith(me), foeWin = winsWith(foe);
+      const col = bestOf(cols.map(c => ({ v:c,
+        s:(myWin.includes(c) ? 100 : 0) + (foeWin.includes(c) ? 60 : 0)
+          + (3 - Math.abs(3 - c)) * 2 })));
+      return col == null ? null : act({ col });
+    }
+    case 'memory': {
+      // ذاكرة الروبوت: يتذكر البطاقات المكشوفة باحتمال المهارة
+      mem.seen = mem.seen || {};
+      const layout = memoryLayout(st.seed);
+      for (const i of st.flipped || [])
+        if (rng() < 0.35 + skill * 0.65) mem.seen[i] = layout[i];
+      for (const i of st.matched || []) delete mem.seen[i];
+      if (!myTurn || (st.flipped || []).length >= 2) return null;
+      const open = layout.map((_, i) => i)
+        .filter(i => !st.matched.includes(i) && !st.flipped.includes(i));
+      if (!open.length) return null;
+      if (st.flipped.length === 1) {
+        const mate = open.find(i => mem.seen[i] === layout[st.flipped[0]]);
+        if (mate != null && knows()) return act({ index: mate });
+        return act({ index: pick(open) });
+      }
+      const known = open.filter(i => mem.seen[i] != null);
+      for (const i of known) {
+        const mate = known.find(j => j !== i && mem.seen[j] === mem.seen[i]);
+        if (mate != null && knows()) return act({ index: i });
+      }
+      return act({ index: pick(open) });
+    }
+    case 'rps': {
+      mem.rps = mem.rps || {};
+      if (!st.commits[bot]) {
+        let choice = pick(RPS_CHOICES);
+        const last = st.lastRound && st.lastRound.choices;
+        const foeCode = codes.find(c => c !== bot);
+        if (last && last[foeCode] && knows())
+          choice = { rock:'paper', paper:'scissors', scissors:'rock' }[last[foeCode]];
+        mem.rps = { round: st.rpsRound, choice, salt: salt() };
+        return act({ hash: rpsCommitHashSync(choice, mem.rps.salt),
+          round: st.rpsRound }, 'commit');
+      }
+      if (st.reveals[bot] == null && mem.rps.choice
+          && codes.every(c => st.commits[c]))
+        return act({ choice: mem.rps.choice, salt: mem.rps.salt,
+          round: st.rpsRound }, 'reveal');
+      return null;
+    }
+    case 'quiz': {
+      if (st.phase !== 'question') return null;
+      mem.quiz = mem.quiz || {};
+      if (!st.commits[bot]) {
+        const q = (priv.questions || [])[st.qIndex];
+        const correct = q ? q.answer : 0;
+        const wrong = [0,1,2,3].filter(i => i !== correct);
+        const answer = knows() || rng() < 0.25 ? correct : pick(wrong);
+        mem.quiz = { qIndex: st.qIndex, answer, salt: salt() };
+        return act({ hash: quizCommitHashSync(answer, mem.quiz.salt),
+          qIndex: st.qIndex }, 'commit');
+      }
+      if (st.reveals[bot] == null && mem.quiz.answer != null
+          && (codes.every(c => st.commits[c]) || now >= st.deadline))
+        return act({ answer: mem.quiz.answer, salt: mem.quiz.salt,
+          qIndex: st.qIndex }, 'reveal');
+      return null;
+    }
+    case 'wordguess': {
+      if (bot === (st.hostCode || codes[0]) || !myTurn) return null;
+      const common = [...'المنيهتربوعسفدقكجحخضغطزثذشظصؤئءآأإ'];
+      const rest = common.filter(ch =>
+        !st.guessed.includes(ch) && !st.wrong.includes(ch));
+      return rest.length ? act({ letter: knows() ? rest[0] : pick(rest) }) : null;
+    }
+    case 'dice': case 'snakes': case 'ludo': {
+      if (kind === 'ludo' && st.pendingRoll) {
+        if (!myTurn) return null;
+        const roll = st.pendingRoll, tokens = st.tokens[bot] || [-1,-1];
+        const idx = codes.indexOf(bot), offset = idx * 10;
+        const scored = tokens.map((t, i) => {
+          const can = t === -1 ? roll === 6 : t < 40 && t + roll <= 40;
+          if (!can) return null;
+          const dest = t === -1 ? 0 : t + roll;
+          let s = dest;
+          if (t === -1) s += 25;
+          if (dest === 40) s += 60;
+          if (dest < 40) {
+            const abs = (dest + offset) % 40;
+            for (const c of codes) {
+              if (c === bot) continue;
+              const oOff = codes.indexOf(c) * 10;
+              if ((st.tokens[c] || []).some(x =>
+                  x >= 0 && x < 40 && (x + oOff) % 40 === abs)) s += 50;
+            }
+          }
+          return { v:i, s };
+        }).filter(Boolean);
+        if (!scored.length) return act({ pass:true });
+        return act({ token: bestOf(scored) });
+      }
+      if (!myTurn) return null;
+      if (!st.commit) {
+        mem.nonce = salt() + salt();
+        return act({ hash: diceCommitHashSync(mem.nonce),
+          turnCount: st.turnCount }, 'commit');
+      }
+      if (st.commit.code === bot && mem.nonce)
+        return act({ nonce: mem.nonce, turnCount: st.turnCount }, 'reveal');
+      return null;
+    }
+    case 'colorcards': {
+      if (hand.length > 0 && hand.length <= 2
+          && !(st.calledLast || []).includes(bot))
+        return act({ callLast:true });
+      if (!myTurn) return null;
+      const playable = hand.filter(c =>
+        cardPlayable(c, st.topCard, st.currentColor));
+      const chooseColor = () => {
+        const counts = {};
+        for (const c of hand) if (c.color !== 'wild')
+          counts[c.color] = (counts[c.color] || 0) + 1;
+        return CARD_COLORS.reduce((a, b) =>
+          (counts[b] || 0) > (counts[a] || 0) ? b : a, 'red');
+      };
+      const playCard = card => act({ play: cardFace(card), playId: card.id,
+        ...(card.color === 'wild' ? { color: chooseColor() } : {}) });
+      if (st.drawnPending) {
+        const drawn = playable.find(c =>
+          c.id === priv.drawnCardId || cardFace(c) === priv.drawnCard);
+        return drawn && rng() < 0.85 ? playCard(drawn) : act({ pass:true });
+      }
+      if (!playable.length) return act({ draw:true });
+      const card = bestOf(playable.map(c => ({ v:c,
+        s:(c.value === '+4' ? 5 : c.value === '+2' ? 30
+          : c.value === 'skip' || c.value === 'reverse' ? 25
+          : c.color === 'wild' ? 2 : 10 + (Number(c.value) || 0))
+          + (hand.length === 1 ? 100 : 0) })));
+      return playCard(card);
+    }
+    case 'okey': {
+      if (!st.gostermeCode && st.discardCount === 0
+          && hand.some(t => tileFaceStr(t) === st.indicatorTile) && knows())
+        return act({ gosterme:true });
+      if (!myTurn) return null;
+      if (st.phase === 'draw') {
+        const prevIdx = (codes.indexOf(bot) - 1 + codes.length) % codes.length;
+        const pile = (st.discards || [])[prevIdx] || [];
+        if (pile.length && knows()) {
+          const face = pile[pile.length - 1];
+          const tile = tileObject(face, 'bot-take');
+          const before = arrangeOkeyHand(hand, st.okeyFace);
+          const after = arrangeOkeyHand([...hand, tile], st.okeyFace);
+          const covered = a => (a.groups || []).flat().length;
+          if (covered(after) > covered(before)
+              || after.suggestedDiscard !== tile.id)
+            return act({ draw:'discard', takeDiscard:true });
+        }
+        return act({ draw:'pile', drawPile:true });
+      }
+      if (st.phase === 'discard' && hand.length === 15) {
+        const a = arrangeOkeyHand(hand, st.okeyFace);
+        // فحص الإنهاء مكلف: فقط إن غطّت المجموعات اليد تقريبًا
+        if ((a.groups || []).flat().length >= 12) {
+          const leftovers = (a.leftovers || []);
+          const candidates = [...leftovers,
+            ...hand.filter(t => !leftovers.includes(t))];
+          for (const t of candidates) {
+            const rest = hand.filter(x => x.id !== t.id);
+            const melds = solveOkeyHand(rest, st.okeyFace);
+            if (melds) return act({ finish:{ discard: tileFaceStr(t),
+                discardId: t.id, melds: melds.map(g => g.map(x => x.id)) },
+              finishTile: tileFaceStr(t) });
+          }
+        }
+        const suggested = hand.find(t => t.id === a.suggestedDiscard);
+        const tile = suggested && knows() ? suggested
+          : pick(hand.filter(t => !isOkeyTile(t, st.okeyFace))) || pick(hand);
+        return act({ discard: tileFaceStr(tile), discardId: tile.id });
+      }
+      return null;
+    }
+    case 'gomoku': {
+      if (!myTurn) return null;
+      const b = [...st.boardText];
+      const mine = bot === codes[st.starterIndex] ? 'X' : 'O';
+      const foe = mine === 'X' ? 'O' : 'X';
+      const near = new Set();
+      b.forEach((v, i) => {
+        if (v === '.') return;
+        const r = Math.floor(i / 15), c = i % 15;
+        for (let dr = -2; dr <= 2; dr++) for (let dc = -2; dc <= 2; dc++) {
+          const r2 = r + dr, c2 = c + dc;
+          if (r2 >= 0 && r2 < 15 && c2 >= 0 && c2 < 15
+              && b[r2 * 15 + c2] === '.') near.add(r2 * 15 + c2);
+        }
+      });
+      const cells = near.size ? [...near]
+        : b.map((v, i) => v === '.' ? i : null).filter(v => v != null);
+      const lineScore = (cell, mark) => {
+        const r = Math.floor(cell / 15), c = cell % 15;
+        let total = 0;
+        for (const [dr, dc] of [[0,1],[1,0],[1,1],[1,-1]]) {
+          let n = 1, open = 0;
+          for (const s of [1,-1]) {
+            let r2 = r + dr * s, c2 = c + dc * s;
+            while (r2 >= 0 && r2 < 15 && c2 >= 0 && c2 < 15
+                && b[r2 * 15 + c2] === mark) { n++; r2 += dr * s; c2 += dc * s; }
+            if (r2 >= 0 && r2 < 15 && c2 >= 0 && c2 < 15
+                && b[r2 * 15 + c2] === '.') open++;
+          }
+          total += [0,1,10,120,1500,100000][Math.min(n,5)] * (open ? 1 : 0.2);
+        }
+        return total;
+      };
+      const cell = bestOf(cells.map(i => ({ v:i,
+        s:lineScore(i, mine) + lineScore(i, foe) * 0.9 })));
+      return cell == null ? null : act({ cell });
+    }
+    case 'checkers': {
+      if (!myTurn) return null;
+      const mark = st.marks[bot];
+      const legal = checkersMoves(st.boardText, mark, st.mustFrom);
+      if (!legal.length) return null;
+      const m = bestOf(legal.map(x => ({ v:x,
+        s:(x.capture >= 0 ? 50 : 0)
+          + (mark === 'b' ? Math.floor(x.to / 8) : 7 - Math.floor(x.to / 8)) * 2
+          + (x.to % 8 === 0 || x.to % 8 === 7 ? 3 : 0) })));
+      return act({ from: m.from, to: m.to });
+    }
+    case 'dominoes': {
+      if (!myTurn) return null;
+      const options = [];
+      for (const t of hand) {
+        if (!st.ends) options.push({ v:{ play:t.a + '-' + t.b, side:'R' },
+          s:t.a + t.b + (t.a === t.b ? 5 : 0) });
+        else for (const side of ['L','R']) {
+          const end = side === 'L' ? st.ends[0] : st.ends[1];
+          if (t.a === end || t.b === end)
+            options.push({ v:{ play:t.a + '-' + t.b, side }, s:t.a + t.b });
+        }
+      }
+      if (options.length) return act(bestOf(options));
+      if (priv.deck && priv.deck.length) return act({ draw:true });
+      return act({ pass:true });
+    }
+    case 'sudoku': {
+      if (!priv.solution) return null;
+      const solved = st.solvedCells[bot] || [];
+      const blanks = [...st.puzzle].map((v, i) => v === '0' ? i : null)
+        .filter(i => i != null && !solved.includes(i));
+      if (!blanks.length) return null;
+      const cell = pick(blanks);
+      const correct = Number(priv.solution[cell]);
+      const digit = knows() ? correct
+        : pick([1,2,3,4,5,6,7,8,9].filter(d => d !== correct));
+      return act({ cell, digit });
+    }
+    case 'crossword': {
+      if (!priv.solution) return null;
+      const blanks = [...st.grid].map((v, i) => v === '.' ? i : null)
+        .filter(i => i != null);
+      if (!blanks.length) return null;
+      const cell = pick(blanks);
+      const correct = priv.solution[cell];
+      const letter = knows() ? correct
+        : pick([...'ابتثجحخدذرزسشصضطظعغفقكلمنهوي'].filter(ch => ch !== correct));
+      return act({ cell, letter });
+    }
+    case 'race2048': {
+      if (now >= st.deadline) return act({ finish:true });
+      const grid = (st.grids && st.grids[bot]) || [];
+      const dirs = ['L','R','U','D'].map(d => {
+        const r = slide2048(grid, d);
+        const empty = r.grid.filter(v => !v).length;
+        const max = Math.max(...r.grid, 0);
+        return { v:d, s:r.changed ? r.gained + empty * 8 + max : -1 };
+      }).filter(x => x.s >= 0);
+      if (!dirs.length) return null;
+      return act({ dir: bestOf(dirs) });
+    }
+    case 'battleship': {
+      mem.battle = mem.battle || {};
+      if (st.phase === 'place') {
+        if (st.commits[bot]) return null;
+        if (!mem.battle.placement) {
+          for (let attempt = 0; attempt < 200 && !mem.battle.placement; attempt++) {
+            const draft = Array(64).fill('.');
+            let okPlace = true;
+            for (const len of [3,3,2]) {
+              let placed = false;
+              for (let t = 0; t < 100 && !placed; t++) {
+                const horiz = rng() < 0.5;
+                const r = Math.floor(rng() * 8), c = Math.floor(rng() * 8);
+                const cells = [];
+                for (let i = 0; i < len; i++) {
+                  const r2 = r + (horiz ? 0 : i), c2 = c + (horiz ? i : 0);
+                  if (r2 > 7 || c2 > 7) { cells.length = 0; break; }
+                  cells.push(r2 * 8 + c2);
+                }
+                const touches = cells.some(cell => {
+                  const cr = Math.floor(cell / 8), cc = cell % 8;
+                  return [[0,0],[-1,0],[1,0],[0,-1],[0,1]].some(([dr,dc]) => {
+                    const r2 = cr + dr, c2 = cc + dc;
+                    return r2 >= 0 && r2 < 8 && c2 >= 0 && c2 < 8
+                      && draft[r2 * 8 + c2] === 'S';
+                  });
+                });
+                if (cells.length && !touches) {
+                  cells.forEach(cell => draft[cell] = 'S');
+                  placed = true;
+                }
+              }
+              if (!placed) { okPlace = false; break; }
+            }
+            if (okPlace && validPlacement(draft.join('')))
+              mem.battle.placement = draft.join('');
+          }
+          mem.battle.salt = salt();
+        }
+        return act({ hash: sha256HexSync(
+          mem.battle.placement + ':' + mem.battle.salt) }, 'commit');
+      }
+      if (st.phase === 'battle') {
+        if (st.pendingShot && st.pendingShot.by !== bot)
+          return act({ answer:true,
+            hit: (mem.battle.placement || '')[st.pendingShot.cell] === 'S' });
+        if (!myTurn || st.pendingShot) return null;
+        const shots = st.shots[bot] || [], hits = st.hits[bot] || [];
+        const unknown = Array.from({ length:64 }, (_, i) => i)
+          .filter(i => !shots.includes(i));
+        const targets = [];
+        for (const h of hits) {
+          const r = Math.floor(h / 8), c = h % 8;
+          for (const [dr,dc] of [[-1,0],[1,0],[0,-1],[0,1]]) {
+            const r2 = r + dr, c2 = c + dc;
+            if (r2 >= 0 && r2 < 8 && c2 >= 0 && c2 < 8
+                && unknown.includes(r2 * 8 + c2)) targets.push(r2 * 8 + c2);
+          }
+        }
+        const parity = unknown.filter(i =>
+          (Math.floor(i / 8) + i % 8) % 2 === 0);
+        const pool = targets.length && knows() ? targets
+          : parity.length && knows() ? parity : unknown;
+        return pool.length ? act({ cell: pick(pool) }) : null;
+      }
+      if (st.phase === 'reveal' && !(st.reveals || {})[bot]
+          && mem.battle.placement)
+        return act({ placement: mem.battle.placement,
+          salt: mem.battle.salt });
+      return null;
+    }
+    case 'drawguess': {
+      if (bot === st.drawerCode) return null;
+      if (now >= st.deadline) return null;
+      const guessed = (st.guesses || []).map(g => g.text);
+      const word = priv.word || '';
+      const chance = skill * 0.18;
+      if (word && rng() < chance) return act({ guess: word });
+      const pool = DRAW_WORDS.filter(w =>
+        w !== word && !guessed.includes(normalizeArabicWord(w)));
+      return pool.length ? act({ guess: pick(pool) }) : null;
+    }
+    case 'outsider': {
+      if (st.phase === 'question') {
+        if (!myTurn) return null;
+        const others = codes.filter(c => c !== bot);
+        return act({ ask: pick(others), text:'ما رأيك فيها؟' });
+      }
+      if (st.phase === 'vote') {
+        if ((st.voted || []).includes(bot)) return null;
+        const others = codes.filter(c => c !== bot);
+        const target = bot !== priv.outsiderCode && knows()
+          ? priv.outsiderCode : pick(others);
+        return act({ vote: target });
+      }
+      if (st.phase === 'guess' && bot === priv.outsiderCode) {
+        const options = st.options || [];
+        const guess = knows() ? priv.word : pick(options);
+        return guess ? act({ guess }) : null;
+      }
+      return null;
+    }
+    case 'huroof': {
+      const myTeam = (st.teams || {})[bot];
+      if (myTeam !== st.turnTeam) return null;
+      if (st.phase === 'pick') {
+        const free = st.owner.map((v, i) => v === 0 ? i : null)
+          .filter(i => i != null);
+        if (!free.length) return null;
+        const cell = bestOf(free.map(i => {
+          const own = huroofNeighbors(i)
+            .filter(j => st.owner[j] === myTeam).length;
+          const r = Math.floor(i / 5), c = i % 5;
+          const edge = myTeam === 1
+            ? (r === 0 || r === 4 ? 8 : 0) : (c === 0 || c === 4 ? 8 : 0);
+          return { v:i, s:own * 12 + edge + (i === 12 ? 4 : 0) };
+        }));
+        return act({ action:'pick', cell });
+      }
+      if (st.phase === 'question' && st.question) {
+        const correct = st.question.correctIndex;
+        const wrong = [0,1,2,3].filter(i => i !== correct);
+        return act({ action:'answer',
+          choice: knows() ? correct : pick(wrong) });
+      }
+      return null;
+    }
+    default: return null;
+  }
+}

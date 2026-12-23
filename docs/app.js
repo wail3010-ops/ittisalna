@@ -3554,7 +3554,7 @@ function refreshContactsSettings() {
   if (ui.tab === 'settings') renderSettings();
 }
 // صفحة الإعدادات ⚙️: كل ما ليس جهاتٍ بذاتها، بتحذيراته كما هي.
-const WEB_VERSION = 'v30'; // يوافق كاش sw.js ittisalna-v30
+const WEB_VERSION = 'v31'; // يوافق كاش sw.js ittisalna-v31
 function renderSettings() {
   const el = $('#settingsList'); if (!el) return;
   el.innerHTML = `<div class="card">
@@ -4476,6 +4476,7 @@ function gameEnvelope(game, action, extra = {}) {
     ts: Date.now() });
 }
 async function sendGameTo(code, game, action, extra = {}) {
+  if (game && game.solo) return false; // لعب وحدك: محلي فقط
   if (code === myCode() || isBlocked(code)) return false;
   return sendInbox(code, gameEnvelope(game, action, extra));
 }
@@ -4487,6 +4488,7 @@ function publicGameState(game) {
 /** بث الحالة الموحدة: بريد فوري + نسخة محفوظة لكل لاعب (يد صاحبها
  * وحدها في نسخته) + رسالة hand خاصة (نصوص+كائنات) محفوظة لصاحبها. */
 async function publishGameState(game, action = 'state', move = null) {
+  if (game.solo) return; // لعب وحدك ضد الروبوت: لا شبكة أبدًا
   const pub = publicGameState(game);
   if (pub) game.state = pub;
   for (const p of game.players) {
@@ -4692,6 +4694,12 @@ function declineGame(game) {
   delete S.games[game.id]; queueGameClear(game.id); save(); render();
 }
 function quitGame(game, silent = false) {
+  if (game.solo) {
+    delete S.games[game.id];
+    if (ui.gameId === game.id) ui.gameId = null;
+    save(); if (!silent) render();
+    return;
+  }
   for (const p of game.players) {
     sendGameTo(p.code, game, 'quit');
     clearGameTopic(p.code, game.id); // مسح النسخ المحفوظة عند الجميع
@@ -4701,6 +4709,7 @@ function quitGame(game, silent = false) {
   save(); if (!silent) render();
 }
 function rematchGame(game) {
+  if (game.solo) { startSoloGame(game, true); return; }
   // مباراة جديدة باتفاق الطرفين: اقتراح ثم قبول الآخر، والمضيف
   // يبدأ بالبادئ التالي في الدور.
   if (game.pendingRematchBy && game.pendingRematchBy !== myCode()) {
@@ -4733,6 +4742,7 @@ function rematchGame(game) {
 /** حركة محلية موحدة: حتمية تُطبق وتُبث، ومضيف-حاكم تذهب
  * للمضيف أو تُطبق عنده. action: move|commit|reveal. */
 function doGameMove(game, move, action = 'move') {
+  if (game.solo) return soloApplyMove(game, myCode(), move, action);
   const meta = G.GAME_KINDS[game.kind];
   const canonMove = G.canonicalMove(game.kind, move, game.myHand);
   if (!meta.hostAuth) {
@@ -4780,6 +4790,136 @@ function hostApplyMove(game, actor, move, action = 'move') {
   render();
   return true;
 }
+
+// ---------- اللعب وحدك ضد الروبوت 🤖 (محلي بالكامل) ----------
+// الروبوت لاعب محلي (BOT/BOT2) يلعب بنفس محرك الألعاب؛ لا دعوات
+// ولا MQTT ولا مواضيع محفوظة. الصعوبة: سهل/متوسط/صعب.
+const isBotCode = code => code === G.BOT_CODE || code === G.BOT2_CODE;
+function soloPlayers(kind) {
+  const me = { code: myCode(), name: S.name || 'أنا' };
+  const bot = { code: G.BOT_CODE, name: 'الروبوت 🤖' };
+  if (kind === 'wordguess') return [bot, me]; // الروبوت صاحب الكلمة
+  if (kind === 'outsider')
+    return [me, bot, { code: G.BOT2_CODE, name: 'الروبوت ٢ 🤖' }];
+  return [me, bot];
+}
+async function createSoloGame(kind, difficulty = 'medium') {
+  if (!G.isSoloGameKind(kind)) { alert('لعبة غير متاحة'); return null; }
+  const players = soloPlayers(kind);
+  const game = { id: 'solo' + Date.now().toString(36)
+      + Math.random().toString(36).slice(2, 8),
+    kind, host: kind === 'wordguess' ? G.BOT_CODE : myCode(),
+    players, groupId: '', status:'waiting',
+    accepted: players.map(p => p.code), state:null, private:null,
+    myHand:null, pendingWord:'', pendingCategory:'all',
+    created: Date.now(), updated: Date.now(), matchWins:{},
+    recordedKey:'', solo:true, difficulty,
+    botMemory:{}, botNextAt:0 };
+  S.games[game.id] = game; save();
+  ui.gameId = game.id; ui.chatPeer = null; ui.chatGroup = null;
+  await startSoloGame(game, false);
+  return game;
+}
+async function startSoloGame(game, isRematch) {
+  if ((game.kind === 'quiz' || game.kind === 'huroof') && !quizBank) {
+    try { quizBank = await (await fetch('quiz-bank.json')).json(); }
+    catch (_) { alert('تعذّر تحميل بنك الأسئلة'); return; }
+  }
+  const prev = game.state;
+  const round = isRematch && prev ? (prev.round || 1) + 1 : 1;
+  const starterIdx = isRematch && prev
+    ? ((prev.starterIndex || 0) + 1) % game.players.length : 0;
+  const made = G.createGameState(game.kind, game.players, {
+    gameId: game.id, seed: G.randomSeed(), starterIdx,
+    seq: (prev ? prev.seq || 1 : 1) + (prev ? 1 : 0),
+    bank: quizBank, category: 'all', round, now: Date.now(),
+  });
+  if (!made) return;
+  game.state = made.state; game.private = made.private;
+  game.myHand = made.private.hands ? made.private.hands[myCode()] : null;
+  game.status = 'playing'; game.updated = Date.now();
+  game.rps = null; game.quizMyAnswer = null; game.quizSecret = null;
+  game.diceSecret = null; game.pendingRematchBy = '';
+  game.botMemory = {}; game.botNextAt = Date.now() + 700;
+  game.selCell = null; game.battleDraft = null; game.battleShipIdx = 0;
+  game.battleSalt = null; game.okeyOrder = null; game.okeyGroups = null;
+  save(); render();
+}
+/** تطبيق حركة في لعبة وحدك (حركتي أو حركة الروبوت) محليًا. */
+function soloApplyMove(game, actor, move, action = 'move') {
+  if (game.kind === 'huroof' && !quizBank) {
+    fetch('quiz-bank.json').then(r => r.json())
+      .then(b => { quizBank = b; soloApplyMove(game, actor, move, action); })
+      .catch(() => {});
+    return true;
+  }
+  const priv = game.kind === 'huroof'
+    ? { ...(game.private || {}), bank: quizBank } : game.private;
+  const canonMove = G.canonicalMove(game.kind, move,
+    priv && priv.hands ? priv.hands[actor] : null);
+  const res = G.applyGameMove(game.kind, game.state, game.players,
+    actor, canonMove, priv, Date.now(), action);
+  if (!res) return false;
+  if (res.private) delete res.private.bank;
+  game.state = res.state; game.private = res.private;
+  game.myHand = res.private.hands ? res.private.hands[myCode()] : game.myHand;
+  game.updated = Date.now();
+  game.status = res.state.status === 'finished' ? 'finished' : 'playing';
+  recordGameScore(game); save();
+  if (actor === myCode()) playGameSound('move');
+  render();
+  return true;
+}
+/** خطوة روبوت واحدة عند استحقاقها (تُستدعى من مؤقت الألعاب). */
+function soloBotStep(game) {
+  if (!game.solo || game.status !== 'playing' || !game.state
+      || game.state.status !== 'playing') return;
+  const now = Date.now();
+  if (game.kind === 'battleship') battleshipAuto(game); // ردّي على طلقة الروبوت/كشفي
+  if (now < (game.botNextAt || 0)) return;
+  // إيقاع أبطأ في ألعاب السباق حتى لا يسبقك الروبوت فورًا
+  const pace = ['sudoku','crossword','race2048','drawguess'].includes(game.kind)
+    ? { easy:4200, medium:2600, hard:1500 }[game.difficulty] || 2600
+    : 850;
+  game.botMemory = game.botMemory || {};
+  for (const p of game.players) {
+    if (!isBotCode(p.code)) continue;
+    game.botMemory[p.code] = game.botMemory[p.code] || {};
+    let step = null;
+    try {
+      step = G.botNextAction(game.kind, game.state, game.players,
+        p.code, game.private || {}, game.difficulty || 'medium',
+        Math.random, game.botMemory[p.code], now);
+    } catch (err) { console.error('bot error', err); }
+    if (step) {
+      game.botNextAt = now + pace;
+      save();
+      soloApplyMove(game, step.actor, step.move, step.action);
+      return;
+    }
+  }
+  game.botNextAt = now + 400; // لا حركة الآن: أعد الفحص قريبًا
+}
+function openSoloCreate(kind) {
+  const m = G.GAME_KINDS[kind];
+  const note = kind === 'wordguess'
+    ? 'الروبوت يختار كلمة سرية وأنت تخمّن حروفها.'
+    : kind === 'drawguess' ? 'أنت ترسم والروبوت يخمّن.'
+    : kind === 'outsider' ? 'تلعب مع روبوتين: واحد منكم برا السالفة.'
+    : 'تلعب ضد الروبوت على جهازك فقط، دون إنترنت أو صديق.';
+  openGroupModal('🤖 العب وحدك — ' + m.icon + ' ' + m.label,
+    `<div class="note">${note}<br>اختر الصعوبة:</div>`
+    + Object.entries(G.SOLO_DIFFICULTIES).map(([v, d]) =>
+      `<button class="btn alt pickrow" data-solo-diff="${v}"
+        data-solo-kind="${kind}">${d.label}</button>`).join(''), []);
+  $('#groupModalBody').onclick = e => {
+    const btn = e.target.closest('[data-solo-diff]');
+    if (!btn) return;
+    closeGroupModal();
+    createSoloGame(btn.dataset.soloKind, btn.dataset.soloDiff);
+  };
+}
+
 const randomSalt = () => [...crypto.getRandomValues(new Uint8Array(12))]
   .map(b => b.toString(16).padStart(2, '0')).join('');
 /** مسابقات: التزام بالإجابة أولًا، والكشف بعد التزام الجميع/المهلة. */
@@ -5164,6 +5304,15 @@ setInterval(() => {
         && st.phase === 'question' && st.question
         && now >= st.question.deadlineTs)
       hostApplyMove(game, myCode(), { action:'timeout' });
+    if (game.solo) soloBotStep(game);
+    if (game.solo && game.kind === 'drawguess'
+        && now >= st.deadline) {
+      // انتهاء وقت الرسم وحدك: تعادل وكشف الكلمة
+      game.state = { ...st, status:'finished', winner:'draw',
+        winnerCode:null, draw:true, revealedWord: game.private?.word || '',
+        message:'انتهى الوقت 🎨' };
+      game.status = 'finished'; recordGameScore(game); save(); render();
+    }
     if (game.kind === 'memory' && st.flipped.length === 2
         && now >= st.revealUntil
         && (st.turn === myCode() || game.host === myCode()))
@@ -5211,6 +5360,8 @@ function renderGames() {
       <div class="kindhead"><span class="kindicon">${m.icon}</span>
       <span class="kindname">${m.label}</span>
       <button class="kindplay" data-game-new="${kind}">🎮 العب</button></div>
+      <button class="btn small green kindsolo"
+        data-game-solo="${kind}">العب وحدك 🤖</button>
       <div class="kinddesc">${m.desc} • ${m.min === m.max ? m.min + ' لاعبين'
         : m.min + '-' + m.max + ' لاعبين'}</div>
       <button class="btn small alt kindrules"
@@ -5241,12 +5392,14 @@ function renderGames() {
            <button class="btn small danger" data-game-decline="${game.id}">رفض</button>`
         : `<button class="btn small" data-game-open="${game.id}">فتح</button>`}
       </span></div>
-      <div class="muted">${game.players.map(p => esc(gameName(game, p.code))).join('، ')}</div>
+      <div class="muted">${game.solo
+        ? '🤖 وحدك ضد الروبوت • ' + (G.SOLO_DIFFICULTIES[game.difficulty]?.label || '')
+        : game.players.map(p => esc(gameName(game, p.code))).join('، ')}</div>
       <div class="muted">${esc(gameStatusText(game))}</div></div>`;
   }).join('');
   el.innerHTML = (active
       ? '<h3>ألعابي النشطة والدعوات</h3>' + active : '')
-    + '<h3>اختر لعبة وادعُ جهاتك أو مجموعتك</h3>' + kinds
+    + '<h3>اختر لعبة: ادعُ جهاتك أو العب وحدك ضد الروبوت 🤖</h3>' + kinds
     + `<div class="card note">${esc(P.GAME_LIMITS_TEXT)}</div>`;
 }
 function renderGameBanner() {
@@ -5419,7 +5572,9 @@ function renderGameViewInner() {
   view.hidden = false; $('#tabs').hidden = true;
   const m = G.GAME_KINDS[game.kind];
   $('#gameTitle').textContent = m.icon + ' ' + m.label;
-  $('#gameSub').textContent = gameStatusText(game);
+  $('#gameSub').textContent = (game.solo
+    ? '🤖 وحدك ضد الروبوت (' + (G.SOLO_DIFFICULTIES[game.difficulty]?.label || '') + ') • '
+    : '') + gameStatusText(game);
   const body = $('#gameBody');
   let html = scoreboardHtml(game);
   if (game.status === 'invited') {
@@ -5449,10 +5604,11 @@ function renderGameViewInner() {
         : 'فاز ' + esc(gameName(game, st.winner));
       html += `<div class="card center"><h3>${title}</h3>
         ${st.message ? '<p>' + esc(st.message) + '</p>' : ''}
-        ${game.pendingRematchBy && game.pendingRematchBy !== myCode()
+        ${!game.solo && game.pendingRematchBy && game.pendingRematchBy !== myCode()
           ? '<p>طلب الطرف الآخر جولة جديدة — تقبل؟</p>' : ''}
         <button class="btn green" data-game-rematch="${game.id}">
-          🔁 ${game.pendingRematchBy && game.pendingRematchBy !== myCode()
+          🔁 ${game.solo ? 'العب مرة أخرى ضد الروبوت 🤖'
+            : game.pendingRematchBy && game.pendingRematchBy !== myCode()
             ? 'قبول الجولة الجديدة' : 'جولة جديدة'}</button>
         ${game.pendingRematchBy && game.pendingRematchBy !== myCode()
           ? `<button class="btn danger" data-game-decline="${game.id}">
@@ -5665,7 +5821,7 @@ function huroofHtml(game) {
       + (myTurn
         ? '<p class="note center">أي لاعب من فريقك يستطيع الإجابة — أول إجابة تصل تُحتسب.</p>'
         : `<p class="center muted">بانتظار إجابة الفريق ${teamName(st.turnTeam)}…</p>`);
-    if (game.host === me)
+    if (game.host === me && !game.solo)
       html += `<div class="card center"><b>⚖️ حكم المضيف</b>
         <div class="muted">تجاوز الإجابة إن أجابوا صوتًا أو اختلفتم:</div>
         <div class="bigbtns">
@@ -5991,11 +6147,12 @@ document.addEventListener('click', e => {
     + '[data-game-group],[data-game-open],[data-game-accept],'
     + '[data-game-decline],[data-game-start],[data-game-rematch],'
     + '[data-game-remove],[data-game-banner-dismiss],[data-gmove],'
-    + '[data-game-rules]');
+    + '[data-game-rules],[data-game-solo]');
   if (!btn) return;
   const d = btn.dataset;
   if (d.gameRules) { showGameRules(d.gameRules); return; }
   if (d.gameNew) { openGameCreate({ kind: d.gameNew }); return; }
+  if (d.gameSolo) { openSoloCreate(d.gameSolo); return; }
   if (d.gamePeer) {
     openGameCreate({ peer: d.gamePeer, peerName: d.name }); return;
   }
@@ -6213,8 +6370,10 @@ $('#gameQuitBtn').onclick = () => {
   if (!game) return;
   const label = (G.GAME_KINDS[game.kind]
     || G.REMOVED_GAME_KINDS[game.kind] || {}).label || 'لعبة';
-  if (confirm('إنهاء لعبة «' + label
-      + '» عند جميع اللاعبين ومسح حالتها المحفوظة؟')) quitGame(game);
+  if (confirm(game.solo
+      ? 'إنهاء لعبة «' + label + '» ضد الروبوت؟'
+      : 'إنهاء لعبة «' + label
+        + '» عند جميع اللاعبين ومسح حالتها المحفوظة؟')) quitGame(game);
 };
 
 // ---------- واجهات الألعاب الإضافية ----------
