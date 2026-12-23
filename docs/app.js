@@ -28,7 +28,7 @@ let S = JSON.parse(localStorage.getItem(LS) || 'null') || {
 const save = () => localStorage.setItem(LS, JSON.stringify(S));
 if (!S.code) { S.code = P.generateCode(); save(); }
 // موضوع ntfy السري لإشعارات آيفون عند إغلاق التطبيق (يُشارك مع الجهات
-// فقط داخل الحضور المشفر؛ انظر بطاقة الإشعارات في قسم الجهات)
+// فقط داخل الحضور المشفر؛ انظر بطاقة الإشعارات في الإعدادات ⚙️)
 if (!P.isValidNtfyTopic(S.ntfyTopic)) { S.ntfyTopic = P.generateNtfyTopic(); save(); }
 // اشتراك Web Push الخاص بي (إن فعّلته) — يُشارك مع الجهات داخل الحضور المشفر
 S.pushSub = P.normalizePushSub(S.pushSub);
@@ -187,7 +187,6 @@ async function ensureMediaUrl(m) {
 function applyTheme() {
   const dark = S.theme === 'dark' || (S.theme === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
   document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-  $('#themeBtn').textContent = dark ? '☀️' : '🌙';
 }
 matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', applyTheme);
 
@@ -317,7 +316,7 @@ function beginFamilyInitialSync(group) {
     if (!k || k.initialDone) return;
     k.codes = [...new Set([...k.codes, myCode(),
       ...(S.familyMembers[group.code] || []).map(m => m.code)])];
-    k.initialDone = true; save(); renderContacts();
+    k.initialDone = true; save(); refreshContactsSettings();
   }, 5000);
 }
 async function publishFamilyMember(group) {
@@ -369,7 +368,7 @@ async function handleFamilyMember(topic, payload) {
       if (known) known.codes = known.codes.filter(c => c !== code);
       S.familyAlerts = S.familyAlerts.filter(a =>
         !(a.groupCode === groupCode && a.code === code));
-      save(); renderContacts();
+      save(); refreshContactsSettings();
     }
     return;
   }
@@ -396,7 +395,7 @@ async function handleFamilyMember(topic, payload) {
       `انضم ${member.name} إلى مجموعة ${group.name} — هل تريد إضافته؟`,
       { tag:'family-' + groupCode + '-' + member.code, peer:'', kind:'add' });
   }
-  save(); renderContacts();
+  save(); refreshContactsSettings();
 }
 function joinFamilyGroup(name, code) {
   code = P.normalizeCode(code);
@@ -412,7 +411,8 @@ function joinFamilyGroup(name, code) {
   S.familyPendingLeaves = (S.familyPendingLeaves || []).filter(c => c !== code);
   save();
   subscribeFamilyGroup(familyGroup(code));
-  ui.tab = 'contacts'; ui.chatPeer = null; render();
+  if (ui.tab !== 'settings') ui.tab = 'contacts';
+  ui.chatPeer = null; render();
   return true;
 }
 async function leaveFamilyGroup(code) {
@@ -440,7 +440,7 @@ function dismissFamilySuggestion(groupCodes, code) {
     if (!list.includes(code)) list.push(code);
   }
   S.familyAlerts = S.familyAlerts.filter(a => a.code !== code);
-  save(); renderContacts();
+  save(); refreshContactsSettings();
 }
 function addFamilySuggestion(name, code) {
   code = P.normalizeCode(code);
@@ -466,7 +466,7 @@ function beginDirectoryInitialSync() {
     if (!S.directoryEnabled || S.directoryKnown.initialDone) return;
     S.directoryKnown.codes = [...new Set([...S.directoryKnown.codes,
       myCode(), ...S.directoryMembers.map(m => m.code)])];
-    S.directoryKnown.initialDone = true; save(); renderContacts();
+    S.directoryKnown.initialDone = true; save(); refreshContactsSettings();
   }, P.DIRECTORY_INITIAL_SYNC_MS);
 }
 async function publishDirectoryMember() {
@@ -512,10 +512,10 @@ async function setDirectoryEnabled(on) {
     if (mqtt) mqtt.unsubscribe([P.DIRECTORY_MEMBER_PATTERN]);
     await clearDirectoryCard();
   }
-  save(); renderContacts();
+  save(); refreshContactsSettings();
 }
 // ---------- وضع «جهاتي فقط» ----------
-// مفتاحه في الجهات؛ إيقافه والدليل مفعّل يحتاج تأكيدًا بتحذير صريح،
+// مفتاحه في الإعدادات ⚙️؛ إيقافه والدليل مفعّل يحتاج تأكيدًا بتحذير صريح،
 // وإيقافه يعيد التواصل المفتوح كما كان (المحاولات المحجوبة لا تُعاد).
 function setContactsOnly(on) {
   if (!on && S.contactsOnly && S.directoryEnabled
@@ -547,7 +547,7 @@ async function handleDirectoryMember(topic, payload) {
       S.directoryKnown.codes =
         S.directoryKnown.codes.filter(c => c !== code);
       S.directoryAlerts = S.directoryAlerts.filter(a => a.code !== code);
-      save(); renderContacts();
+      save(); refreshContactsSettings();
     }
     return;
   }
@@ -571,13 +571,13 @@ async function handleDirectoryMember(topic, payload) {
       `سجّل ${member.name} في اتصالنا — هل تريد إضافته؟`,
       { tag:'directory-' + member.code, peer:'', kind:'add' });
   }
-  save(); renderContacts();
+  save(); refreshContactsSettings();
 }
 function dismissDirectorySuggestion(code) {
   code = P.normalizeCode(code);
   if (!S.directoryDismissed.includes(code)) S.directoryDismissed.push(code);
   S.directoryAlerts = S.directoryAlerts.filter(a => a.code !== code);
-  save(); renderContacts();
+  save(); refreshContactsSettings();
 }
 function addDirectorySuggestion(name, code) {
   code = P.normalizeCode(code);
@@ -963,7 +963,7 @@ async function refreshPushSubscription() {
     const sub = await reg.pushManager.getSubscription();
     const clean = sub ? P.normalizePushSub(sub.toJSON()) : null;
     if (JSON.stringify(clean) !== JSON.stringify(S.pushSub)) {
-      S.pushSub = clean; save(); publishPresence(); renderContacts();
+      S.pushSub = clean; save(); publishPresence(); refreshContactsSettings();
     }
   } catch (_) {}
 }
@@ -3317,7 +3317,7 @@ function wireNotificationsCard() {
     ew.disabled = true;
     try { await enableWebPush(); alert('فُعّلت إشعارات الويب ✓ جرّب الإشعار التجريبي و«اتصالنا» مغلق.'); }
     catch (e) { alert('تعذّر التفعيل: ' + (e.message || e.name || e)); }
-    renderContacts();
+    refreshContactsSettings();
   };
   const tw = $('#testWebPush');
   if (tw) tw.onclick = async () => {
@@ -3330,7 +3330,7 @@ function wireNotificationsCard() {
   const dw = $('#disableWebPush');
   if (dw) dw.onclick = async () => {
     if (!confirm('إيقاف إشعارات الويب داخل اتصالنا؟ سيبقى ntfy الاحتياطي كما هو.')) return;
-    await disableWebPush(); renderContacts();
+    await disableWebPush(); refreshContactsSettings();
   };
   const cp = $('#copyNtfy');
   if (cp) cp.onclick = async () => {
@@ -3350,7 +3350,7 @@ function wireNotificationsCard() {
     if (!confirm('تغيير موضوع الإشعارات؟ ستحتاج الاشتراك في الموضوع الجديد داخل ntfy.')) return;
     S.ntfyTopic = P.generateNtfyTopic(); save();
     publishPresence(); // يصل الموضوع الجديد لجهاتك عبر الحضور المشفر
-    renderContacts();
+    refreshContactsSettings();
   };
 }
 function blockedListHtml() {
@@ -3378,22 +3378,34 @@ function familyQrSvg(group) {
   }
   return familyQrCache.get(link);
 }
-function familyCardHtml() {
+function familySuggestionsHtml() {
   const suggestions = P.familySuggestions({ groups:S.familyGroups,
     membersByGroup:S.familyMembers, contacts:S.contacts,
     blocked:S.blocked, myCode:myCode(), dismissed:S.familyDismissed });
   const alerts = S.familyAlerts.filter(a =>
     !S.contacts.some(c => c.code === a.code) && !isBlocked(a.code));
+  if (!alerts.length && !suggestions.length) return '';
   return `<div class="card">
-    <div><b>👨‍👩‍👧 مجموعة العائلة</b></div>
-    <div class="note">أنشئ مجموعة وشارك رابطها أو باركودها مع عائلتك،
-    فيظهر أعضاؤها هنا كاقتراحات إضافة، ويصلك تنبيه عند انضمام شخص جديد.
-    <br>🔒 ${esc(P.FAMILY_PRIVACY_TEXT)}</div>
+    <div><b>💡 اقتراحات من مجموعة العائلة</b></div>
     ${alerts.map(a => `<div class="card warn" style="margin:8px 0">
       <div>👋 انضم <b>${esc(a.name)}</b> إلى مجموعة <b>${esc(a.groupName)}</b> — هل تريد إضافته؟</div>
       <button class="btn small" data-family-add="${a.code}" data-name="${esc(a.name)}">➕ إضافة</button>
       <button class="btn small alt" data-family-dismiss="${a.code}" data-groups="${a.groupCode}">تجاهل</button>
     </div>`).join('')}
+    ${suggestions.map(s => `<div class="row" style="margin-top:8px">
+          <b>${esc(s.name)}</b>
+          <button class="btn small" data-family-add="${s.code}" data-name="${esc(s.name)}">➕ إضافة</button>
+          <button class="btn small alt" data-family-dismiss="${s.code}"
+            data-groups="${s.groupCodes.join(',')}">تجاهل</button></div>
+        <div class="muted">في مجموعة ${s.groups.map(esc).join('، ')}</div>`).join('')}
+  </div>`;
+}
+function familyCardHtml() {
+  return `<div class="card">
+    <div><b>👨‍👩‍👧 مجموعة العائلة</b></div>
+    <div class="note">أنشئ مجموعة وشارك رابطها أو باركودها مع عائلتك،
+    فيظهر أعضاؤها كاقتراحات إضافة في <b>الجهات</b>، ويصلك تنبيه عند انضمام شخص جديد.
+    <br>🔒 ${esc(P.FAMILY_PRIVACY_TEXT)}</div>
     <div style="margin:8px 0">
       <button class="btn small" id="familyCreate">➕ إنشاء مجموعة</button>
       <button class="btn small alt" id="familyJoin">الانضمام برمز مجموعة</button>
@@ -3414,15 +3426,6 @@ function familyCardHtml() {
           others.map(m => esc(m.name)).join('، ')}</div>` : ''}
       </div>`;
     }).join('')}
-    ${suggestions.length ? `<div><b>💡 اقتراحات إضافة</b></div>`
-      + suggestions.map(s => `<div class="row" style="margin-top:8px">
-          <b>${esc(s.name)}</b>
-          <button class="btn small" data-family-add="${s.code}" data-name="${esc(s.name)}">➕ إضافة</button>
-          <button class="btn small alt" data-family-dismiss="${s.code}"
-            data-groups="${s.groupCodes.join(',')}">تجاهل</button></div>
-        <div class="muted">في مجموعة ${s.groups.map(esc).join('، ')}</div>`).join('')
-      : (S.familyGroups.length
-        ? '<div class="muted">لا اقتراحات جديدة الآن.</div>' : '')}
   </div>`;
 }
 function wireFamilyCard() {
@@ -3446,7 +3449,7 @@ function wireFamilyCard() {
       joinFamilyGroup(name.trim() || 'مجموعة العائلة', code);
   };
 }
-// بطاقة «جهاتي فقط»: مفتاح في الجهات، يُفعَّل تلقائيًا مع الدليل،
+// بطاقة «جهاتي فقط» (في الإعدادات ⚙️): يُفعَّل تلقائيًا مع الدليل،
 // وإيقافه والدليل مفعّل بتحذير صريح؛ إيقافه يعيد التواصل المفتوح.
 function contactsOnlyCardHtml() {
   return `<div class="card">
@@ -3470,18 +3473,33 @@ function wireContactsOnlyCard() {
 }
 // بطاقة دليل المسجلين: إظهاري اختياري مطفأ افتراضيًا مع تحذير خصوصية،
 // وتنبيه عند تسجيل شخص جديد، واقتراحات إضافة/تجاهل.
-function directoryCardHtml() {
-  const suggestions = S.directoryEnabled
-    ? P.directorySuggestions({ members:S.directoryMembers,
-        contacts:S.contacts, blocked:S.blocked, myCode:myCode(),
-        dismissed:S.directoryDismissed }) : [];
-  const alerts = S.directoryEnabled ? S.directoryAlerts.filter(a =>
+function directorySuggestionsHtml() {
+  if (!S.directoryEnabled) return '';
+  const suggestions = P.directorySuggestions({ members:S.directoryMembers,
+    contacts:S.contacts, blocked:S.blocked, myCode:myCode(),
+    dismissed:S.directoryDismissed });
+  const alerts = S.directoryAlerts.filter(a =>
     !S.contacts.some(c => c.code === a.code) && !isBlocked(a.code)
-    && !S.directoryDismissed.includes(a.code)) : [];
+    && !S.directoryDismissed.includes(a.code));
+  if (!alerts.length && !suggestions.length) return '';
+  return `<div class="card">
+    <div><b>💡 اقتراحات من دليل المسجلين</b></div>
+    ${alerts.map(a => `<div class="card warn" style="margin:8px 0">
+      <div>👋 سجّل <b>${esc(a.name)}</b> في اتصالنا — هل تريد إضافته؟</div>
+      <button class="btn small" data-directory-add="${a.code}" data-name="${esc(a.name)}">➕ إضافة</button>
+      <button class="btn small alt" data-directory-dismiss="${a.code}">تجاهل</button>
+    </div>`).join('')}
+    ${suggestions.map(s => `<div class="row" style="margin-top:8px">
+          <b>${esc(s.name)}</b>
+          <button class="btn small" data-directory-add="${s.code}" data-name="${esc(s.name)}">➕ إضافة</button>
+          <button class="btn small alt" data-directory-dismiss="${s.code}">تجاهل</button></div>`).join('')}
+  </div>`;
+}
+function directoryCardHtml() {
   return `<div class="card">
     <div><b>🌐 دليل المسجلين</b></div>
     <div class="note">فعّله ليظهر اسمك في دليل مستخدمي «اتصالنا»،
-    وتصلك اقتراحات بمن سجّل حديثًا فتضيف من تريد أو تتجاهل.
+    وتصلك اقتراحات بمن سجّل حديثًا في <b>الجهات</b> فتضيف من تريد أو تتجاهل.
     <br>${esc(P.DIRECTORY_PRIVACY_TEXT)}</div>
     <div style="margin:8px 0">
       <button class="btn small${S.directoryEnabled ? '' : ' alt'}"
@@ -3489,19 +3507,6 @@ function directoryCardHtml() {
       <button class="btn small alt" id="directoryNotifyToggle"
         ${S.directoryEnabled ? '' : 'disabled'}>🔔 تنبيهي عند تسجيل شخص جديد: ${S.directoryNotifyNew ? 'مفعّل' : 'مطفأ'}</button>
     </div>
-    ${alerts.map(a => `<div class="card warn" style="margin:8px 0">
-      <div>👋 سجّل <b>${esc(a.name)}</b> في اتصالنا — هل تريد إضافته؟</div>
-      <button class="btn small" data-directory-add="${a.code}" data-name="${esc(a.name)}">➕ إضافة</button>
-      <button class="btn small alt" data-directory-dismiss="${a.code}">تجاهل</button>
-    </div>`).join('')}
-    ${S.directoryEnabled
-      ? (suggestions.length ? `<div><b>💡 اقتراحات من الدليل</b></div>`
-          + suggestions.map(s => `<div class="row" style="margin-top:8px">
-              <b>${esc(s.name)}</b>
-              <button class="btn small" data-directory-add="${s.code}" data-name="${esc(s.name)}">➕ إضافة</button>
-              <button class="btn small alt" data-directory-dismiss="${s.code}">تجاهل</button></div>`).join('')
-        : '<div class="muted">لا اقتراحات جديدة الآن.</div>')
-      : ''}
   </div>`;
 }
 function wireDirectoryCard() {
@@ -3509,9 +3514,12 @@ function wireDirectoryCard() {
   if (t) t.onclick = () => setDirectoryEnabled(!S.directoryEnabled);
   const n = $('#directoryNotifyToggle');
   if (n) n.onclick = () => {
-    S.directoryNotifyNew = !S.directoryNotifyNew; save(); renderContacts();
+    S.directoryNotifyNew = !S.directoryNotifyNew; save(); refreshContactsSettings();
   };
 }
+// الجهات للجهات فقط: باركودي/رمزي، طلبات واقتراحات الإضافة، وقائمة
+// جهاتي. كل ما عداها (المظهر، الخصوصية، الإشعارات، المجموعة، الدليل،
+// المحظورون، أصوات الألعاب، عن التطبيق) في الإعدادات ⚙️ بجانب +.
 function renderContacts() {
   const el = $('#contactsList'); if (!el) return;
   el.innerHTML = `<div class="card center"><div class="muted">باركودك — يمسحه صديقك بكاميرا جواله فيُضاف إلى جهاته</div>
@@ -3521,22 +3529,16 @@ function renderContacts() {
     <button class="btn small" id="scanQr">📷 مسح باركود صديق</button>
     <button class="btn small" id="copyCode">📋 نسخ الرمز</button>
     <button class="btn small alt" id="shareCode">مشاركة رابط الإضافة</button>
-    <button class="btn small" id="sendMyCard">📤 إرسال بطاقتي</button>
-    <div class="muted">اسمك: <b>${esc(S.name)}</b> <button class="btn small alt" id="editName">تعديل</button></div>
-    <div><button class="btn small alt" id="themePick">المظهر: ${{light:'☀️ فاتح',dark:'🌙 داكن',system:'📱 حسب النظام'}[S.theme]}</button>
-    <button class="btn small alt" id="presenceToggle">👁 إظهار حالتي: ${S.showPresence ? 'مفعّل' : 'مخفي'}</button></div></div>`
+    <button class="btn small" id="sendMyCard">📤 إرسال بطاقتي</button></div>`
     + addRequestsHtml()
-    + contactsOnlyCardHtml()
-    + notificationsCardHtml()
-    + familyCardHtml()
-    + directoryCardHtml()
+    + familySuggestionsHtml()
+    + directorySuggestionsHtml()
     + S.contacts.map(c => `<div class="card"><div class="row"><b>${esc(c.name)}${blockedBadge(c.code)}</b>${rowButtons(c.code, c.name)}</div>
       <div class="muted" dir="ltr">${P.formatCode(c.code)}</div>
       <div class="muted presence">${esc(presenceLabel(c.code))}</div>
       <button class="btn small alt" data-sharecard="${c.code}" data-name="${esc(c.name)}"${isBlocked(c.code) ? ' disabled' : ''}>📤 اقتراح صديق</button>
       <button class="btn small danger" data-block="${c.code}" data-name="${esc(c.name)}">${isBlocked(c.code) ? 'إلغاء الحظر' : '🚫 حظر'}</button>
-      <button class="btn small danger" data-del="${c.code}">حذف</button></div>`).join('')
-    + blockedListHtml();
+      <button class="btn small danger" data-del="${c.code}">حذف</button></div>`).join('');
   $('#scanQr').onclick = startScan;
   $('#copyCode').onclick = () => navigator.clipboard?.writeText(P.formatCode(myCode()));
   $('#shareCode').onclick = async () => {
@@ -3545,14 +3547,58 @@ function renderContacts() {
     await navigator.clipboard?.writeText(link); alert('نُسخ رابط الإضافة');
   };
   $('#sendMyCard').onclick = () => pickRecipient(S.name || 'بطاقتي', myCode());
+}
+// تحديث الجهات، والإعدادات إن كانت ظاهرة (مفاتيحها تُبدَّل منها).
+function refreshContactsSettings() {
+  renderContacts();
+  if (ui.tab === 'settings') renderSettings();
+}
+// صفحة الإعدادات ⚙️: كل ما ليس جهاتٍ بذاتها، بتحذيراته كما هي.
+const WEB_VERSION = 'v28'; // يوافق كاش sw.js ittisalna-v28
+function renderSettings() {
+  const el = $('#settingsList'); if (!el) return;
+  el.innerHTML = `<div class="card">
+      <div><b>👤 حسابي والمظهر</b></div>
+      <div class="muted">اسمك: <b>${esc(S.name)}</b>
+        <button class="btn small alt" id="editName">تعديل</button></div>
+      <div style="margin-top:8px">
+        <button class="btn small alt" id="themePick">المظهر: ${{light:'☀️ فاتح',dark:'🌙 داكن',system:'📱 حسب النظام'}[S.theme]}</button>
+        <button class="btn small alt" id="presenceToggle">👁 إظهار حالتي: ${S.showPresence ? 'مفعّل' : 'مخفي'}</button>
+      </div>
+      <div class="note">إخفاء حالتك يخفي «متصل الآن/آخر ظهور» عن الجميع،
+      ومن عنده رمز دعوتك يستطيع الاتصال بك ومراسلتك ما لم تفعّل «جهاتي فقط» أو تحظره.</div>
+    </div>`
+    + contactsOnlyCardHtml()
+    + notificationsCardHtml()
+    + familyCardHtml()
+    + directoryCardHtml()
+    + blockedListHtml()
+    + `<div class="card"><div class="row">
+        <b>🔊 أصوات الألعاب</b>${gameSoundBtnHtml()}</div>
+        <div class="muted">أصوات تعبيرية عند الحركة والإجابة والفوز
+        والخسارة وآخر 5 ثوانٍ من العدّاد.</div></div>`
+    + `<div class="card note">
+        <b>📞 عن «اتصالنا» — نسخة الويب ${WEB_VERSION}</b>
+        <br>مكالمات صوتية وفيديو ودردشة وألعاب مجانية للعائلة والأصدقاء
+        عبر الإنترنت، باستهلاك بيانات قليل جدًا وبلا رقم هاتف؛ رمز دعوتك هو هويتك.
+        <br><b>تثبيت التطبيق على آيفون:</b> افتح هذه الصفحة في سفاري، اضغط زر المشاركة
+        <b>⎙</b> ثم «إضافة إلى الشاشة الرئيسية». سيظهر «اتصالنا» كتطبيق على شاشتك.
+        <br>ملاحظة: المكالمة ترنّ و«اتصالنا» مفتوح؛ وإن أُغلق أو قُفلت الشاشة
+        فعّل <b>«🔔 تفعيل إشعارات الويب»</b> في بطاقة الإشعارات أعلاه
+        ليصلك تنبيه باسم «اتصالنا» دون تطبيق إضافي (وntfy احتياطي إن
+        لم تصل) فتفتح «اتصالنا» وترد،
+        والرسائل تنتظرك وتصلك عند الفتح.
+        <br><b>كمبيوتر وTV box:</b> افتح نفس الرابط في المتصفح؛ التنقّل
+        بالأسهم (ريموت أو لوحة مفاتيح) وEnter للإرسال.
+      </div>`;
   $('#editName').onclick = () => { const n = prompt('اسمك', S.name);
     if (n) { S.name = n.trim(); save(); render();
       publishAllFamilyMembers(); publishDirectoryMember(); } };
   $('#themePick').onclick = () => { S.theme = S.theme === 'system' ? 'light' : S.theme === 'light' ? 'dark' : 'system';
-    save(); applyTheme(); renderContacts(); };
+    save(); applyTheme(); refreshContactsSettings(); };
   $('#presenceToggle').onclick = async () => { S.showPresence = !S.showPresence; save();
     if (mqtt) { await publishPresence(); mqtt.close(); connected = false; setTimeout(connectMqtt, 300); }
-    renderContacts(); };
+    refreshContactsSettings(); };
   wireContactsOnlyCard();
   wireNotificationsCard();
   wireFamilyCard();
@@ -3933,6 +3979,7 @@ function renderCall() {
 }
 function render() {
   renderStatus(); renderTabs(); renderCalls(); renderChatList(); renderContacts();
+  renderSettings();
   renderGames(); renderChat(); renderCall(); renderGroupStage();
   renderGameView(); renderGameBanner();
   document.querySelectorAll('section[data-view]').forEach(s =>
@@ -4283,7 +4330,7 @@ const bannerUnblock = $('#blockedUnblockBtn');
 if (bannerUnblock) bannerUnblock.onclick = () =>
   ui.chatPeer && confirmToggleBlock(ui.chatPeer, contactName(ui.chatPeer));
 document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { ui.tab = b.dataset.tab; ui.chatPeer = null; ui.chatGroup = null; ui.gameId = null; render(); });
-$('#themeBtn').onclick = () => { S.theme = S.theme === 'dark' ? 'light' : 'dark'; save(); applyTheme(); renderContacts(); };
+$('#settingsBtn').onclick = () => { ui.tab = 'settings'; ui.chatPeer = null; ui.chatGroup = null; ui.gameId = null; render(); window.scrollTo(0, 0); };
 $('#addBtn').onclick = () => {
   const name = prompt('اسم الشخص'); if (!name) return;
   const code = prompt('رمز الدعوة الخاص به (مثال: ABCD-EFGH-23)'); if (!code) return;
@@ -5156,10 +5203,6 @@ function gameStatusText(game) {
 }
 function renderGames() {
   const el = $('#gamesList'); if (!el) return;
-  const soundCard = `<div class="card"><div class="row">
-    <b>🔊 أصوات الألعاب</b>${gameSoundBtnHtml()}</div>
-    <div class="muted">أصوات تعبيرية عند الحركة والإجابة والفوز
-    والخسارة وآخر 5 ثوانٍ من العدّاد.</div></div>`;
   const KIND_HUES = [174, 16, 4, 45, 262, 200, 96, 330, 28, 140,
     222, 280, 36, 190, 120, 250, 55, 310, 160, 8, 130];
   const kinds = '<div class="gamekindgrid">' + G.GAME_KIND_LIST.map((kind, i) => {
@@ -5199,7 +5242,7 @@ function renderGames() {
       <div class="muted">${game.players.map(p => esc(gameName(game, p.code))).join('، ')}</div>
       <div class="muted">${esc(gameStatusText(game))}</div></div>`;
   }).join('');
-  el.innerHTML = soundCard + (active
+  el.innerHTML = (active
       ? '<h3>ألعابي النشطة والدعوات</h3>' + active : '')
     + '<h3>اختر لعبة وادعُ جهاتك أو مجموعتك</h3>' + kinds
     + `<div class="card note">${esc(P.GAME_LIMITS_TEXT)}</div>`;
@@ -5866,7 +5909,7 @@ document.addEventListener('click', e => {
   const sndBtn = e.target.closest('[data-game-sound-toggle]');
   if (sndBtn) {
     S.gameSound = S.gameSound === false; save();
-    unlockAudio(); syncGameSoundBtn(); renderGames();
+    unlockAudio(); syncGameSoundBtn(); renderGames(); refreshContactsSettings();
     if (S.gameSound) playGameSound('correct');
     return;
   }
@@ -6415,7 +6458,7 @@ if (!S.name) {
   $('#setupBtn').onclick = () => {
     const n = $('#setupName').value.trim(); if (!n) return;
     S.name = n; save(); $('#setup').hidden = true; render(); connectMqtt();
-    // إذن الإشعارات من زر «🔔 تفعيل الإشعارات» في الجهات (لا مفاجأة هنا)
+    // إذن الإشعارات من بطاقة الإشعارات في الإعدادات ⚙️ (لا مفاجأة هنا)
     processPendingAdd(); // رابط باركود فُتح قبل الإعداد
     processPendingFamily(); // رابط دعوة مجموعة فُتح قبل الإعداد
   };

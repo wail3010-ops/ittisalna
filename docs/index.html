@@ -163,8 +163,8 @@ button{min-height:44px}
   #chatView{max-width:920px;margin:0 auto;border-left:1px solid var(--border);border-right:1px solid var(--border)}
   .bubble{max-width:65%;font-size:18px}
   #callBar{max-width:920px;margin:0 auto}
-  #callsList,#chatList,#contactsList{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-  #callsList .card,#chatList .card,#contactsList .card{margin-bottom:0}
+  #callsList,#chatList,#contactsList,#settingsList{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  #callsList .card,#chatList .card,#contactsList .card,#settingsList .card{margin-bottom:0}
   #contactsList .card:first-child{grid-column:1/-1}
 }
 
@@ -339,28 +339,17 @@ details.rules summary{font-weight:bold;cursor:pointer;font-size:17px}
 <body>
 <main>
   <header>
-    <button class="btn" id="addBtn" title="إضافة شخص">＋</button>
+    <button class="btn" id="addBtn" title="إضافة شخص" aria-label="إضافة شخص">＋</button>
+    <button class="btn alt" id="settingsBtn" title="الإعدادات" aria-label="الإعدادات">⚙️</button>
     <h1>📞 اتصالنا</h1>
-    <button class="btn alt" id="themeBtn" title="الوضع الداكن">🌙</button>
   </header>
   <div id="status" class="wait">⏳ جارٍ الاتصال…</div>
 
   <section data-view="calls"><h2>سجل المكالمات</h2><div id="callsList"></div></section>
   <section data-view="chat" hidden><h2>الدردشة</h2><div id="chatList"></div></section>
   <section data-view="games" hidden><h2>🎮 الألعاب</h2><div id="gamesList"></div></section>
-  <section data-view="contacts" hidden><h2>جهات الاتصال</h2><div id="contactsList"></div>
-    <div class="card note">
-      <b>تثبيت التطبيق على آيفون:</b> افتح هذه الصفحة في سفاري، اضغط زر المشاركة
-      <b>⎙</b> ثم «إضافة إلى الشاشة الرئيسية». سيظهر «اتصالنا» كتطبيق على شاشتك.
-      <br>ملاحظة: المكالمة ترنّ و«اتصالنا» مفتوح؛ وإن أُغلق أو قُفلت الشاشة
-      فعّل <b>«🔔 تفعيل إشعارات الويب»</b> في بطاقة الإشعارات بالأعلى
-      ليصلك تنبيه باسم «اتصالنا» دون تطبيق إضافي (وntfy احتياطي إن
-      لم تصل) فتفتح «اتصالنا» وترد،
-      والرسائل تنتظرك وتصلك عند الفتح.
-      <br><b>كمبيوتر وTV box:</b> افتح نفس الرابط في المتصفح؛ التنقّل
-      بالأسهم (ريموت أو لوحة مفاتيح) وEnter للإرسال.
-    </div>
-  </section>
+  <section data-view="contacts" hidden><h2>جهات الاتصال</h2><div id="contactsList"></div></section>
+  <section data-view="settings" hidden><h2>⚙️ الإعدادات</h2><div id="settingsList"></div></section>
 </main>
 
 <div id="callBar" hidden></div>
