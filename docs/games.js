@@ -54,6 +54,23 @@
 // لليد، مشفرة لرمز المستقبِل، وتُمْسح عند quit/رفض الجولة الجديدة.
 // ألعاب المضيف الحاكم: quiz/wordguess/colorcards/okey (الحركات
 // للمضيف، يتحقق ويبث). الباقي يتحقق كل طرف بإعادة الحساب.
+// huroof «حروف» (مضيف حاكم وحكم): فريقان 2-8 لاعبين يتناوبهم
+// المضيف (الأول أخضر=1 يصل الأعلى بالأسفل، والثاني أحمر=2 يصل
+// اليمين باليسار)، لوحة سداسية 5×5 بـ25 حرفًا عربيًا بلا تكرار
+// state.board[25] صفًا صفًا وstate.owner[25] ‏0/1/2، وstate.teams
+// ‏{code:1|2} (وteamOf مرادفها). state.turnTeam يبدأ بالأخضر،
+// وstate.phase ‏'pick'|'question'|'over'. الحركات move.action:
+// ‏{action:'pick',cell} من لاعب الفريق الحالي لخلية غير مملوكة،
+// فيبث المضيف state.question={cell,letter,text,choices[4],
+// correctIndex,deadlineTs} من بنك الأسئلة (إجابة تبدأ بالحرف إن
+// أمكن وإلا سؤال عام)؛ {action:'answer',choice} خلال 30 ثانية:
+// الصحيحة تملّك الخلية ويبقى الدور للفريق نفسه، والخاطئة/انتهاء
+// الوقت {action:'timeout'} (المضيف فقط) ينقل الدور وتبقى الخلية
+// حرة. {action:'judge',correct} تجاوز حكم المضيف أثناء السؤال.
+// جيران السداسي (r,c): ‏(r,c±1),(r±1,c),(r-1,c+1),(r+1,c-1)؛
+// وصل طرفين متقابلين (BFS) ينهي: phase:'over' وwinnerTeam
+// والنقاط عدد الخلايا المملوكة (teamScores وscores لكل لاعب
+// بعدد خلايا فريقه)، والجولة الجديدة حروف جديدة.
 // الخلط الحتمي: بذرة نصية ← FNV-1a ← mulberry32 ← Fisher-Yates من
 // النهاية (ذاكرة/مسابقات). توزيع البطاقات/القطع سرّي عند المضيف.
 
@@ -100,6 +117,8 @@ export const GAME_KINDS = {
     hostAuth:true, desc:'المضيف يرسم والباقون يخمنون' },
   outsider: { label:'برا السالفة', icon:'🕵️', min:3, max:8,
     hostAuth:true, desc:'كلمة سرية للجميع عدا واحد — اسأل وصوّت واكشفه' },
+  huroof: { label:'حروف', icon:'⬢', min:2, max:8,
+    hostAuth:true, desc:'فريقان أخضر وأحمر على لوحة حروف سداسية 5×5 — أجب صح واصِل طرفيك' },
 };
 export const GAME_KIND_LIST = Object.keys(GAME_KINDS);
 export const isGameKind = k => Object.prototype.hasOwnProperty.call(GAME_KINDS, k);
@@ -397,8 +416,11 @@ export const QUIZ_CATEGORIES = {
 };
 export function quizPickQuestions(bank, seed, category = 'all') {
   const all = (bank && Array.isArray(bank.questions)) ? bank.questions : [];
+  // أسئلة cat:'huroof' للعبة «حروف» فقط، لا تدخل مسابقات أبدًا
+  // (لذلك لم يتغير bankVersion عند إضافتها إلى البنك).
+  const quiz = all.filter(q => q.cat !== 'huroof');
   const pool = category && category !== 'all'
-    ? all.filter(q => q.cat === category) : all;
+    ? quiz.filter(q => q.cat === category) : quiz;
   return shuffled(pool, seededRng(seed)).slice(0, QUIZ_QUESTIONS);
 }
 export function quizChoiceOrder(seed, question) {
@@ -406,6 +428,99 @@ export function quizChoiceOrder(seed, question) {
   return shuffled([0, 1, 2, 3], seededRng(seed + ':' + id));
 }
 export const quizPoints = correct => correct ? QUIZ_POINTS : 0;
+
+// ---------- حروف (huroof) ----------
+export const HUROOF_LETTERS = [...'ابتثجحخدذرزسشصضطظعغفقكلمنهوي'];
+export const HUROOF_SIZE = 5;
+export const HUROOF_SECONDS = 30;
+export const HUROOF_TEAM_LABELS = { 1:'أخضر', 2:'أحمر' };
+/** توزيع الفرق بالتناوب بترتيب اللاعبين: الأول (المضيف) أخضر. */
+export function huroofTeams(players) {
+  const teams = {};
+  playerCodes(players).forEach((c, i) => { teams[c] = i % 2 ? 2 : 1; });
+  return teams;
+}
+/** جيران الخلية السداسية بالضبط: (r,c±1),(r±1,c),(r-1,c+1),(r+1,c-1). */
+export function huroofNeighbors(cell) {
+  const r = Math.floor(cell / HUROOF_SIZE), c = cell % HUROOF_SIZE;
+  return [[r, c - 1], [r, c + 1], [r - 1, c], [r + 1, c],
+    [r - 1, c + 1], [r + 1, c - 1]]
+    .filter(([rr, cc]) => rr >= 0 && rr < HUROOF_SIZE
+      && cc >= 0 && cc < HUROOF_SIZE)
+    .map(([rr, cc]) => rr * HUROOF_SIZE + cc);
+}
+/** الفريق الواصل بين طرفيه (BFS): أخضر أعلى↔أسفل، أحمر يمين↔يسار. */
+export function huroofWinnerTeam(owner) {
+  const own = Array.isArray(owner) ? owner
+    : [...String(owner || '')].map(Number);
+  for (const team of [1, 2]) {
+    const starts = [], seen = new Set(), queue = [];
+    for (let i = 0; i < HUROOF_SIZE; i++) {
+      const cell = team === 1 ? i : i * HUROOF_SIZE + HUROOF_SIZE - 1;
+      if (own[cell] === team) starts.push(cell);
+    }
+    for (const cell of starts) { seen.add(cell); queue.push(cell); }
+    while (queue.length) {
+      const cell = queue.shift();
+      const r = Math.floor(cell / HUROOF_SIZE), c = cell % HUROOF_SIZE;
+      if (team === 1 ? r === HUROOF_SIZE - 1 : c === 0) return team;
+      for (const n of huroofNeighbors(cell))
+        if (own[n] === team && !seen.has(n)) {
+          seen.add(n); queue.push(n);
+        }
+    }
+  }
+  return 0;
+}
+export const huroofClaimedCounts = owner => ({
+  1: (owner || []).filter(o => o === 1).length,
+  2: (owner || []).filter(o => o === 2).length,
+});
+/** أول حرف من كلمة بعد التطبيع وحذف «ال» التعريف (النيل ← ن). */
+export function huroofInitial(word) {
+  let w = normalizeArabicWord(word);
+  if (w.startsWith('ال') && [...w].length > 2) w = w.slice(2);
+  return [...w][0] || '';
+}
+/**
+ * سؤال المضيف لحرف الخلية من بنك الأسئلة: يُفضَّل سؤال «حروف»
+ * كل خياراته تبدأ بالحرف (فلا تُعرف الإجابة من الحرف وحده)، ثم
+ * أي سؤال كل خياراته تبدأ به، ثم إجابته تبدأ به، وإلا سؤال عام.
+ * يتجنب usedIds ما أمكن. يعيد {id,text,choices,correctIndex}.
+ */
+export function huroofPickQuestion(bank, letter, seed, usedIds = []) {
+  const all = (bank && Array.isArray(bank.questions))
+    ? bank.questions.filter(q => q && q.q
+        && Array.isArray(q.choices) && q.choices.length === 4
+        && Number.isInteger(q.answer)) : [];
+  if (!all.length) return null;
+  const starts = q => huroofInitial(q.choices[q.answer]) === letter;
+  const allStart = q => q.choices.every(
+    ch => huroofInitial(ch) === letter);
+  const tiers = [
+    q => q.cat === 'huroof' && allStart(q),
+    q => allStart(q),
+    q => starts(q),
+    () => true,
+  ];
+  const rng = seededRng(seed);
+  let picked = null;
+  for (const fresh of [true, false]) {
+    for (const tier of tiers) {
+      const pool = all.filter(q => tier(q)
+        && (!fresh || !usedIds.includes(q.id)));
+      if (pool.length) {
+        picked = shuffled(pool, rng)[0];
+        break;
+      }
+    }
+    if (picked) break;
+  }
+  const order = shuffled([0, 1, 2, 3], rng);
+  return { id: picked.id || '', text: picked.q,
+    choices: order.map(i => picked.choices[i]),
+    correctIndex: order.indexOf(picked.answer) };
+}
 
 // ---------- تخمين الكلمة ----------
 export const WORDGUESS_MAX_WRONG = 6;
@@ -571,8 +686,8 @@ export function canonicalizeState(kind, stateIn, players, gameId) {
   if (s.phase === 'finished') s.status = 'finished';
   if (!s.phase) s.phase = s.status === 'waiting' ? 'waiting'
     : s.status === 'finished' ? 'finished' : 'playing';
-  if (s.status === 'finished' && kind !== 'quiz') s.phase = 'finished';
-  if (s.status === 'finished' && kind === 'quiz') s.phase = 'finished';
+  // «حروف» مرحلتها النهائية 'over' بنص البروتوكول المشترك
+  if (s.status === 'finished' && kind !== 'huroof') s.phase = 'finished';
   s.draw = !!s.draw || s.winner === 'draw';
   s.winnerCode = s.winnerCode
     || (s.winner && s.winner !== 'draw' ? s.winner : null);
@@ -745,6 +860,85 @@ export function canonicalizeState(kind, stateIn, players, gameId) {
     s.okeyDiscard = !!s.okeyDiscard
       || !!(s.finishInfo && s.finishInfo.okeyDiscard);
   }
+  if (kind === 'huroof') {
+    // اللوحة 25 حرفًا (مصفوفة أو نص) والملكية 25 قيمة 0/1/2
+    let board = Array.isArray(s.board) ? [...s.board]
+      : [...String(s.boardText || s.board || '')];
+    board = board.slice(0, 25);
+    while (board.length < 25) board.push('');
+    s.board = board;
+    s.boardText = board.join('');
+    let owner = Array.isArray(s.owner) ? s.owner.map(Number)
+      : [...String(s.owner || '')].map(Number);
+    owner = owner.slice(0, 25).map(o => o === 1 || o === 2 ? o : 0);
+    while (owner.length < 25) owner.push(0);
+    s.owner = owner;
+    // الفرق: خريطة {code:1|2} أو قائمة [{code,team}] أو teamOf؛
+    // الغائب يُستكمل بالتناوب بترتيب اللاعبين
+    const fallback = huroofTeams(players);
+    const given = {};
+    const rawTeams = s.teams || s.teamOf || s.teamByCode;
+    if (Array.isArray(rawTeams))
+      for (const t of rawTeams)
+        if (t && t.code) given[t.code] = Number(t.team);
+    else if (rawTeams && typeof rawTeams === 'object')
+      for (const [c, t] of Object.entries(rawTeams))
+        given[c] = Number(t);
+    s.teams = Object.fromEntries(codes.map(c =>
+      [c, given[c] === 1 || given[c] === 2 ? given[c] : fallback[c]]));
+    s.teamOf = { ...s.teams };
+    s.turnTeam = s.turnTeam === 2 ? 2 : 1;
+    s.phase = s.status === 'waiting' ? 'waiting'
+      : ['pick', 'question', 'over'].includes(s.phase)
+      ? s.phase : s.status === 'finished' ? 'over' : 'pick';
+    if (s.phase === 'over') s.status = 'finished';
+    if (s.status === 'finished') s.phase = 'over';
+    // السؤال الحالي بصيغته الموحدة (deadline مرادف deadlineTs)
+    if (s.phase === 'question' && s.question
+        && typeof s.question === 'object') {
+      const q = s.question;
+      q.cell = Number.isInteger(q.cell) ? q.cell : -1;
+      q.letter = q.letter || s.board[q.cell] || '';
+      q.text = q.text || q.q || '';
+      q.choices = Array.isArray(q.choices) ? q.choices.slice(0, 4) : [];
+      q.correctIndex = Number.isInteger(q.correctIndex)
+        ? q.correctIndex : Number.isInteger(q.answer) ? q.answer : -1;
+      q.deadlineTs = q.deadlineTs || q.deadline || 0;
+      q.deadline = q.deadlineTs;
+      s.question = q;
+    } else s.question = null;
+    s.usedQuestionIds = Array.isArray(s.usedQuestionIds)
+      ? s.usedQuestionIds : [];
+    s.lastResult = s.lastResult || null;
+    s.bankVersion = s.bankVersion || QUIZ_BANK_VERSION;
+    s.seed = s.seed || '';
+    // النقاط = الخلايا المملوكة: للفريقين وللاعب بعدد خلايا فريقه
+    s.teamScores = huroofClaimedCounts(s.owner);
+    s.claimedCounts = { ...s.teamScores };
+    s.scores = Object.fromEntries(codes.map(c =>
+      [c, s.teamScores[s.teams[c]] || 0]));
+    // الفائز فريق؛ winnerCode أول لاعبيه لتوافق المخطط العام
+    s.winnerTeam = s.winnerTeam === 1 || s.winnerTeam === 2
+      ? s.winnerTeam : 0;
+    if (s.status === 'finished' && !s.winnerTeam)
+      s.winnerTeam = huroofWinnerTeam(s.owner);
+    if (s.winnerTeam) {
+      s.draw = false;
+      if (s.teams[s.winnerCode] !== s.winnerTeam)
+        s.winnerCode = codes.find(c => s.teams[c] === s.winnerTeam)
+          || null;
+      s.winner = s.winnerCode;
+    } else if (s.status === 'finished') {
+      s.draw = true; s.winnerCode = null; s.winner = 'draw';
+    }
+    // turnCode ممثل الفريق الحالي (أي لاعب منه يستطيع اللعب)
+    const rep = codes.findIndex(c => s.teams[c] === s.turnTeam);
+    if (rep >= 0) {
+      s.turnIndex = rep;
+      s.turnCode = codes[rep];
+      s.turn = s.turnCode;
+    }
+  }
   return s;
 }
 
@@ -767,6 +961,12 @@ export function canonicalMove(kind, moveIn, myHand) {
   if (kind === 'memory') {
     if (move.cell == null && move.index != null) move.cell = move.index;
     if (move.index == null && move.cell != null) move.index = move.cell;
+  }
+  if (kind === 'huroof' && !move.action) {
+    // صيغة الحركة الموحدة {action:'pick'|'answer'|'judge'|'timeout',...}
+    move.action = move.timeout ? 'timeout'
+      : typeof move.correct === 'boolean' ? 'judge'
+      : Number.isInteger(move.choice) ? 'answer' : 'pick';
   }
   if (move.hash && !move.commit) move.commit = move.hash;
   if (move.commit && !move.hash) move.hash = move.commit;
@@ -1587,6 +1787,31 @@ function createNewGame(kind, state, priv, codes, opts, rng, seed) {
       priv.seed = seed;
       break;
     }
+    case 'huroof': {
+      // 25 حرفًا عربيًا عشوائيًا بلا تكرار (opts.board للاختبار)
+      const given = Array.isArray(opts.board) ? opts.board
+        : [...String(opts.board || '')];
+      state.board = given.length === 25
+          && new Set(given).size === 25
+          && given.every(ch => HUROOF_LETTERS.includes(ch))
+        ? given
+        : shuffled(HUROOF_LETTERS, rng).slice(0, 25);
+      state.owner = Array(25).fill(0);
+      state.teams = huroofTeams(codes.map(code => ({ code })));
+      state.turnTeam = 1; // الأخضر يبدأ دائمًا
+      state.phase = 'pick';
+      state.question = null;
+      state.winnerTeam = 0;
+      state.usedQuestionIds = [];
+      state.lastResult = null;
+      state.seed = seed;
+      state.bankVersion = (opts.bank && opts.bank.bankVersion)
+        || QUIZ_BANK_VERSION;
+      state.starterIndex = 0;
+      state.turnIndex = 0;
+      priv.seed = seed;
+      break;
+    }
     default: return false;
   }
   return true;
@@ -2216,6 +2441,86 @@ function applyNewGame(kind, ctx) {
       return done(finish(state,
         winners.length === 1 ? winners[0] : 'draw',
         'كُشف اللي برا السالفة ولم يخمّن 🎉'));
+    }
+    return null;
+  }
+  if (kind === 'huroof') {
+    // المضيف حاكم وحكم: كل الحركات تصل إليه ويتحقق منها هنا.
+    const myTeam = state.teams[actor];
+    const resolve = (correct, choice, extra = {}) => {
+      const q = state.question;
+      const team = state.turnTeam;
+      if (correct) state.owner[q.cell] = team;
+      state.lastResult = { cell:q.cell, letter:q.letter,
+        text:q.text, choices:q.choices,
+        correctIndex:q.correctIndex, choice,
+        correct, team, by:actor, ...extra };
+      state.question = null;
+      const winnerTeam = correct ? huroofWinnerTeam(state.owner) : 0;
+      if (winnerTeam) {
+        state.winnerTeam = winnerTeam;
+        state.phase = 'over';
+        const captain = codes.find(c => state.teams[c] === winnerTeam);
+        return done(finish(state, captain,
+          'فاز الفريق ' + HUROOF_TEAM_LABELS[winnerTeam] + ' ⬢'));
+      }
+      if (!state.owner.includes(0)) {
+        state.phase = 'over';
+        return done(finish(state, 'draw', 'امتلأت اللوحة — تعادل 🤝'));
+      }
+      state.phase = 'pick';
+      // الصحيحة تُبقي الدور للفريق نفسه، والخاطئة تنقله
+      if (!correct) state.turnTeam = team === 1 ? 2 : 1;
+      state.message = correct
+        ? 'إجابة صحيحة — الخلية للفريق '
+          + HUROOF_TEAM_LABELS[team] + ' ويبقى دوره'
+        : extra.timeout ? 'انتهى الوقت — انتقل الدور'
+        : 'إجابة خاطئة — انتقل الدور';
+      return done();
+    };
+    if (move.action === 'pick') {
+      if (state.phase !== 'pick' || myTeam !== state.turnTeam)
+        return null;
+      const cell = move.cell;
+      if (!Number.isInteger(cell) || cell < 0 || cell > 24
+          || state.owner[cell] !== 0) return null;
+      const bank = priv.bank || priv.quizBank;
+      const picked = huroofPickQuestion(bank, state.board[cell],
+        (state.seed || priv.seed || '') + ':huroof:' + state.seq
+          + ':' + cell,
+        state.usedQuestionIds);
+      if (!picked) return null; // بنك الأسئلة غير محمّل عند المضيف
+      if (picked.id) state.usedQuestionIds.push(picked.id);
+      state.question = { cell, letter:state.board[cell],
+        text:picked.text, choices:picked.choices,
+        correctIndex:picked.correctIndex,
+        questionId:picked.id,
+        deadlineTs: now + HUROOF_SECONDS * 1000 };
+      state.phase = 'question';
+      state.lastResult = null;
+      state.message = 'سؤال حرف «' + state.board[cell]
+        + '» للفريق ' + HUROOF_TEAM_LABELS[state.turnTeam];
+      return done();
+    }
+    if (state.phase !== 'question' || !state.question) return null;
+    if (move.action === 'answer') {
+      if (myTeam !== state.turnTeam) return null;
+      if (!Number.isInteger(move.choice)
+          || move.choice < 0 || move.choice > 3) return null;
+      if (now > state.question.deadlineTs) return null; // فات الوقت
+      return resolve(move.choice === state.question.correctIndex,
+        move.choice);
+    }
+    if (move.action === 'judge') {
+      // تجاوز الحكم: المضيف وحده، أثناء السؤال، صحيحة أو خاطئة
+      if (actor !== host || typeof move.correct !== 'boolean')
+        return null;
+      return resolve(move.correct, null, { judged:true });
+    }
+    if (move.action === 'timeout') {
+      if (actor !== host || now < state.question.deadlineTs)
+        return null;
+      return resolve(false, null, { timeout:true });
     }
     return null;
   }

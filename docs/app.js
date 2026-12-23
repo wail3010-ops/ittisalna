@@ -4380,7 +4380,11 @@ const gameName = (game, code) =>
   code === myCode() ? 'أنت'
   : (game.players.find(p => p.code === code) || {}).name || contactName(code);
 const isMyGameTurn = game => game.status === 'playing' && game.state
-  && game.state.status === 'playing' && game.state.turn === myCode()
+  && game.state.status === 'playing'
+  && (game.kind === 'huroof'
+    // «حروف»: الدور للفريق كله، أي لاعب منه يستطيع الاختيار/الإجابة
+    ? (game.state.teams || {})[myCode()] === game.state.turnTeam
+    : game.state.turn === myCode())
   && !(game.kind === 'wordguess' && game.host === myCode());
 function gameBadgeCount() {
   return gameList().filter(g => g.status === 'invited' || isMyGameTurn(g)).length;
@@ -4458,14 +4462,21 @@ function recordGameScore(game) {
   if (game.recordedKey === key) return;
   game.recordedKey = key;
   game.matchWins = game.matchWins || {};
-  if (st.winner && st.winner !== 'draw')
+  if (game.kind === 'huroof' && st.winnerTeam)
+    for (const p of game.players)
+      if ((st.teams || {})[p.code] === st.winnerTeam)
+        game.matchWins[p.code] = (game.matchWins[p.code] || 0) + 1;
+  else if (st.winner && st.winner !== 'draw')
     game.matchWins[st.winner] = (game.matchWins[st.winner] || 0) + 1;
   const rec = S.gameScores[game.kind]
     || (S.gameScores[game.kind] = { wins:0, losses:0, draws:0, points:0 });
-  if (st.winner === myCode()) rec.wins++;
+  const iWon = game.kind === 'huroof'
+    ? !!st.winnerTeam && (st.teams || {})[myCode()] === st.winnerTeam
+    : st.winner === myCode();
+  if (iWon) rec.wins++;
   else if (st.winner === 'draw') rec.draws++;
   else rec.losses++;
-  rec.points += ['quiz','memory','wordguess'].includes(game.kind)
+  rec.points += ['quiz','memory','wordguess','huroof'].includes(game.kind)
     ? (st.scores?.[myCode()] || 0)
     : (st.winner === myCode() ? (st.gained || 0) : 0);
   save();
@@ -4556,7 +4567,7 @@ async function hostStartGame(game, force = false) {
       }
     game.players = accepted;
   }
-  if (game.kind === 'quiz' && !quizBank) {
+  if ((game.kind === 'quiz' || game.kind === 'huroof') && !quizBank) {
     try { quizBank = await (await fetch('quiz-bank.json')).json(); }
     catch (_) { alert('تعذّر تحميل بنك الأسئلة'); return; }
   }
@@ -4656,9 +4667,20 @@ function hostApplyMove(game, actor, move, action = 'move') {
   const canonMove = G.canonicalMove(game.kind, move,
     game.private && game.private.hands
       ? game.private.hands[actor] : null);
+  // «حروف»: المضيف يختار السؤال من بنك الأسئلة عند كل اختيار خلية؛
+  // البنك يُحقن مؤقتًا ولا يُحفظ في الحالة الخاصة المحلية.
+  if (game.kind === 'huroof' && !quizBank) {
+    fetch('quiz-bank.json').then(r => r.json())
+      .then(b => { quizBank = b; hostApplyMove(game, actor, move, action); })
+      .catch(() => {});
+    return true;
+  }
+  const priv = game.kind === 'huroof'
+    ? { ...(game.private || {}), bank: quizBank } : game.private;
   const res = G.applyGameMove(game.kind, game.state, game.players,
-    actor, canonMove, game.private, Date.now(), action);
+    actor, canonMove, priv, Date.now(), action);
   if (!res) return false;
+  if (res.private) delete res.private.bank;
   game.state = res.state; game.private = res.private;
   game.myHand = res.private.hands ? res.private.hands[myCode()] : game.myHand;
   game.updated = Date.now();
@@ -4921,14 +4943,20 @@ setInterval(() => {
       }
     }
     if (game.kind === 'rps') rpsMaybeReveal(game);
+    // «حروف»: المضيف يعلن انتهاء وقت السؤال (30 ثانية) فينتقل الدور
+    if (game.kind === 'huroof' && game.host === myCode()
+        && st.phase === 'question' && st.question
+        && now >= st.question.deadlineTs)
+      hostApplyMove(game, myCode(), { action:'timeout' });
     if (game.kind === 'memory' && st.flipped.length === 2
         && now >= st.revealUntil
         && (st.turn === myCode() || game.host === myCode()))
       doGameMove(game, { flipBack:true });
   }
   const open = ui.gameId && S.games[ui.gameId];
-  if (open && open.kind === 'quiz' && open.state
-      && open.state.phase === 'question') renderGameView();
+  if (open && (open.kind === 'quiz' || open.kind === 'huroof')
+      && open.state && open.state.phase === 'question')
+    renderGameView(); // عدّاد تنازلي حي
 }, 500);
 
 function gameStatusText(game) {
@@ -4940,10 +4968,18 @@ function gameStatusText(game) {
       + game.players.length;
   const st = game.state;
   if (!st) return meta.desc;
-  if (st.status === 'finished')
+  if (st.status === 'finished') {
+    if (game.kind === 'huroof' && st.winnerTeam)
+      return 'انتهت: فاز الفريق ' + G.HUROOF_TEAM_LABELS[st.winnerTeam]
+        + ((st.teams || {})[myCode()] === st.winnerTeam ? ' (فريقك 🎉)' : '');
     return st.winner === 'draw' ? 'انتهت: تعادل 🤝'
       : st.winner === myCode() ? 'انتهت: فزت 🎉'
       : 'انتهت: فاز ' + gameName(game, st.winner);
+  }
+  if (game.kind === 'huroof')
+    return 'دور الفريق ' + G.HUROOF_TEAM_LABELS[st.turnTeam]
+      + (isMyGameTurn(game) ? ' — دور فريقك 🎯' : '')
+      + (st.phase === 'question' ? ' • سؤال جارٍ ⏱' : ' • اختر حرفًا');
   if (game.kind === 'quiz')
     return 'السؤال ' + (st.qIndex + 1) + '/' + st.questionIds.length;
   if (game.kind === 'rps') return 'الجولة ' + st.rpsRound;
@@ -5024,6 +5060,11 @@ function openGameCreate(opts = {}) {
            placeholder="كلمتك السرية (عربية حرفان-10 حروف، أو اتركها لكلمة من القائمة)">
          <div class="note">أنت المضيف صاحب الكلمة، والباقون يخمنون.
          الكلمة لا تُرسل لهم أبدًا.</div>`
+      : kind === 'huroof'
+      ? `<div class="note">⬢ فريقان بالتناوب بترتيب اختيارك: أنت
+         والمختارون في المواضع الفردية <b>🟢 أخضر</b> (يصل أعلى
+         اللوحة بأسفلها)، والباقون <b>🔴 أحمر</b> (يصل يمينها
+         بيسارها). أنت المضيف والحكم. من 2 إلى 8 لاعبين.</div>`
       : kind === 'quiz'
       ? `<div class="note">قسم الأسئلة:</div>
          ${Object.entries(G.QUIZ_CATEGORIES).map(([v, label]) =>
@@ -5074,8 +5115,25 @@ function openGame(gameId) {
   gameBannerMsg = '';
   render();
 }
+function huroofTeamsHtml(game) {
+  const st = game.state || {};
+  const teams = st.teams && Object.keys(st.teams).length
+    ? st.teams : G.huroofTeams(game.players);
+  const counts = st.teamScores || { 1:0, 2:0 };
+  return '<div class="scoreboard">' + [1, 2].map(team => {
+    const names = game.players.filter(p => teams[p.code] === team)
+      .map(p => esc(gameName(game, p.code))
+        + (game.accepted.includes(p.code) ? '' : ' ⏳')).join('، ');
+    const turn = st.status === 'playing' && st.turnTeam === team;
+    return `<span class="chip huroofteam${team}${turn ? ' turn' : ''}">
+      ${team === 1 ? '🟢' : '🔴'} الفريق ${G.HUROOF_TEAM_LABELS[team]}:
+      ${counts[team] || 0} خلية${turn ? ' • دوره الآن' : ''}<br>
+      <small>${names}</small></span>`;
+  }).join('') + '</div>';
+}
 function scoreboardHtml(game) {
   const st = game.state || {};
+  if (game.kind === 'huroof') return huroofTeamsHtml(game);
   return '<div class="scoreboard">' + game.players.map(p => {
     const pts = st.scores ? (st.scores[p.code] || 0) : 0;
     const wins = game.matchWins?.[p.code] || 0;
@@ -5100,6 +5158,17 @@ const OKEY_RULES_HTML = `<details class="rules"><summary>📖 قواعد أوك�
 ويجتمعان ×4. <b>gösterme:</b> قبل أول رمية، من بيده قطعة مطابقة
 للمؤشر يُظهرها فيأخذ +50. إن نفدت الكومة فتعادل. رتّب رفّك بالسحب أو لمس قطعتين للتبديل أو أزرار
 الفرز.</details>`;
+const HUROOF_RULES_HTML = `<details class="rules"><summary>📖 قواعد حروف</summary>
+لوحة سداسية 5×5 فيها 25 حرفًا عربيًا بلا تكرار، وفريقان:
+<b>🟢 الأخضر</b> يصل <b>أعلى</b> اللوحة <b>بأسفلها</b> (الحدّان
+الأخضران)، و<b>🔴 الأحمر</b> يصل <b>يمينها بيسارها</b> (الحدّان
+الأحمران). الأخضر يبدأ. في دور فريقك اختر أي حرف غير مملوك،
+فيظهر سؤال إجابته تبدأ بذلك الحرف ولكم <b>30 ثانية</b> للإجابة
+(أي لاعب من الفريق يستطيع الاختيار والإجابة). الإجابة الصحيحة
+تلوّن الخلية بلون فريقك <b>ويبقى الدور لكم</b>، والخاطئة أو
+انتهاء الوقت ينقل الدور للفريق الآخر وتبقى الخلية حرة. أول فريق
+يصل طرفيه بسلسلة متصلة من خلاياه يفوز. المضيف هو الحكم ويستطيع
+تجاوز الإجابة (صحيحة/خاطئة) أثناء السؤال.</details>`;
 function renderGameView() {
   const view = $('#gameView'); if (!view) return;
   const game = ui.gameId && S.games[ui.gameId];
@@ -5127,9 +5196,15 @@ function renderGameView() {
     html += gameBoardHtml(game);
     const st = game.state;
     if (st && st.status === 'finished') {
-      html += `<div class="card center"><h3>${st.winner === 'draw'
-        ? 'تعادل 🤝' : st.winner === myCode() ? '🎉 فزت!'
-        : 'فاز ' + esc(gameName(game, st.winner))}</h3>
+      const title = game.kind === 'huroof' && st.winnerTeam
+        ? ((st.teams || {})[myCode()] === st.winnerTeam
+            ? '🎉 فاز فريقك ' : 'فاز الفريق ')
+          + G.HUROOF_TEAM_LABELS[st.winnerTeam]
+          + (st.winnerTeam === 1 ? ' 🟢' : ' 🔴')
+        : st.winner === 'draw' ? 'تعادل 🤝'
+        : st.winner === myCode() ? '🎉 فزت!'
+        : 'فاز ' + esc(gameName(game, st.winner));
+      html += `<div class="card center"><h3>${title}</h3>
         ${st.message ? '<p>' + esc(st.message) + '</p>' : ''}
         ${game.pendingRematchBy && game.pendingRematchBy !== myCode()
           ? '<p>طلب الطرف الآخر جولة جديدة — تقبل؟</p>' : ''}
@@ -5142,6 +5217,7 @@ function renderGameView() {
     }
   }
   if (game.kind === 'okey') html += OKEY_RULES_HTML;
+  if (game.kind === 'huroof') html += HUROOF_RULES_HTML;
   body.innerHTML = html;
   wireOkeyDrag(game);
   bindDrawCanvas(game);
@@ -5215,6 +5291,7 @@ function gameBoardHtml(game) {
     }
     case 'wordguess': return wordguessHtml(game);
     case 'quiz': return quizHtml(game);
+    case 'huroof': return huroofHtml(game);
     case 'colorcards': return colorcardsHtml(game);
     case 'okey': return okeyHtml(game);
     default: return newGameHtml(game);
@@ -5285,6 +5362,70 @@ function quizHtml(game) {
   return head + opts + tail;
 }
 
+function huroofHtml(game) {
+  const st = game.state, me = myCode();
+  const myTeam = (st.teams || {})[me];
+  const myTurn = isMyGameTurn(game);
+  const teamName = t => (t === 1 ? '🟢 الأخضر' : '🔴 الأحمر');
+  let html = '';
+  if (st.status === 'playing')
+    html += `<p class="center" style="font-size:19px"><b>دور الفريق
+      ${teamName(st.turnTeam)}</b>${myTurn ? ' — دور فريقك 🎯' : ''}
+      <br><span class="muted">${st.phase === 'question'
+        ? 'أجب عن السؤال قبل انتهاء الوقت'
+        : 'اختر حرفًا غير مملوك من اللوحة'}</span></p>`;
+  // اللوحة السداسية: dir=ltr حتى يطابق التخطيط إحداثيات (r,c)
+  // والجيران، وكل صف ينزاح نصف خلية يمينًا (x = c + r/2).
+  const qCell = st.question ? st.question.cell : -1;
+  html += '<div class="huroofboard" dir="ltr">' + st.board.map((letter, i) => {
+    const r = Math.floor(i / 5), c = i % 5;
+    const owner = st.owner[i];
+    const canPick = st.status === 'playing' && st.phase === 'pick'
+      && myTurn && owner === 0;
+    return `<button class="hexcell${owner ? ' team' + owner : ''}${
+        i === qCell ? ' asking' : ''}" data-gmove="huroofpick"
+      data-v="${i}" ${canPick ? '' : 'disabled'}
+      style="left:calc((${c} + ${r} * 0.5) * (var(--hexw) + 4px));
+             top:calc(${r} * (var(--hexh) * 0.75 + 3px))"
+      aria-label="حرف ${esc(letter)}">${esc(letter)}</button>`;
+  }).join('') + '</div>'
+    + `<p class="center muted">🟢 الأخضر: من الأعلى إلى الأسفل •
+       🔴 الأحمر: من اليمين إلى اليسار • أنت في الفريق
+       ${teamName(myTeam)}</p>`;
+  if (st.lastResult && st.phase === 'pick') {
+    const lr = st.lastResult;
+    html += `<div class="card center">${lr.correct ? '✅' : '❌'}
+      ${lr.timeout ? 'انتهى الوقت' : lr.judged ? 'حكم المضيف'
+        : lr.correct ? 'إجابة صحيحة' : 'إجابة خاطئة'}
+      على حرف «${esc(lr.letter)}» — الإجابة الصحيحة:
+      <b>${esc(lr.choices[lr.correctIndex] || '')}</b></div>`;
+  }
+  if (st.phase === 'question' && st.question) {
+    const q = st.question;
+    const secs = Math.max(0,
+      Math.ceil((q.deadlineTs - Date.now()) / 1000));
+    html += `<div class="card"><p class="center">حرف
+        <b style="font-size:26px">«${esc(q.letter)}»</b>
+        • ⏱ ${secs} ثانية</p>
+      <b style="font-size:20px">${esc(q.text)}</b></div>`
+      + q.choices.map((choice, i) =>
+        `<button class="btn alt quizopt" data-gmove="huroofanswer"
+          data-v="${i}" ${myTurn ? '' : 'disabled'}>${esc(choice)}</button>`
+        ).join('')
+      + (myTurn
+        ? '<p class="note center">أي لاعب من فريقك يستطيع الإجابة — أول إجابة تصل تُحتسب.</p>'
+        : `<p class="center muted">بانتظار إجابة الفريق ${teamName(st.turnTeam)}…</p>`);
+    if (game.host === me)
+      html += `<div class="card center"><b>⚖️ حكم المضيف</b>
+        <div class="muted">تجاوز الإجابة إن أجابوا صوتًا أو اختلفتم:</div>
+        <div class="bigbtns">
+          <button class="btn green" data-gmove="huroofjudge" data-v="1">
+            ✓ صحيحة</button>
+          <button class="btn danger" data-gmove="huroofjudge" data-v="0">
+            ✗ خاطئة</button></div></div>`;
+  }
+  return html;
+}
 function cardLabel(card) {
   return G.CARD_VALUE_LABELS[card.value] || card.value;
 }
@@ -5538,6 +5679,12 @@ document.addEventListener('click', e => {
     case 'roll': diceRoll(game); break;
     case 'letter': doGameMove(game, { letter: v }); break;
     case 'quiz': quizChoose(game, Number(v)); break;
+    case 'huroofpick':
+      doGameMove(game, { action:'pick', cell: Number(v) }); break;
+    case 'huroofanswer':
+      doGameMove(game, { action:'answer', choice: Number(v) }); break;
+    case 'huroofjudge':
+      doGameMove(game, { action:'judge', correct: v === '1' }); break;
     case 'card': {
       const card = (game.myHand || []).find(c => c.id === v);
       if (card && card.color === 'wild') {

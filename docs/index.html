@@ -223,6 +223,16 @@ html[data-theme=dark] .gamegrid button.win{background:#1b5e20}
 .okeytile.small{width:38px;height:54px;font-size:19px;cursor:default}
 .okeytable{display:flex;gap:16px;align-items:center;justify-content:center;flex-wrap:wrap;margin:12px 0}
 .okeypile{width:52px;height:74px;border-radius:9px;border:2px dashed var(--muted);background:var(--card);color:var(--text);font-size:15px;cursor:pointer;padding:4px}
+/* حروف: لوحة سداسية 5×5، أخضر أعلى/أسفل وأحمر يمين/يسار */
+.huroofboard{--hexw:clamp(36px,11vw,60px);--hexh:calc(var(--hexw)*1.1547);box-sizing:content-box;position:relative;width:calc(7*(var(--hexw) + 4px));height:calc(var(--hexh)*4 + 12px);max-width:calc(100% - 14px);margin:14px auto;border-top:7px solid #2e7d32;border-bottom:7px solid #2e7d32;border-right:7px solid #c62828;border-left:7px solid #c62828;border-radius:10px;background:var(--card)}
+.hexcell{position:absolute;width:var(--hexw);height:var(--hexh);clip-path:polygon(50% 0,100% 25%,100% 75%,50% 100%,0 75%,0 25%);border:0;background:var(--border);color:var(--text);font-size:clamp(19px,5.5vw,27px);font-weight:bold;cursor:pointer;padding:0}
+.hexcell:disabled{cursor:default;opacity:1}
+.hexcell:not(:disabled):hover,.hexcell:not(:disabled):focus-visible{background:var(--teal2);color:#fff}
+.hexcell.team1{background:#2e7d32;color:#fff}
+.hexcell.team2{background:#c62828;color:#fff}
+.hexcell.asking{background:#f9a825;color:#212121}
+.scoreboard .chip.huroofteam1{border:2px solid #2e7d32}
+.scoreboard .chip.huroofteam2{border:2px solid #c62828}
 details.rules{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:12px;margin:12px 0;line-height:2}
 details.rules summary{font-weight:bold;cursor:pointer;font-size:17px}
 </style>
