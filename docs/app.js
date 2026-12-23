@@ -769,4 +769,13 @@ if (!S.name) {
   };
 } else connectMqtt();
 applyTheme(); render();
+// ارتفاع المنطقة المرئية فعليًا (سفاري/PWA + لوحة المفاتيح) حتى لا يُقصّ شريط الكتابة أسفل الشاشة
+const setVvh = () => { const vv = window.visualViewport, st = document.documentElement.style;
+  st.setProperty('--vvh', (vv?.height || window.innerHeight) + 'px');
+  st.setProperty('--vvtop', (vv?.offsetTop || 0) + 'px'); };
+setVvh();
+window.visualViewport?.addEventListener('resize', setVvh);
+window.visualViewport?.addEventListener('scroll', setVvh);
+window.addEventListener('resize', setVvh);
+window.addEventListener('orientationchange', () => setTimeout(setVvh, 250));
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
