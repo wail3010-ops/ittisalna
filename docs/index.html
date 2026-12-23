@@ -377,6 +377,120 @@ html[data-theme=dark] .gamekindcard .kindrec{color:hsl(var(--hue,174) 85% 75%)}
 .kindsolo{margin-top:9px;margin-inline-start:8px;font-weight:700}
 .game-countdown{display:inline-block;min-width:10ch;text-align:center;font-variant-numeric:tabular-nums;font-weight:700}
 .game-countdown.urgent{color:#e65100}
+/* أوكي بالعرض: طاولة بملء الشاشة، أيقونات فقط، حركة بلاطات */
+#gameMenuBtn,#gameFullscreenBtn{display:none}
+#gameView.okey-mode{background:#0b3d24}
+#gameView.okey-mode .chathead{position:absolute;top:calc(6px + env(safe-area-inset-top));inset-inline:8px;z-index:6;
+background:transparent;border:0;padding:0;pointer-events:none;flex-wrap:nowrap}
+#gameView.okey-mode .chathead .btn{pointer-events:auto;width:48px;height:48px;min-height:48px;padding:0;border-radius:14px;
+font-size:25px;line-height:1;background:rgba(20,60,35,.82);color:#fff;border:2px solid rgba(255,255,255,.55);
+box-shadow:0 4px 14px rgba(0,0,0,.4)}
+#gameView.okey-mode .who,#gameView.okey-mode #gameRulesBtn,
+#gameView.okey-mode #gameSoundBtn,#gameView.okey-mode #gameQuitBtn{display:none}
+#gameView.okey-mode #gameMenuBtn,#gameView.okey-mode #gameFullscreenBtn{display:block}
+#gameView.okey-mode #gameBackBtn{margin-inline-end:auto}
+#gameView.okey-mode #gameBody{max-width:none;padding:0;overflow:hidden}
+#gameView.okey-mode .okeyfelt{--tilew:clamp(36px,6.2vw,54px);height:100dvh;height:var(--vvh);margin:0;border-width:6px;
+border-radius:0;display:flex;flex-direction:column;position:relative;overflow:hidden;
+padding:calc(58px + env(safe-area-inset-top)) calc(8px + env(safe-area-inset-right))
+calc(8px + env(safe-area-inset-bottom)) calc(8px + env(safe-area-inset-left))}
+#gameView.okey-mode .okeyarena{flex:1;min-height:0;grid-template-columns:minmax(76px,1fr) auto minmax(76px,1fr)}
+#gameView.okey-mode .okeytile{width:var(--tilew);height:calc(var(--tilew)*1.43);
+font-size:calc(var(--tilew)*.52);transition:transform .18s ease,box-shadow .18s ease}
+#gameView.okey-mode .okeytile.small{width:calc(var(--tilew)*.8);height:calc(var(--tilew)*1.15);
+font-size:calc(var(--tilew)*.42)}
+#gameView.okey-mode .okeypileback{width:var(--tilew);height:calc(var(--tilew)*1.43);
+font-size:calc(var(--tilew)*.48)}
+#gameView.okey-mode .okeyplate{max-width:24vw;padding:4px 9px}
+#gameView.okey-mode .okeyrack{margin:6px 0 0;padding:10px 8px 8px}
+#gameView.okey-mode .okeygrouped{flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;gap:12px;
+scrollbar-width:none;-webkit-overflow-scrolling:touch}
+#gameView.okey-mode .okeygrouped::-webkit-scrollbar{display:none}
+.okeycenter{position:relative}
+.okeyfacechip{display:inline-block;margin-top:4px;padding:1px 9px;border-radius:999px;
+background:rgba(0,0,0,.38);border:1px solid #ffd600;color:#fff59d;font-weight:900;font-size:15px}
+.okeydrawarrow{position:absolute;top:-34px;left:50%;font-size:30px;z-index:3;
+filter:drop-shadow(0 3px 3px rgba(0,0,0,.55));animation:okeybounce-down .75s ease-in-out infinite}
+.seatdiscard{position:relative}
+.seatdiscard.takeable{animation:okeybounce-down .75s ease-in-out infinite}
+.seatdiscard.takeable::after{content:"👇";position:absolute;top:-30px;left:50%;transform:translateX(-50%);
+font-size:24px;filter:drop-shadow(0 3px 3px rgba(0,0,0,.55))}
+.okeyturnarrow.arrow-top{animation:okeybounce-up .75s ease-in-out infinite}
+.okeyturnarrow.arrow-bottom{animation:okeybounce-down .75s ease-in-out infinite}
+.okeyturnarrow.arrow-left{animation:okeybounce-left .75s ease-in-out infinite}
+.okeyturnarrow.arrow-right{animation:okeybounce-right .75s ease-in-out infinite}
+@keyframes okeybounce-down{0%,100%{transform:translate(-50%,0)}50%{transform:translate(-50%,9px)}}
+@keyframes okeybounce-up{0%,100%{transform:translateY(0)}50%{transform:translateY(-9px)}}
+@keyframes okeybounce-left{0%,100%{transform:translateX(0)}50%{transform:translateX(-9px)}}
+@keyframes okeybounce-right{0%,100%{transform:translateX(0)}50%{transform:translateX(9px)}}
+.okeybadge{animation:okeybadge-bounce .75s ease-in-out infinite}
+@keyframes okeybadge-bounce{0%,100%{transform:translateY(0)}50%{transform:translateY(-6px)}}
+.okeyactions{position:absolute;inset-inline-end:calc(10px + env(safe-area-inset-right));
+bottom:calc(112px + env(safe-area-inset-bottom));z-index:5;display:flex;gap:8px}
+.okeyactions button,.okeymenu button{width:54px;height:54px;min-height:54px;padding:0;border-radius:16px;
+font-size:27px;line-height:1;cursor:pointer;color:#fff;background:rgba(20,60,35,.88);
+border:2px solid rgba(255,255,255,.6);box-shadow:0 5px 16px rgba(0,0,0,.45)}
+.okeyactions button:active,.okeymenu button:active{transform:scale(.94)}
+.okeyactions .okeyfinishready{background:linear-gradient(145deg,#ffb300,#e65100);border-color:#fff59d}
+.okeymenu{position:absolute;top:calc(62px + env(safe-area-inset-top));
+inset-inline-end:calc(8px + env(safe-area-inset-right));z-index:7;display:grid;
+grid-template-columns:repeat(2,54px);gap:8px;padding:10px;border-radius:20px;
+background:rgba(8,38,22,.92);border:2px solid rgba(255,255,255,.45);
+box-shadow:0 12px 30px rgba(0,0,0,.5);animation:okeymenu-in .18s ease-out}
+@keyframes okeymenu-in{from{opacity:0;transform:translateY(-8px) scale(.96)}to{opacity:1;transform:none}}
+.okeyrotatehint{position:absolute;top:calc(62px + env(safe-area-inset-top));left:50%;
+transform:translateX(-50%);z-index:5;width:58px;height:58px;min-height:58px;padding:0;
+border-radius:50%;font-size:27px;cursor:pointer;color:#fff;background:rgba(20,60,35,.88);
+border:2px solid #76ff03;box-shadow:0 0 18px rgba(118,255,3,.7);
+animation:okeyrotate-pulse 1s ease-in-out infinite}
+@keyframes okeyrotate-pulse{0%,100%{transform:translateX(-50%) scale(1)}50%{transform:translateX(-50%) scale(1.1)}}
+@media (orientation:landscape){.okeyrotatehint{display:none}
+#gameView.okey-mode .okeyfelt{--tilew:min(5.9vw,11.5vh);
+padding-top:calc(50px + env(safe-area-inset-top))}
+#gameView.okey-mode .okeyactions{bottom:calc(96px + env(safe-area-inset-bottom))}}
+@media (orientation:portrait){#gameView.okey-mode .okeygrouped{flex-wrap:wrap;overflow:visible}
+#gameView.okey-mode .okeyactions{bottom:calc(164px + env(safe-area-inset-bottom))}}
+.okeyfly{position:fixed;z-index:80;pointer-events:none;margin:0;
+filter:drop-shadow(0 12px 14px rgba(0,0,0,.5))}
+.okeytile.okeydeal{animation:okeydeal .45s cubic-bezier(.2,1.4,.4,1) both}
+@keyframes okeydeal{from{opacity:0;transform:translateY(-34px) rotate(-5deg) scale(.8)}
+to{opacity:1;transform:none}}
+.okeywinbanner.okeywinpop{position:absolute;left:50%;top:42%;z-index:6;margin:0;
+transform:translate(-50%,-50%);display:flex;align-items:center;gap:10px;
+font-size:34px;padding:10px 16px;animation:okeywinpop .55s cubic-bezier(.2,1.6,.4,1) both}
+.okeywinbanner.okeywinpop .btn{font-size:26px;padding:8px 14px;border-radius:14px}
+.okeywinbanner.okeywinpop b{font-size:clamp(20px,4.5vw,30px);white-space:nowrap}
+.okeywinarrow{font-size:34px;animation:okeywinarrow-bounce .65s ease-in-out infinite}
+@keyframes okeywinarrow-bounce{0%,100%{transform:translateY(0)}50%{transform:translateY(9px)}}
+.okeyfinishglow{outline:4px solid #ffd600!important;
+box-shadow:0 0 24px #ffd600,0 0 44px rgba(255,214,0,.75)!important;
+animation:okeyfinish-glow .8s ease-in-out infinite}
+@keyframes okeyfinish-glow{0%,100%{filter:brightness(1);transform:scale(1)}
+50%{filter:brightness(1.3);transform:scale(1.12)}}
+@keyframes okeywinpop{from{opacity:0;transform:translate(-50%,-50%) scale(.55)}
+to{opacity:1;transform:translate(-50%,-50%) scale(1)}}
+.okeycelebrate{position:absolute;inset:0;z-index:5;pointer-events:none;overflow:hidden}
+.okeycelebrate .trophy{position:absolute;left:50%;top:16%;font-size:clamp(64px,14vw,110px);
+transform:translateX(-50%);filter:drop-shadow(0 10px 16px rgba(0,0,0,.5));
+animation:okeytrophy 1s ease-in-out infinite}
+@keyframes okeytrophy{0%,100%{transform:translateX(-50%) translateY(0) rotate(-4deg)}
+50%{transform:translateX(-50%) translateY(-16px) rotate(4deg)}}
+.okeyconfetti{position:absolute;top:-24px;width:10px;height:18px;border-radius:3px;opacity:0;
+animation:okeyconfetti-fall 2.6s ease-in forwards}
+@keyframes okeyconfetti-fall{0%{opacity:0;transform:translateY(0) rotate(0)}
+8%{opacity:1}100%{opacity:0;transform:translateY(105dvh) rotate(720deg)}}
+.okeyfinishpanel{position:absolute;left:50%;bottom:calc(104px + env(safe-area-inset-bottom));
+transform:translateX(-50%);z-index:6;max-width:min(94vw,760px);padding:10px 14px;
+border-radius:20px;background:rgba(8,38,22,.9);border:2px solid rgba(255,255,255,.5);
+box-shadow:0 12px 30px rgba(0,0,0,.5);text-align:center}
+.okeyfinishpanel .finishrow{display:flex;gap:12px;justify-content:center;flex-wrap:wrap}
+.okeyfinishpanel .finishgroup{display:flex;gap:4px}
+.okeyfinishpanel .btn{font-size:27px;padding:8px 18px;border-radius:15px;margin-top:8px}
+@media (prefers-reduced-motion:reduce){
+.okeyturnarrow,.okeydrawarrow,.seatdiscard.takeable,.okeybadge,.okeyrotatehint,
+.okeymenu,.okeytile.okeydeal,.okeywinbanner.okeywinpop,.okeywinarrow,
+.okeyfinishglow,.okeycelebrate .trophy,.okeyconfetti{animation:none}
+.okeyconfetti{display:none}}
 </style>
 </head>
 <body>
@@ -447,6 +561,8 @@ html[data-theme=dark] .gamekindcard .kindrec{color:hsl(var(--hue,174) 85% 75%)}
     <button class="btn alt" id="gameBackBtn">رجوع</button>
     <div class="who"><b id="gameTitle">🎮 لعبة</b><div class="muted" id="gameSub"></div></div>
     <button class="btn" id="gameRulesBtn">؟ طريقة اللعب</button>
+    <button class="btn alt" id="gameFullscreenBtn" hidden aria-label="ملء الشاشة بالعرض" title="ملء الشاشة بالعرض">⛶</button>
+    <button class="btn alt" id="gameMenuBtn" hidden aria-label="قائمة الأوكي" title="القائمة">☰</button>
     <button class="btn alt" id="gameSoundBtn" aria-label="كتم أصوات الألعاب" title="أصوات الألعاب">🔊</button>
     <button class="btn danger" id="gameQuitBtn">إنهاء اللعبة</button>
   </div>
