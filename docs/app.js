@@ -14,10 +14,13 @@ const LS = 'ittisalna-web-v1';
 let S = JSON.parse(localStorage.getItem(LS) || 'null') || {
   name:'', code:'', contacts:[], history:[], chats:{}, addRequests:[],
   handledAdds:{}, presenceCache:{}, theme:'system', showPresence:true,
-  outgoingAdds:[], drafts:{}
+  outgoingAdds:[], drafts:{}, ntfyTopic:''
 };
 const save = () => localStorage.setItem(LS, JSON.stringify(S));
 if (!S.code) { S.code = P.generateCode(); save(); }
+// موضوع ntfy السري لإشعارات آيفون عند إغلاق التطبيق (يُشارك مع الجهات
+// فقط داخل الحضور المشفر؛ انظر بطاقة الإشعارات في قسم الجهات)
+if (!P.isValidNtfyTopic(S.ntfyTopic)) { S.ntfyTopic = P.generateNtfyTopic(); save(); }
 const myCode = () => P.normalizeCode(S.code);
 const contactName = code => (S.contacts.find(c => c.code === P.normalizeCode(code)) || {}).name || 'متصل جديد';
 function upsertContact(name, code) {
@@ -100,8 +103,10 @@ async function connectMqtt() {
     }
   });
   mqtt = client;
-  // وصية الحضور: غير متصل بلا وقت (ts=0) كما أندرويد
-  const willMsg = { type:'presence', online:false, hidden:!S.showPresence, ts:0,
+  // وصية الحضور: غير متصل بلا وقت (ts=0) كما أندرويد، لكنها تحمل
+  // موضوع ntfy حتى يعرفه المتصلون بنا ونحن مغلقون فيدفعوا إشعارًا.
+  const willMsg = { ...P.presenceMessage({ online:false, hidden:!S.showPresence,
+      ts:0, ntfyTopic:S.ntfyTopic }),
     from:myCode(), fromName:S.name || '', callId:'' };
   mqtt.setWill(await P.presenceTopicFor(myCode()), await P.encryptMessage(myCode(), willMsg), true);
   mqtt.connectAndSubscribe(topics);
@@ -137,6 +142,7 @@ async function handleMqttMessage(topic, payload, retained) {
 async function sendAddRequest(code) {
   code = P.normalizeCode(code);
   const ok = await sendEncrypted(code, { type:'add_request' }, await P.addTopicFor(code, myCode()), true);
+  if (ok) maybeNtfyPush(code, 'add');
   if (!ok && !S.outgoingAdds.includes(code)) { S.outgoingAdds.push(code); save(); }
 }
 async function clearAddRequest(code) { clearRetained(await P.addTopicFor(myCode(), code)); }
@@ -148,7 +154,7 @@ function handleAddRequest(from, fromName, ts) {
   }
   if (!S.addRequests.some(r => r.code === from)) {
     S.addRequests.push({ name: fromName, code: from, ts }); save();
-    notify('طلب إضافة', `أضافك ${fromName}`);
+    notify('طلب إضافة', `أضافك ${fromName}`, { tag:'add-' + from, peer:from, kind:'add' });
   }
   render();
 }
@@ -159,8 +165,8 @@ const effectivelyOnline = () => document.visibilityState === 'visible' || call.s
 async function publishPresence() {
   if (!mqtt || !connected) return;
   const online = effectivelyOnline();
-  const msg = { type:'presence', online, hidden:!S.showPresence,
-    ts: S.showPresence ? Date.now() : 0 };
+  const msg = P.presenceMessage({ online, hidden:!S.showPresence,
+    ts: S.showPresence ? Date.now() : 0, ntfyTopic:S.ntfyTopic });
   await sendEncrypted(myCode(), msg, await P.presenceTopicFor(myCode()), true);
   clearInterval(heartbeat);
   if (online) heartbeat = setInterval(publishPresence, 5000); // نبضة 5ث في الواجهة فقط
@@ -179,15 +185,29 @@ function handlePresence(code, msg, retained) {
   const r = presence[code] || (presence[code] = { typingKind:'', typingUntil:0 });
   r.known = true; r.online = !!msg.online; r.hidden = !!msg.hidden;
   r.ts = Math.min(msg.ts || 0, now + 120000); r.receivedAt = now; r.retained = !!retained;
+  // موضوع ntfy الطرف (لدفع إشعار آيفونه وهو مغلق)؛ غيابه في رسالة
+  // نسخة قديمة لا يمسح ما عرفناه من قبل.
+  if (P.isValidNtfyTopic(msg.ntfyTopic)) r.ntfyTopic = msg.ntfyTopic;
   if (r.online) r.lastSeen = Math.max(r.lastSeen || 0, r.ts || now);
   else if (r.ts > 0) r.lastSeen = r.ts;
-  S.presenceCache[code] = { online:r.online, hidden:r.hidden, ts:r.ts, lastSeen:r.lastSeen || 0 };
+  S.presenceCache[code] = { online:r.online, hidden:r.hidden, ts:r.ts,
+    lastSeen:r.lastSeen || 0, ntfyTopic:r.ntfyTopic || '' };
   save(); renderPresence();
 }
 function isOnline(code) {
   const r = presence[P.normalizeCode(code)]; if (!r || !r.online || r.hidden) return false;
   const now = Date.now(), fresh = r.retained ? r.ts : Math.max(r.ts, r.receivedAt);
   return fresh > 0 && now - fresh <= 12000; // عتبة 12ث => يختفي خلال 15ث
+}
+// في واجهة التطبيق الآن فعلًا (بصرف النظر عن إخفاء حالته عنا):
+// إن كان كذلك فلا حاجة لدفع ntfy، المكالمة/الرسالة تصله مباشرة.
+function isForegroundOnline(code) {
+  const r = presence[P.normalizeCode(code)]; if (!r || !r.online) return false;
+  const now = Date.now();
+  // ts=0 عند إخفاء الحالة: نعتمد وقت وصول نبضة الحضور الحية نفسها
+  // (لا المحفوظة retained، فقد تكون قديمة ووصلتنا للتو عند الاشتراك).
+  const fresh = r.retained ? r.ts : Math.max(r.ts, r.receivedAt || 0);
+  return fresh > 0 && now - fresh <= 12000;
 }
 function presenceLabel(code) {
   const r = presence[P.normalizeCode(code)];
@@ -218,6 +238,28 @@ function sendTyping(to, kind) {
 }
 function sendTypingStop(to) { if (S.showPresence) sendInbox(to, { type:'typing', kind:'' }); }
 setInterval(renderPresence, 3000); // انقلاب متصل->آخر ظهور دون رسالة جديدة
+
+// ---------- إشعارات ntfy (آيفون مغلق/مقفل) ----------
+// إن لم يكن الطرف في واجهة التطبيق، ادفع إشعارًا عامًا (بلا اسم/محتوى)
+// إلى موضوعه السري فينبّهه تطبيق ntfy ليفتح «اتصالنا». ntfy يسمح
+// بـCORS من المتصفح، فلا خادم وسيط ولا تكلفة.
+const ntfyLastPush = {}; // peer:kind -> وقت آخر دفع (منع إزعاج متكرر)
+async function publishNtfy(topic, kind) {
+  const req = P.ntfyRequest(topic, kind);
+  if (!req) return false;
+  try { const r = await fetch(req.url, req.init); return r.ok; }
+  catch (_) { return false; }
+}
+function maybeNtfyPush(peer, kind) {
+  peer = P.normalizeCode(peer);
+  const topic = (presence[peer] || {}).ntfyTopic;
+  if (!P.shouldNtfyPush(topic, isForegroundOnline(peer))) return;
+  const key = peer + ':' + kind, now = Date.now();
+  const gap = kind === 'call' ? 20000 : 60000; // رسائل متتابعة = إشعار واحد بالدقيقة
+  if (now - (ntfyLastPush[key] || 0) < gap) return;
+  ntfyLastPush[key] = now;
+  publishNtfy(topic, kind); // بلا انتظار: لا نعطّل المكالمة/الإرسال
+}
 
 // ---------- الدردشة ----------
 const chatOf = code => S.chats[P.normalizeCode(code)] || (S.chats[P.normalizeCode(code)] = []);
@@ -281,19 +323,20 @@ function flushOutbox() {
 function sendContactCard(peer, cardName, cardCode) {
   const m = { id:newMsgId(), peer:P.normalizeCode(peer), mine:true, kind:'contact',
     cardName, cardCode:P.normalizeCode(cardCode), time:Date.now(), status:'pending' };
-  chatOf(peer).push(m); save(); publishChatMessage(m); renderChat(); renderChatList();
+  chatOf(peer).push(m); save(); publishChatMessage(m); maybeNtfyPush(peer, 'message');
+  renderChat(); renderChatList();
   return m;
 }
 function sendText(peer, body) {
   const m = { id:newMsgId(), peer:P.normalizeCode(peer), mine:true, kind:'text', body,
     time:Date.now(), status:'pending' };
-  chatOf(peer).push(m); save(); publishChatMessage(m); renderChat();
+  chatOf(peer).push(m); save(); publishChatMessage(m); maybeNtfyPush(peer, 'message'); renderChat();
 }
 async function sendVoice(peer, blob, duration) {
   const m = { id:newMsgId(), peer:P.normalizeCode(peer), mine:true, kind:'voice', duration,
     time:Date.now(), status:'pending', progress:0 };
   await voicePut(m.id, blob);
-  chatOf(peer).push(m); save(); publishChatMessage(m); renderChat();
+  chatOf(peer).push(m); save(); publishChatMessage(m); maybeNtfyPush(peer, 'message'); renderChat();
 }
 async function ackChat(from, msgId) { sendInbox(from, { type:'chat_ack', msgId }); }
 async function handleChat(msg, from, fromName) {
@@ -321,7 +364,7 @@ async function handleChat(msg, from, fromName) {
         cardName: msg.cardName || 'جهة اتصال', cardCode:P.normalizeCode(msg.cardCode),
         time:msg.ts, read: ui.chatPeer === from });
       list.sort((a,b) => a.time - b.time); save();
-      if (ui.chatPeer !== from) notify(fromName, '👤 بطاقة جهة: ' + (msg.cardName || ''));
+      if (ui.chatPeer !== from) notify(fromName, '👤 بطاقة جهة: ' + (msg.cardName || ''), { tag:'chat-' + from, peer:from, kind:'message' });
       renderChat(); renderTabs(); renderChatList();
     }
     if (id) { ackChat(from, id); clearRetained(await P.chatTopicFor(myCode(), from, id)); }
@@ -343,7 +386,7 @@ async function handleChat(msg, from, fromName) {
     list.push({ id:msg.msgId, peer:from, mine:false, kind:'text', body:msg.body,
       time:msg.ts, read: ui.chatPeer === from });
     list.sort((a,b) => a.time - b.time); save();
-    if (ui.chatPeer !== from) notify(fromName, msg.body);
+    if (ui.chatPeer !== from) notify(fromName, msg.body, { tag:'chat-' + from, peer:from, kind:'message' });
     renderChat(); renderTabs(); renderChatList();
   }
   ackChat(from, msg.msgId);
@@ -364,7 +407,7 @@ async function tryCompleteVoice(msgId) {
   delete pendingChunks[msgId];
   ackChat(p.from, msgId);
   clearRetained(await P.chatTopicFor(myCode(), p.from, msgId));
-  if (ui.chatPeer !== p.from) notify(contactName(p.from), '🎤 رسالة صوتية');
+  if (ui.chatPeer !== p.from) notify(contactName(p.from), '🎤 رسالة صوتية', { tag:'chat-' + p.from, peer:p.from, kind:'message' });
   if (ui.chatPeer === p.from) sendReadReceipt(p.from);
   renderChat(); renderTabs(); renderChatList();
 }
@@ -738,6 +781,7 @@ async function startCall(code, name) {
     const sent = await sendInbox(call.peer,
       { type:'offer', callId:call.callId, sdp:P.mungeSdp(call.pc.localDescription.sdp) });
     if (!sent) { endCallLocal('تعذّر إرسال طلب الاتصال، تحقق من الإنترنت'); return; }
+    maybeNtfyPush(call.peer, 'call'); // إن كان آيفونه مغلقًا ينبّهه ntfy ليفتح ويرد
     armCallTimeout(45000);
     // إن لم يصل تأكيد رنين خلال 8 ثوانٍ فالعرض لم يصل على الأرجح
     // (التطبيق مغلق/لا إنترنت عنده، أو نسخته قديمة لا ترسل التأكيد).
@@ -780,13 +824,13 @@ function onOffer(msg, from, fromName) {
     waiting = { peer:from, peerName:fromName, callId:cid, sdp:msg.sdp,
       expiresAt:Date.now() + P.WAITING_TIMEOUT_MS, timer:null };
     waiting.timer = setTimeout(() => expireWaiting(cid), P.WAITING_TIMEOUT_MS);
-    notify('مكالمة واردة أثناء مكالمة', fromName);
+    notify('مكالمة واردة أثناء مكالمة', fromName, { tag:'call-' + cid, peer:from, kind:'call' });
     startWaitingBeep(); renderCall(); sendRingingAck(from, cid); return;
   }
   call.peer = from; call.peerName = fromName; call.callId = cid; call.outgoing = false;
   call.pendingOffer = msg.sdp; call.pendingIce = []; call.remoteSet = false; adoptEarlyIce();
   setCallState('ringing', '📞 مكالمة واردة من ' + fromName);
-  notify('مكالمة واردة', fromName); startRingtone();
+  notify('مكالمة واردة', fromName, { tag:'call-' + cid, peer:from, kind:'call' }); startRingtone();
   sendRingingAck(from, cid);
   armCallTimeout(45000);
 }
@@ -839,7 +883,7 @@ function promoteWaiting() {
   call.pendingOffer = w.sdp; call.pendingIce = []; call.remoteSet = false; adoptEarlyIce();
   ui.callMessage = '';
   setCallState('ringing', '📞 مكالمة واردة من ' + w.peerName);
-  notify('مكالمة واردة', w.peerName); startRingtone();
+  notify('مكالمة واردة', w.peerName, { tag:'call-' + w.callId, peer:w.peer, kind:'call' }); startRingtone();
   sendRingingAck(w.peer, w.callId); // صارت رنينًا عاديًا الآن
   armCallTimeout(Math.max(1000, w.expiresAt - Date.now()));
 }
@@ -1023,9 +1067,25 @@ function startWaitingBeep() {
   navigator.vibrate?.([80]);
 }
 function stopWaitingBeep() { if (waitingBeep) { clearInterval(waitingBeep); waitingBeep = null; } }
-function notify(title, body) {
-  if ('Notification' in window && Notification.permission === 'granted' && document.visibilityState !== 'visible')
-    new Notification(title, { body });
+// إشعار نظام عند الخلفية/إخفاء الصفحة (آيفون: iOS 16.4+ والتطبيق
+// مثبّت على الشاشة الرئيسية وإذن ممنوح). عبر Service Worker حتى يعمل
+// الضغط عليه فيفتح التطبيق/المحادثة، وtag يمنع تكدّس المكرر.
+let swReg = null;
+function notify(title, body, opts = {}) {
+  if (document.visibilityState === 'visible') return;
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  const data = { peer: opts.peer || '', kind: opts.kind || '' };
+  const options = { body, tag: opts.tag || 'ittisalna', renotify: true,
+    icon:'icon-192.png', badge:'icon-192.png', data, dir:'rtl', lang:'ar' };
+  if (swReg && swReg.showNotification) {
+    swReg.showNotification(title, options).catch(() => {
+      try { new Notification(title, options); } catch (_) {} });
+  } else {
+    try {
+      const n = new Notification(title, options);
+      n.onclick = () => { window.focus(); if (data.peer) openChat(data.peer); n.close(); };
+    } catch (_) {}
+  }
 }
 
 // ---------- الواجهة ----------
@@ -1102,6 +1162,60 @@ function myQrSvg() {
   }
   return qrCache.svg;
 }
+// بطاقة الإشعارات: إذن إشعارات المتصفح + إعداد ntfy لآيفون مغلق
+function notificationsCardHtml() {
+  const perm = 'Notification' in window ? Notification.permission : 'unsupported';
+  const permBtn = perm === 'granted'
+    ? '<button class="btn small alt" disabled>🔔 الإشعارات مفعّلة ✓</button>'
+    : perm === 'denied'
+      ? '<div class="muted">🔕 الإشعارات محظورة من المتصفح؛ فعّلها من إعدادات الموقع/التطبيق ثم أعد الفتح.</div>'
+      : perm === 'unsupported'
+        ? '<div class="muted">إشعارات المتصفح غير متاحة هنا (على آيفون تحتاج iOS 16.4+ وتثبيت «اتصالنا» على الشاشة الرئيسية).</div>'
+        : '<button class="btn small" id="enableNotify">🔔 تفعيل الإشعارات</button>';
+  const topic = S.ntfyTopic, url = P.ntfyTopicUrl(topic);
+  return `<div class="card">
+    <div><b>🔔 إشعارات الآيفون عند إغلاق التطبيق</b></div>
+    <div style="margin:8px 0">${permBtn}</div>
+    <div class="note">حتى يصلك تنبيه بالمكالمة/الرسالة و«اتصالنا» مغلق أو الشاشة مقفلة:
+    <br>1) ثبّت تطبيق <b>ntfy</b> المجاني من App Store واسمح له بالإشعارات.
+    <br>2) افتحه واضغط <b>+</b> واشترك في هذا الموضوع الخاص بك (انسخه كما هو):</div>
+    <div class="muted" dir="ltr" style="word-break:break-all;font-weight:bold">${esc(topic)}</div>
+    <button class="btn small" id="copyNtfy">📋 نسخ الموضوع</button>
+    <a class="btn small alt" href="${url}" target="_blank" rel="noopener"
+      style="text-decoration:none;display:inline-block">فتح الموضوع في ntfy</a>
+    <button class="btn small" id="testNtfy">إرسال إشعار تجريبي</button>
+    <button class="btn small alt" id="rotateNtfy">تغيير الموضوع</button>
+    <div class="note">الموضوع سرّي بمثابة كلمة سر: لا تنشره. جهاتك تعرفه تلقائيًا
+    من داخل التطبيق، والإشعار عام بلا اسم المتصل ولا نص الرسالة؛ افتح «اتصالنا» للرد.
+    إن غيّرت الموضوع حدّث اشتراكك في ntfy بالجديد.</div></div>`;
+}
+function wireNotificationsCard() {
+  const en = $('#enableNotify');
+  if (en) en.onclick = async () => {
+    try { await Notification.requestPermission(); } catch (_) {}
+    renderContacts();
+  };
+  const cp = $('#copyNtfy');
+  if (cp) cp.onclick = async () => {
+    await navigator.clipboard?.writeText(S.ntfyTopic);
+    alert('نُسخ الموضوع. الصقه في تطبيق ntfy عند الاشتراك.');
+  };
+  const te = $('#testNtfy');
+  if (te) te.onclick = async () => {
+    te.disabled = true;
+    const ok = await publishNtfy(S.ntfyTopic, 'test');
+    te.disabled = false;
+    alert(ok ? 'أُرسل الإشعار التجريبي. إن لم يصلك، تأكد أنك مشترك في الموضوع داخل ntfy وأن إشعاراته مفعّلة.'
+             : 'تعذّر الإرسال، تحقق من الإنترنت وحاول مجددًا.');
+  };
+  const ro = $('#rotateNtfy');
+  if (ro) ro.onclick = async () => {
+    if (!confirm('تغيير موضوع الإشعارات؟ ستحتاج الاشتراك في الموضوع الجديد داخل ntfy.')) return;
+    S.ntfyTopic = P.generateNtfyTopic(); save();
+    publishPresence(); // يصل الموضوع الجديد لجهاتك عبر الحضور المشفر
+    renderContacts();
+  };
+}
 function renderContacts() {
   const el = $('#contactsList'); if (!el) return;
   el.innerHTML = `<div class="card center"><div class="muted">باركودك — يمسحه صديقك بكاميرا جواله فيُضاف إلى جهاته</div>
@@ -1115,6 +1229,7 @@ function renderContacts() {
     <div class="muted">اسمك: <b>${esc(S.name)}</b> <button class="btn small alt" id="editName">تعديل</button></div>
     <div><button class="btn small alt" id="themePick">المظهر: ${{light:'☀️ فاتح',dark:'🌙 داكن',system:'📱 حسب النظام'}[S.theme]}</button>
     <button class="btn small alt" id="presenceToggle">👁 إظهار حالتي: ${S.showPresence ? 'مفعّل' : 'مخفي'}</button></div></div>`
+    + notificationsCardHtml()
     + S.contacts.map(c => `<div class="card"><div class="row"><b>${esc(c.name)}</b>${rowButtons(c.code, c.name)}</div>
       <div class="muted" dir="ltr">${P.formatCode(c.code)}</div>
       <div class="muted presence">${esc(presenceLabel(c.code))}</div>
@@ -1134,6 +1249,7 @@ function renderContacts() {
   $('#presenceToggle').onclick = async () => { S.showPresence = !S.showPresence; save();
     if (mqtt) { await publishPresence(); mqtt.close(); connected = false; setTimeout(connectMqtt, 300); }
     renderContacts(); };
+  wireNotificationsCard();
 }
 function contactCardHtml(m) {
   const code = P.normalizeCode(m.cardCode);
@@ -1410,7 +1526,7 @@ if (!S.name) {
   $('#setupBtn').onclick = () => {
     const n = $('#setupName').value.trim(); if (!n) return;
     S.name = n; save(); $('#setup').hidden = true; render(); connectMqtt();
-    Notification?.requestPermission?.();
+    // إذن الإشعارات من زر «🔔 تفعيل الإشعارات» في الجهات (لا مفاجأة هنا)
     processPendingAdd(); // رابط باركود فُتح قبل الإعداد
   };
 } else connectMqtt();
@@ -1425,4 +1541,23 @@ window.visualViewport?.addEventListener('resize', setVvh);
 window.visualViewport?.addEventListener('scroll', setVvh);
 window.addEventListener('resize', setVvh);
 window.addEventListener('orientationchange', () => setTimeout(setVvh, 250));
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('sw.js')
+    .then(reg => { swReg = reg; }).catch(()=>{});
+  // ضغط إشعار النظام: Service Worker يركّز النافذة ويرسل هنا لفتح المحادثة
+  navigator.serviceWorker.addEventListener('message', e => {
+    const d = e.data || {};
+    if (d.type === 'open-notification' && d.peer && S.name) openChat(d.peer);
+    else if (d.type === 'open-notification') render();
+  });
+}
+// فتح من إشعار/رابط #chat=<CODE>: افتح محادثة تلك الجهة مباشرة
+function processChatHash() {
+  const m = /^#chat=([A-Za-z0-9-]+)/.exec(location.hash || '');
+  if (!m || !S.name) return;
+  const code = P.normalizeCode(m[1]);
+  history.replaceState(null, '', location.pathname + location.search);
+  if (code && code !== myCode()) openChat(code);
+}
+window.addEventListener('hashchange', processChatHash);
+processChatHash();

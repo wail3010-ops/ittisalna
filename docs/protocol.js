@@ -316,3 +316,57 @@ export function isVideoSignal(msg) {
   return (msg.type === 'video_offer' || msg.type === 'video_answer')
     && typeof msg.sdp === 'string' && msg.sdp.includes('m=video');
 }
+
+// إشعارات آيفون عند إغلاق التطبيق عبر ntfy (خدمة دفع مجانية):
+// صفحة الويب لا تستطيع إيقاظ آيفون مقفل (لا CallKit/VoIP push)، لكن
+// تطبيق ntfy الرسمي يستقبل إشعارات Apple فينبّه المستخدم ليفتح
+// «اتصالنا» ويرد. لكل مستخدم موضوع سري عشوائي ittisalna-<32 hex>
+// يُشارك مع جهاته فقط داخل رسالة الحضور المشفرة retained (حقل
+// ntfyTopic إضافي تتجاهله النسخ القديمة)، فمن يعرف رمز الدعوة وحده
+// يقرأه. الموضوع بمثابة كلمة سر: من يعرفه يستطيع الإرسال إليه، لذا
+// جسم الإشعار عام تمامًا (لا اسم مرسل ولا محتوى رسالة).
+export const NTFY_BASE = 'https://ntfy.sh';
+export function generateNtfyTopic(bytes) {
+  const buf = bytes ? new Uint8Array(bytes) : new Uint8Array(16);
+  if (!bytes) globalThis.crypto.getRandomValues(buf);
+  return 'ittisalna-'
+    + [...buf.slice(0, 16)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+export function isValidNtfyTopic(topic) {
+  return typeof topic === 'string' && /^ittisalna-[0-9a-f]{32}$/.test(topic);
+}
+export function ntfyTopicUrl(topic) {
+  return isValidNtfyTopic(topic) ? NTFY_BASE + '/' + topic : null;
+}
+const NTFY_KINDS = {
+  call:    { body:'📞 مكالمة واردة في اتصالنا — افتح التطبيق للرد',
+             priority:'5', tags:'phone' },          // 5 = عاجل، يتجاوز بعض أوضاع التركيز إن سمح iOS
+  message: { body:'💬 رسالة جديدة في اتصالنا',
+             priority:'4', tags:'speech_balloon' }, // 4 = عالٍ
+  add:     { body:'👤 طلب إضافة جديد في اتصالنا',
+             priority:'4', tags:'bust_in_silhouette' },
+  test:    { body:'🔔 إشعار تجريبي من اتصالنا — الإشعارات تعمل',
+             priority:'4', tags:'bell' },
+};
+/** طلب POST جاهز لـfetch إلى موضوع الطرف، أو null لموضوع/نوع غير صالح. */
+export function ntfyRequest(topic, kind) {
+  const url = ntfyTopicUrl(topic), k = NTFY_KINDS[kind];
+  if (!url || !k) return null;
+  return { url, init:{ method:'POST',
+    headers:{ 'Title':'Ittisalna', 'Priority':k.priority, 'Tags':k.tags,
+      'Click':ADD_LINK_BASE },
+    body:k.body } };
+}
+/** ندفع عبر ntfy فقط إن عرفنا موضوع الطرف ولم يكن في واجهة التطبيق الآن. */
+export function shouldNtfyPush(topic, foregroundOnline) {
+  return isValidNtfyTopic(topic) && !foregroundOnline;
+}
+/**
+ * رسالة حضور مع موضوع ntfy (إن صالحًا). الحقل الإضافي آمن للخلف:
+ * أندرويد والويب القديم يقرآن online/hidden/ts فقط ويتجاهلان الباقي.
+ */
+export function presenceMessage({ online, hidden, ts, ntfyTopic }) {
+  const m = { type:'presence', online:!!online, hidden:!!hidden, ts:ts || 0 };
+  if (isValidNtfyTopic(ntfyTopic)) m.ntfyTopic = ntfyTopic;
+  return m;
+}
