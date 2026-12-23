@@ -51,15 +51,23 @@ function applyTheme() {
 matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', applyTheme);
 
 // ---------- MQTT ----------
-let mqtt = null, connected = false, reconnectTimer = null;
+let mqtt = null, connected = false, reconnectTimer = null, msgQueue = Promise.resolve();
 const presence = {}; // code -> {online,hidden,ts,lastSeen,receivedAt,retained,typingKind,typingUntil,known}
 for (const [code, r] of Object.entries(S.presenceCache)) presence[code] = { ...r, retained:true, receivedAt:0, known:true, typingKind:'', typingUntil:0 };
 
-async function sendEncrypted(toCode, msg, topic, retained=false) {
-  msg.from = myCode(); msg.fromName = S.name || 'مستخدم آيفون'; msg.callId = msg.callId ?? '';
-  if (!msg.ts) msg.ts = Date.now();
-  const payload = await P.encryptMessage(toCode, msg);
-  return mqtt && mqtt.publish(topic, payload, retained);
+let sendQueue = Promise.resolve();
+function sendEncrypted(toCode, msg, topic, retained=false) {
+  // تسلسل الإرسال: العرض/الجواب يجب أن يُنشر قبل مرشحات ICE،
+  // وإلا حذفها الطرف الآخر لأنها وصلت قبل معرفة المكالمة.
+  const run = async () => {
+    msg.from = myCode(); msg.fromName = S.name || 'مستخدم آيفون'; msg.callId = msg.callId ?? '';
+    if (!msg.ts) msg.ts = Date.now();
+    const payload = await P.encryptMessage(toCode, msg);
+    return !!(mqtt && mqtt.publish(topic, payload, retained));
+  };
+  const result = sendQueue.then(run, run);
+  sendQueue = result.catch(() => {});
+  return result;
 }
 const sendInbox = (to, msg) => P.topicFor(to).then(t => sendEncrypted(to, msg, t, false));
 async function clearRetained(topic) { if (mqtt && connected) mqtt.publish(topic, new Uint8Array(0), true); }
@@ -72,18 +80,24 @@ async function connectMqtt() {
   const topics = [await P.topicFor(myCode()), await P.addTopicPattern(myCode()),
     await P.byeTopicPattern(myCode()), await P.chatTopicPattern(myCode()), await P.readTopicPattern(myCode())];
   for (const c of S.contacts) topics.push(await P.presenceTopicFor(c.code));
-  mqtt = new MqttWsClient(P.BROKER_WSS_URL, {
+  const client = new MqttWsClient(P.BROKER_WSS_URL, {
     onConnected: async () => {
+      if (mqtt !== client) return; // عميل قديم، تجاهل
       connected = true; renderStatus();
       for (const code of S.outgoingAdds.splice(0)) sendAddRequest(code);
       save();
       if (hangup.callId) sendHangupOnce();
       flushOutbox(); publishPresence();
     },
-    onDisconnected: () => { connected = false; renderStatus();
-      clearTimeout(reconnectTimer); reconnectTimer = setTimeout(connectMqtt, 5000); },
-    onMessage: handleMqttMessage
+    onDisconnected: () => { if (mqtt !== client) return;
+      connected = false; renderStatus();
+      clearTimeout(reconnectTimer); reconnectTimer = setTimeout(connectMqtt, 3000); },
+    onMessage: (topic, payload, retained) => {
+      // معالجة متسلسلة: فك التشفير غير المتزامن قد يقدّم ICE على العرض
+      msgQueue = msgQueue.then(() => handleMqttMessage(topic, payload, retained)).catch(() => {});
+    }
   });
+  mqtt = client;
   // وصية الحضور: غير متصل بلا وقت (ts=0) كما أندرويد
   const willMsg = { type:'presence', online:false, hidden:!S.showPresence, ts:0,
     from:myCode(), fromName:S.name || '', callId:'' };
@@ -145,7 +159,15 @@ async function publishPresence() {
   clearInterval(heartbeat);
   if (online) heartbeat = setInterval(publishPresence, 5000); // نبضة 5ث في الواجهة فقط
 }
-document.addEventListener('visibilitychange', publishPresence);
+document.addEventListener('visibilitychange', () => {
+  publishPresence();
+  // iOS يوقف WebSocket في الخلفية؛ عند العودة أعد الاتصال فورًا
+  // حتى لا تضيع مكالمة واردة (العرض غير محفوظ retained كالرسائل).
+  if (document.visibilityState === 'visible' && !connected) {
+    clearTimeout(reconnectTimer); connectMqtt();
+  }
+});
+window.addEventListener('online', () => { if (!connected) connectMqtt(); });
 function handlePresence(code, msg, retained) {
   const now = Date.now();
   const r = presence[code] || (presence[code] = { typingKind:'', typingUntil:0 });
@@ -345,39 +367,104 @@ function newPc() {
   pc.onicecandidate = e => { if (e.candidate) sendInbox(call.peer,
     { type:'ice', callId:call.callId, mid:e.candidate.sdpMid,
       mline:e.candidate.sdpMLineIndex, candidate:e.candidate.candidate }); };
-  pc.ontrack = e => { const a = $('#remoteAudio'); a.srcObject = e.streams[0]; a.play().catch(()=>{}); };
+  pc.ontrack = e => {
+    const a = $('#remoteAudio');
+    a.srcObject = (e.streams && e.streams[0]) || new MediaStream([e.track]);
+    a.play().then(() => { ui.audioBlocked = false; renderCall(); })
+      .catch(() => { ui.audioBlocked = true; renderCall(); }); // زر 🔊 في شريط المكالمة
+  };
   pc.onconnectionstatechange = () => {
-    if (pc.connectionState === 'connected') setCallState('inCall', 'متصل');
-    if (['failed','disconnected'].includes(pc.connectionState) && call.state === 'inCall')
-      setTimeout(() => { if (pc.connectionState !== 'connected') endCallLocal('انقطع الاتصال'); }, 4000);
+    if (call.pc !== pc) return;
+    if (pc.connectionState === 'connected') { clearTimeout(call.timer); setCallState('inCall', 'متصل'); }
+    if (pc.connectionState === 'failed' && call.state !== 'idle')
+      endCallLocal('فشل الاتصال الصوتي. جرّب شبكة أخرى؛ بعض الشبكات تمنع الاتصال المباشر وتحتاج TURN غير المتوفر مجانًا');
+    if (pc.connectionState === 'disconnected' && call.state !== 'idle')
+      setTimeout(() => { if (call.pc === pc && pc.connectionState === 'disconnected')
+        endCallLocal('انقطع الاتصال بسبب الشبكة'); }, 5000);
+  };
+  pc.oniceconnectionstatechange = () => {
+    if (call.pc !== pc) return;
+    if (pc.iceConnectionState === 'failed' && call.state !== 'idle')
+      endCallLocal('فشل الاتصال الصوتي (ICE). جرّب شبكة أخرى؛ بعض الشبكات تحتاج TURN غير المتوفر مجانًا');
   };
   pc.ondatachannel = e => setupDc(e.channel);
   return pc;
 }
+let dcPingTimer = null;
 function setupDc(dc) {
   call.dc = dc;
-  dc.onmessage = e => { try { const m = JSON.parse(e.data);
-    if (m.type === 'bye') endCallLocal('انتهت المكالمة'); } catch(_){} };
+  dc.onopen = () => {
+    const ping = () => { try { dc.readyState === 'open' && dc.send(P.dcPingMessage(call.callId)); } catch(_){} };
+    ping(); clearInterval(dcPingTimer); dcPingTimer = setInterval(ping, 5000);
+  };
+  dc.onclose = () => clearInterval(dcPingTimer);
+  dc.onmessage = e => {
+    const m = P.parseDcMessage(e.data);
+    if (m && m.type === 'bye' && (!m.callId || m.callId === call.callId))
+      endCallLocal('انتهت المكالمة');
+  };
+}
+function micErrorMessage(e) {
+  const name = e && e.name || '';
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
+    return 'الميكروفون غير متاح هنا: افتح الرابط في سفاري مباشرة (ليس داخل واتساب) أو من أيقونة الشاشة الرئيسية';
+  if (name === 'NotAllowedError' || name === 'SecurityError')
+    return 'رفضت إذن الميكروفون: اسمح به من إعدادات سفاري (Aa ← إعدادات الموقع ← الميكروفون) ثم حاول';
+  if (name === 'NotFoundError' || name === 'OverconstrainedError')
+    return 'لم يُعثر على ميكروفون في الجهاز (' + name + ')';
+  if (name === 'NotReadableError' || name === 'AbortError')
+    return 'الميكروفون مشغول بتطبيق آخر، أغلقه وحاول (' + name + ')';
+  return 'تعذّر فتح الميكروفون (' + (name || e) + ')';
 }
 async function getMic() {
-  return navigator.mediaDevices.getUserMedia({ audio:{ echoCancellation:true, noiseSuppression:true }, video:false });
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
+    throw new Error('getUserMedia unsupported');
+  try {
+    return await navigator.mediaDevices.getUserMedia(
+      { audio:{ echoCancellation:true, noiseSuppression:true, autoGainControl:true }, video:false });
+  } catch (e) {
+    // سفاري القديم قد يرفض بعض القيود؛ جرّب أبسط صيغة قبل الاستسلام
+    if (e && (e.name === 'OverconstrainedError' || e.name === 'TypeError'))
+      return navigator.mediaDevices.getUserMedia({ audio:true, video:false });
+    throw e;
+  }
 }
+// فتح قفل الصوت بلمسة المستخدم حتى يرنّ الجرس ويُسمع الطرف الآخر لاحقًا:
+// سفاري يمنع تشغيل الصوت دون تفاعل سابق مع الصفحة.
+let audioCtx = null;
+function unlockAudio() {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+  } catch(_){}
+  const a = $('#remoteAudio');
+  if (a && !a.srcObject) a.play().catch(()=>{});
+}
+document.addEventListener('pointerdown', unlockAudio);
 async function startCall(code, name) {
   if (call.state !== 'idle') return;
+  unlockAudio();
+  if (!connected) { ui.callMessage = 'لا يوجد اتصال بالإنترنت الآن، حاول بعد لحظات';
+    renderCall(); setTimeout(() => { ui.callMessage=''; renderCall(); }, 4000); return; }
   call.peer = P.normalizeCode(code); call.peerName = name || contactName(code);
-  call.callId = newMsgId(); call.outgoing = true; call.pendingIce = []; call.remoteSet = false;
+  call.callId = newMsgId(); call.outgoing = true; call.pendingIce = []; call.remoteSet = false; adoptEarlyIce();
   setCallState('calling', 'جارٍ الاتصال بـ ' + call.peerName + '…');
   try {
     call.stream = await getMic();
     call.pc = newPc();
     call.stream.getTracks().forEach(t => call.pc.addTrack(t, call.stream));
-    setupDc(call.pc.createDataChannel('ctl'));
+    setupDc(call.pc.createDataChannel('control'));
     const offer = await call.pc.createOffer();
-    await call.pc.setLocalDescription({ type:'offer', sdp:P.mungeSdp(offer.sdp) });
+    // سفاري صارم مع SDP معدّل محليًا: ثبّت الأصلي محليًا وأرسل المقيّد للطرف
+    await call.pc.setLocalDescription(offer);
     if (call.state === 'idle') return; // أُلغيت قبل إرسال العرض
-    await sendInbox(call.peer, { type:'offer', callId:call.callId, sdp:call.pc.localDescription.sdp });
+    const sent = await sendInbox(call.peer,
+      { type:'offer', callId:call.callId, sdp:P.mungeSdp(call.pc.localDescription.sdp) });
+    if (!sent) { endCallLocal('تعذّر إرسال طلب الاتصال، تحقق من الإنترنت'); return; }
     armCallTimeout(45000);
-  } catch (e) { endCallLocal('تعذّر فتح الميكروفون: اسمح بالميكروفون من إعدادات سفاري'); }
+  } catch (e) {
+    endCallLocal(call.stream ? 'تعذّر بدء المكالمة (' + (e.name || e) + ')' : micErrorMessage(e));
+  }
 }
 function onOffer(msg, from, fromName) {
   const cid = msg.callId;
@@ -389,13 +476,13 @@ function onOffer(msg, from, fromName) {
     addHistory(fromName, from, 'missed'); render(); return;
   }
   call.peer = from; call.peerName = fromName; call.callId = cid; call.outgoing = false;
-  call.pendingOffer = msg.sdp; call.pendingIce = []; call.remoteSet = false;
+  call.pendingOffer = msg.sdp; call.pendingIce = []; call.remoteSet = false; adoptEarlyIce();
   setCallState('ringing', '📞 مكالمة واردة من ' + fromName);
   notify('مكالمة واردة', fromName); startRingtone();
   armCallTimeout(45000);
 }
 async function acceptCall() {
-  stopRingtone();
+  stopRingtone(); unlockAudio();
   try {
     call.stream = await getMic();
     call.pc = newPc();
@@ -403,23 +490,43 @@ async function acceptCall() {
     await call.pc.setRemoteDescription({ type:'offer', sdp:call.pendingOffer });
     call.remoteSet = true; flushIce();
     const ans = await call.pc.createAnswer();
-    await call.pc.setLocalDescription({ type:'answer', sdp:P.mungeSdp(ans.sdp) });
-    await sendInbox(call.peer, { type:'answer', callId:call.callId, sdp:call.pc.localDescription.sdp });
+    await call.pc.setLocalDescription(ans);
+    await sendInbox(call.peer,
+      { type:'answer', callId:call.callId, sdp:P.mungeSdp(call.pc.localDescription.sdp) });
     setCallState('connecting', 'جارٍ الاتصال…');
-  } catch (e) { rejectCall(); alert('تعذّر فتح الميكروفون: اسمح بالميكروفون من إعدادات سفاري'); }
+    armCallTimeout(30000);
+  } catch (e) {
+    const msg = call.stream ? 'تعذّر الرد على المكالمة (' + (e.name || e) + ')' : micErrorMessage(e);
+    rejectCall(); ui.callMessage = msg; renderCall();
+    setTimeout(() => { ui.callMessage=''; renderCall(); }, 6000);
+  }
 }
 async function onAnswer(msg) {
   if (call.state !== 'calling' || msg.callId !== call.callId || !call.pc) return;
-  clearTimeout(call.timer);
-  await call.pc.setRemoteDescription({ type:'answer', sdp:msg.sdp });
+  try {
+    await call.pc.setRemoteDescription({ type:'answer', sdp:msg.sdp });
+  } catch (e) { endCallLocal('تعذّر إكمال الاتصال (' + (e.name || e) + ')'); return; }
   call.remoteSet = true; flushIce();
   setCallState('connecting', 'جارٍ الاتصال…');
+  armCallTimeout(30000);
 }
+// مرشحات ICE قد تسبق العرض/الجواب: احفظها برقم المكالمة بدل حذفها
+const earlyIce = new Map();
 function onIce(msg) {
-  if (msg.callId !== call.callId || call.state === 'idle') return;
-  const c = { sdpMid:msg.mid, sdpMLineIndex:msg.mline, candidate:msg.candidate };
-  if (call.pc && call.remoteSet) call.pc.addIceCandidate(c).catch(()=>{});
-  else call.pendingIce.push(c);
+  const c = P.iceCandidateFromMsg(msg);
+  if (!c || !msg.callId || endedCalls.has(msg.callId)) return;
+  if (msg.callId === call.callId && call.state !== 'idle') {
+    if (call.pc && call.remoteSet) call.pc.addIceCandidate(c).catch(()=>{});
+    else call.pendingIce.push(c);
+  } else {
+    const list = earlyIce.get(msg.callId) || [];
+    list.push(c); earlyIce.set(msg.callId, list.slice(-50));
+    if (earlyIce.size > 5) earlyIce.delete(earlyIce.keys().next().value);
+  }
+}
+function adoptEarlyIce() {
+  const list = earlyIce.get(call.callId);
+  if (list) { call.pendingIce.push(...list); earlyIce.delete(call.callId); }
 }
 function flushIce() { for (const c of call.pendingIce) call.pc.addIceCandidate(c).catch(()=>{}); call.pendingIce = []; }
 function sendAck(to, cid) { sendInbox(to, { type:'bye_ack', callId:cid }); }
@@ -462,7 +569,7 @@ function cancelHangup() { clearTimeout(hangup.timer); hangup.callId = ''; }
 function hangupCall() { // إنهاء/إلغاء من عندي
   if (call.state === 'idle') return;
   const { peer, callId } = call;
-  try { call.dc && call.dc.readyState === 'open' && call.dc.send(JSON.stringify({ type:'bye' })); } catch(_){}
+  try { call.dc && call.dc.readyState === 'open' && call.dc.send(P.dcByeMessage(callId)); } catch(_){}
   sendHangupRepeated(peer, callId, 'bye', null);
   endCallLocal('انتهت المكالمة');
 }
@@ -477,7 +584,7 @@ function endCallLocal(message, forceKind) {
   const kind = forceKind || (call.outgoing ? 'outgoing' : (dur ? 'incoming' : 'missed'));
   addHistory(call.peerName, call.peer, kind, dur);
   endedCalls.add(call.callId);
-  stopRingtone(); clearTimeout(call.timer);
+  stopRingtone(); clearTimeout(call.timer); clearInterval(dcPingTimer); ui.audioBlocked = false;
   try { call.stream && call.stream.getTracks().forEach(t => t.stop()); } catch(_){}
   try { call.pc && call.pc.close(); } catch(_){}
   Object.assign(call, { state:'idle', pc:null, stream:null, dc:null, startedAt:0, pendingOffer:null });
@@ -496,23 +603,27 @@ function armCallTimeout(ms) {
 function startRingtone() {
   stopRingtone();
   try {
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
-    const beep = () => { const o = ctx.createOscillator(), g = ctx.createGain();
-      o.frequency.value = 880; g.gain.value = 0.08; o.connect(g).connect(ctx.destination);
+    // سياق صوت مشترك يُفتح بلمسة سابقة؛ دون لمسة يبقى سفاري صامتًا
+    // لكن شريط المكالمة الواردة يظهر على الشاشة.
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    const ctx = audioCtx;
+    const beep = () => { if (ctx.state !== 'running') return;
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.frequency.value = 880; g.gain.value = 0.12; o.connect(g).connect(ctx.destination);
       o.start(); o.stop(ctx.currentTime + 0.4); };
     beep(); ringtone = setInterval(beep, 2000);
-    ringtone.ctx = ctx;
   } catch(_){}
   navigator.vibrate?.([300,200,300]);
 }
-function stopRingtone() { if (ringtone) { clearInterval(ringtone); ringtone.ctx?.close(); ringtone = null; } }
+function stopRingtone() { if (ringtone) { clearInterval(ringtone); ringtone = null; } }
 function notify(title, body) {
   if ('Notification' in window && Notification.permission === 'granted' && document.visibilityState !== 'visible')
     new Notification(title, { body });
 }
 
 // ---------- الواجهة ----------
-const ui = { tab:'calls', chatPeer:null, callLabel:'', callMessage:'' };
+const ui = { tab:'calls', chatPeer:null, callLabel:'', callMessage:'', audioBlocked:false };
 const KIND = { incoming:'📥 واردة', outgoing:'📤 صادرة', missed:'📵 فائتة', rejected:'🚫 مرفوضة' };
 const fmtTime = t => new Date(t).toLocaleString('ar', { day:'numeric', month:'numeric', hour:'numeric', minute:'2-digit' });
 const unread = code => chatOf(code).filter(m => !m.mine && !m.read).length;
@@ -648,9 +759,13 @@ function renderCall() {
     (call.state === 'ringing'
       ? '<button class="btn green" id="acceptBtn">✅ رد</button><button class="btn danger" id="rejectBtn">🚫 رفض</button>'
       : '<button class="btn danger" id="hangBtn">📵 إنهاء</button>') +
-    (call.state === 'inCall' ? '<button class="btn alt" id="muteBtn">🔇 كتم</button>' : '');
+    (call.state === 'inCall' ? '<button class="btn alt" id="muteBtn">🔇 كتم</button>' : '') +
+    (ui.audioBlocked ? '<button class="btn green" id="audioBtn">🔊 اضغط لتشغيل الصوت</button>' : '');
   const a = $('#acceptBtn'), r = $('#rejectBtn'), h = $('#hangBtn'), mu = $('#muteBtn');
   if (a) a.onclick = acceptCall; if (r) r.onclick = rejectCall; if (h) h.onclick = hangupCall;
+  const ab = $('#audioBtn');
+  if (ab) ab.onclick = () => { unlockAudio();
+    $('#remoteAudio').play().then(() => { ui.audioBlocked = false; renderCall(); }).catch(()=>{}); };
   if (mu) mu.onclick = () => { const t = call.stream?.getAudioTracks()[0];
     if (t) { t.enabled = !t.enabled; mu.textContent = t.enabled ? '🔇 كتم' : '🔊 إلغاء الكتم'; } };
 }

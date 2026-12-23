@@ -157,3 +157,25 @@ export function isContactCard(msg) {
   return !!msg && msg.type === 'contact' && !!(msg.id || msg.msgId)
     && normalizeCode(msg.cardCode).length >= 8;
 }
+
+// قناة التحكم DataChannel — نفس صيغة أندرويد النصية حرفيًا:
+// "ping <callId>" نبضة، و"bye <callId>" إنهاء داخل قناة الوسائط.
+export const dcPingMessage = callId => 'ping ' + callId;
+export const dcByeMessage = callId => 'bye ' + callId;
+export function parseDcMessage(data) {
+  const text = String(data ?? '').trim();
+  let m = /^(ping|bye)\s+(\S+)$/.exec(text);
+  if (m) return { type: m[1], callId: m[2] };
+  try { const j = JSON.parse(text); // صيغة ويب قديمة (JSON) للتوافق
+    if (j && (j.type === 'bye' || j.type === 'ping')) return { type: j.type, callId: j.callId || '' };
+  } catch (_) {}
+  return null;
+}
+// مرشح ICE من رسالة إشارة: يعيد null لمرشح نهاية التجميع الفارغ
+// (سفاري يرفض addIceCandidate بمرشح فارغ) أو لرسالة ناقصة.
+export function iceCandidateFromMsg(msg) {
+  if (!msg || !msg.candidate) return null;
+  return { sdpMid: msg.mid ?? null,
+    sdpMLineIndex: typeof msg.mline === 'number' ? msg.mline : null,
+    candidate: msg.candidate };
+}
