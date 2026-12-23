@@ -14,13 +14,15 @@ const LS = 'ittisalna-web-v1';
 let S = JSON.parse(localStorage.getItem(LS) || 'null') || {
   name:'', code:'', contacts:[], history:[], chats:{}, addRequests:[],
   handledAdds:{}, presenceCache:{}, theme:'system', showPresence:true,
-  outgoingAdds:[], drafts:{}, ntfyTopic:''
+  outgoingAdds:[], drafts:{}, ntfyTopic:'', pushSub:null
 };
 const save = () => localStorage.setItem(LS, JSON.stringify(S));
 if (!S.code) { S.code = P.generateCode(); save(); }
 // موضوع ntfy السري لإشعارات آيفون عند إغلاق التطبيق (يُشارك مع الجهات
 // فقط داخل الحضور المشفر؛ انظر بطاقة الإشعارات في قسم الجهات)
 if (!P.isValidNtfyTopic(S.ntfyTopic)) { S.ntfyTopic = P.generateNtfyTopic(); save(); }
+// اشتراك Web Push الخاص بي (إن فعّلته) — يُشارك مع الجهات داخل الحضور المشفر
+S.pushSub = P.normalizePushSub(S.pushSub);
 const myCode = () => P.normalizeCode(S.code);
 const contactName = code => (S.contacts.find(c => c.code === P.normalizeCode(code)) || {}).name || 'متصل جديد';
 function upsertContact(name, code) {
@@ -106,7 +108,7 @@ async function connectMqtt() {
   // وصية الحضور: غير متصل بلا وقت (ts=0) كما أندرويد، لكنها تحمل
   // موضوع ntfy حتى يعرفه المتصلون بنا ونحن مغلقون فيدفعوا إشعارًا.
   const willMsg = { ...P.presenceMessage({ online:false, hidden:!S.showPresence,
-      ts:0, ntfyTopic:S.ntfyTopic }),
+      ts:0, ntfyTopic:S.ntfyTopic, pushSub:S.pushSub }),
     from:myCode(), fromName:S.name || '', callId:'' };
   mqtt.setWill(await P.presenceTopicFor(myCode()), await P.encryptMessage(myCode(), willMsg), true);
   mqtt.connectAndSubscribe(topics);
@@ -142,7 +144,7 @@ async function handleMqttMessage(topic, payload, retained) {
 async function sendAddRequest(code) {
   code = P.normalizeCode(code);
   const ok = await sendEncrypted(code, { type:'add_request' }, await P.addTopicFor(code, myCode()), true);
-  if (ok) maybeNtfyPush(code, 'add');
+  if (ok) maybeClosedAppPush(code, 'add');
   if (!ok && !S.outgoingAdds.includes(code)) { S.outgoingAdds.push(code); save(); }
 }
 async function clearAddRequest(code) { clearRetained(await P.addTopicFor(myCode(), code)); }
@@ -166,7 +168,7 @@ async function publishPresence() {
   if (!mqtt || !connected) return;
   const online = effectivelyOnline();
   const msg = P.presenceMessage({ online, hidden:!S.showPresence,
-    ts: S.showPresence ? Date.now() : 0, ntfyTopic:S.ntfyTopic });
+    ts: S.showPresence ? Date.now() : 0, ntfyTopic:S.ntfyTopic, pushSub:S.pushSub });
   await sendEncrypted(myCode(), msg, await P.presenceTopicFor(myCode()), true);
   clearInterval(heartbeat);
   if (online) heartbeat = setInterval(publishPresence, 5000); // نبضة 5ث في الواجهة فقط
@@ -188,10 +190,13 @@ function handlePresence(code, msg, retained) {
   // موضوع ntfy الطرف (لدفع إشعار آيفونه وهو مغلق)؛ غيابه في رسالة
   // نسخة قديمة لا يمسح ما عرفناه من قبل.
   if (P.isValidNtfyTopic(msg.ntfyTopic)) r.ntfyTopic = msg.ntfyTopic;
+  // اشتراك Web Push الطرف؛ null صريحة = ألغاه فامسحه، وغياب الحقل
+  // في رسالة نسخة قديمة لا يمسح ما عرفناه من قبل.
+  if ('pushSub' in msg) r.pushSub = P.normalizePushSub(msg.pushSub);
   if (r.online) r.lastSeen = Math.max(r.lastSeen || 0, r.ts || now);
   else if (r.ts > 0) r.lastSeen = r.ts;
   S.presenceCache[code] = { online:r.online, hidden:r.hidden, ts:r.ts,
-    lastSeen:r.lastSeen || 0, ntfyTopic:r.ntfyTopic || '' };
+    lastSeen:r.lastSeen || 0, ntfyTopic:r.ntfyTopic || '', pushSub:r.pushSub || null };
   save(); renderPresence();
 }
 function isOnline(code) {
@@ -261,6 +266,82 @@ function maybeNtfyPush(peer, kind) {
   publishNtfy(topic, kind); // بلا انتظار: لا نعطّل المكالمة/الإرسال
 }
 
+// ---------- إشعارات الويب Web Push (داخل اتصالنا، بلا تطبيق إضافي) ----------
+// جهاز المُرسِل يبني طلب الدفع بنفسه (RFC 8291/8292 في protocol.js)
+// ويرسله مباشرة إلى endpoint الطرف. خدمة دفع Apple قد تحجب CORS من
+// المتصفح فيفشل بصمت؛ عندها ntfy أعلاه هو الاحتياطي. لا نعطّل أبدًا
+// المكالمة/الإرسال بانتظار الدفع.
+const webPushLastPush = {}; // peer:kind -> وقت آخر دفع (منع إزعاج متكرر)
+async function publishWebPush(sub, kind) {
+  try {
+    const req = await P.webPushRequest(sub, kind);
+    if (!req) return false;
+    const r = await fetch(req.url, req.init);
+    return r.ok || r.status === 201;
+  } catch (_) { return false; } // CORS/شبكة/اشتراك منتهٍ: صمت، ntfy احتياطي
+}
+function maybeWebPush(peer, kind) {
+  peer = P.normalizeCode(peer);
+  const sub = (presence[peer] || {}).pushSub;
+  if (!P.shouldWebPush(sub, isForegroundOnline(peer))) return;
+  const key = peer + ':' + kind, now = Date.now();
+  const gap = kind === 'call' ? 20000 : 60000;
+  if (now - (webPushLastPush[key] || 0) < gap) return;
+  webPushLastPush[key] = now;
+  publishWebPush(sub, kind);
+}
+/** تنبيه طرف مغلق التطبيق بالقناتين: Web Push داخل اتصالنا + ntfy احتياطيًا. */
+function maybeClosedAppPush(peer, kind) {
+  maybeWebPush(peer, kind);
+  maybeNtfyPush(peer, kind);
+}
+const webPushSupported = () => 'serviceWorker' in navigator
+  && 'PushManager' in window && 'Notification' in window;
+const isStandalonePwa = () => !!navigator.standalone
+  || matchMedia('(display-mode: standalone)').matches;
+async function refreshPushSubscription() {
+  // عند الفتح: إن كان اشتراك قائمًا (أو جدّده المتصفح) حدّث نسختنا
+  // وشاركه مع الجهات عبر الحضور، دون طلب إذن جديد.
+  if (!webPushSupported() || Notification.permission !== 'granted') return;
+  try {
+    const reg = swReg || await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.getSubscription();
+    const clean = sub ? P.normalizePushSub(sub.toJSON()) : null;
+    if (JSON.stringify(clean) !== JSON.stringify(S.pushSub)) {
+      S.pushSub = clean; save(); publishPresence(); renderContacts();
+    }
+  } catch (_) {}
+}
+async function enableWebPush() {
+  if (!webPushSupported())
+    throw new Error('غير متاحة هنا: على آيفون تحتاج iOS 16.4+ وتثبيت «اتصالنا» على الشاشة الرئيسية وفتحه منها.');
+  const perm = await Notification.requestPermission();
+  if (perm !== 'granted') throw new Error('لم يُسمح بالإشعارات؛ فعّلها من إعدادات التطبيق ثم حاول مجددًا.');
+  const reg = swReg || await navigator.serviceWorker.ready;
+  const options = { userVisibleOnly:true,
+    applicationServerKey:P.base64UrlDecode(P.WEB_PUSH_VAPID_PUBLIC_KEY) };
+  let sub;
+  try { sub = await reg.pushManager.subscribe(options); }
+  catch (e) {
+    // اشتراك قديم بمفتاح VAPID مختلف يرفض subscribe: ألغِه وأعد المحاولة
+    const old = await reg.pushManager.getSubscription().catch(() => null);
+    if (!old) throw e;
+    await old.unsubscribe().catch(() => {});
+    sub = await reg.pushManager.subscribe(options);
+  }
+  S.pushSub = P.normalizePushSub(sub.toJSON());
+  if (!S.pushSub) throw new Error('تعذّر قراءة اشتراك الدفع من المتصفح.');
+  save(); publishPresence(); // يصل الاشتراك لجهاتك عبر الحضور المشفر
+}
+async function disableWebPush() {
+  try {
+    const reg = swReg || await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.getSubscription();
+    if (sub) await sub.unsubscribe();
+  } catch (_) {}
+  S.pushSub = null; save(); publishPresence(); // null صريحة تمسحه عند الجهات
+}
+
 // ---------- الدردشة ----------
 const chatOf = code => S.chats[P.normalizeCode(code)] || (S.chats[P.normalizeCode(code)] = []);
 const newMsgId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
@@ -323,20 +404,20 @@ function flushOutbox() {
 function sendContactCard(peer, cardName, cardCode) {
   const m = { id:newMsgId(), peer:P.normalizeCode(peer), mine:true, kind:'contact',
     cardName, cardCode:P.normalizeCode(cardCode), time:Date.now(), status:'pending' };
-  chatOf(peer).push(m); save(); publishChatMessage(m); maybeNtfyPush(peer, 'message');
+  chatOf(peer).push(m); save(); publishChatMessage(m); maybeClosedAppPush(peer, 'message');
   renderChat(); renderChatList();
   return m;
 }
 function sendText(peer, body) {
   const m = { id:newMsgId(), peer:P.normalizeCode(peer), mine:true, kind:'text', body,
     time:Date.now(), status:'pending' };
-  chatOf(peer).push(m); save(); publishChatMessage(m); maybeNtfyPush(peer, 'message'); renderChat();
+  chatOf(peer).push(m); save(); publishChatMessage(m); maybeClosedAppPush(peer, 'message'); renderChat();
 }
 async function sendVoice(peer, blob, duration) {
   const m = { id:newMsgId(), peer:P.normalizeCode(peer), mine:true, kind:'voice', duration,
     time:Date.now(), status:'pending', progress:0 };
   await voicePut(m.id, blob);
-  chatOf(peer).push(m); save(); publishChatMessage(m); maybeNtfyPush(peer, 'message'); renderChat();
+  chatOf(peer).push(m); save(); publishChatMessage(m); maybeClosedAppPush(peer, 'message'); renderChat();
 }
 async function ackChat(from, msgId) { sendInbox(from, { type:'chat_ack', msgId }); }
 async function handleChat(msg, from, fromName) {
@@ -781,7 +862,7 @@ async function startCall(code, name) {
     const sent = await sendInbox(call.peer,
       { type:'offer', callId:call.callId, sdp:P.mungeSdp(call.pc.localDescription.sdp) });
     if (!sent) { endCallLocal('تعذّر إرسال طلب الاتصال، تحقق من الإنترنت'); return; }
-    maybeNtfyPush(call.peer, 'call'); // إن كان آيفونه مغلقًا ينبّهه ntfy ليفتح ويرد
+    maybeClosedAppPush(call.peer, 'call'); // آيفون مغلق: Web Push + ntfy احتياطيًا ليفتح ويرد
     armCallTimeout(45000);
     // إن لم يصل تأكيد رنين خلال 8 ثوانٍ فالعرض لم يصل على الأرجح
     // (التطبيق مغلق/لا إنترنت عنده، أو نسخته قديمة لا ترسل التأكيد).
@@ -1162,21 +1243,26 @@ function myQrSvg() {
   }
   return qrCache.svg;
 }
-// بطاقة الإشعارات: إذن إشعارات المتصفح + إعداد ntfy لآيفون مغلق
+// بطاقة الإشعارات: إشعارات الويب Web Push داخل اتصالنا نفسه أولًا،
+// وntfy احتياطيًا لآيفون مغلق إن حجب المتصفح/خدمة الدفع الإرسال المباشر
 function notificationsCardHtml() {
   const perm = 'Notification' in window ? Notification.permission : 'unsupported';
-  const permBtn = perm === 'granted'
-    ? '<button class="btn small alt" disabled>🔔 الإشعارات مفعّلة ✓</button>'
+  const webPushBtn = !webPushSupported()
+    ? '<div class="muted">إشعارات الويب غير متاحة هنا: على آيفون تحتاج iOS 16.4+ وتثبيت «اتصالنا» على الشاشة الرئيسية وفتحه منها (لا من سفاري مباشرة).</div>'
     : perm === 'denied'
-      ? '<div class="muted">🔕 الإشعارات محظورة من المتصفح؛ فعّلها من إعدادات الموقع/التطبيق ثم أعد الفتح.</div>'
-      : perm === 'unsupported'
-        ? '<div class="muted">إشعارات المتصفح غير متاحة هنا (على آيفون تحتاج iOS 16.4+ وتثبيت «اتصالنا» على الشاشة الرئيسية).</div>'
-        : '<button class="btn small" id="enableNotify">🔔 تفعيل الإشعارات</button>';
+      ? '<div class="muted">🔕 الإشعارات محظورة؛ فعّلها من إعدادات «اتصالنا» في النظام ثم أعد الفتح.</div>'
+      : S.pushSub
+        ? `<button class="btn small alt" disabled>🔔 إشعارات الويب مفعّلة ✓</button>
+           <button class="btn small" id="testWebPush">إرسال إشعار ويب تجريبي</button>
+           <button class="btn small alt" id="disableWebPush">إيقاف إشعارات الويب</button>
+           <div class="note">يصلك الإشعار باسم «اتصالنا» دون تطبيق إضافي، وجهاتك تعرف اشتراكك تلقائيًا من داخل التطبيق. جرّبه والتطبيق مغلق.</div>`
+        : `<button class="btn small" id="enableWebPush">🔔 تفعيل إشعارات الويب</button>
+           <div class="note">إشعارات داخل «اتصالنا» نفسه دون تطبيق إضافي${isStandalonePwa() ? '' : ' — على آيفون: ثبّت «اتصالنا» على الشاشة الرئيسية أولًا وافتحه منها ثم فعّلها هنا'}.</div>`;
   const topic = S.ntfyTopic, url = P.ntfyTopicUrl(topic);
   return `<div class="card">
     <div><b>🔔 إشعارات الآيفون عند إغلاق التطبيق</b></div>
-    <div style="margin:8px 0">${permBtn}</div>
-    <div class="note">حتى يصلك تنبيه بالمكالمة/الرسالة و«اتصالنا» مغلق أو الشاشة مقفلة:
+    <div style="margin:8px 0">${webPushBtn}</div>
+    <div class="note"><b>احتياطي ntfy:</b> إن لم تصلك إشعارات الويب والتطبيق مغلق، حتى يصلك تنبيه بالمكالمة/الرسالة و«اتصالنا» مغلق أو الشاشة مقفلة:
     <br>1) ثبّت تطبيق <b>ntfy</b> المجاني من App Store واسمح له بالإشعارات.
     <br>2) افتحه واضغط <b>+</b> واشترك في هذا الموضوع الخاص بك (انسخه كما هو):</div>
     <div class="muted" dir="ltr" style="word-break:break-all;font-weight:bold">${esc(topic)}</div>
@@ -1190,10 +1276,25 @@ function notificationsCardHtml() {
     إن غيّرت الموضوع حدّث اشتراكك في ntfy بالجديد.</div></div>`;
 }
 function wireNotificationsCard() {
-  const en = $('#enableNotify');
-  if (en) en.onclick = async () => {
-    try { await Notification.requestPermission(); } catch (_) {}
+  const ew = $('#enableWebPush');
+  if (ew) ew.onclick = async () => {
+    ew.disabled = true;
+    try { await enableWebPush(); alert('فُعّلت إشعارات الويب ✓ جرّب الإشعار التجريبي و«اتصالنا» مغلق.'); }
+    catch (e) { alert('تعذّر التفعيل: ' + (e.message || e.name || e)); }
     renderContacts();
+  };
+  const tw = $('#testWebPush');
+  if (tw) tw.onclick = async () => {
+    tw.disabled = true;
+    const ok = await publishWebPush(S.pushSub, 'test');
+    tw.disabled = false;
+    alert(ok ? 'أُرسل إشعار الويب التجريبي. إن لم يصلك والتطبيق مغلق، فخدمة الدفع/المتصفح حجب الإرسال المباشر — أبقِ ntfy الاحتياطي مفعّلًا.'
+             : 'تعذّر إرسال إشعار الويب من هذا المتصفح (قد تحجب خدمة الدفع الإرسال المباشر). ntfy الاحتياطي ما زال يعمل.');
+  };
+  const dw = $('#disableWebPush');
+  if (dw) dw.onclick = async () => {
+    if (!confirm('إيقاف إشعارات الويب داخل اتصالنا؟ سيبقى ntfy الاحتياطي كما هو.')) return;
+    await disableWebPush(); renderContacts();
   };
   const cp = $('#copyNtfy');
   if (cp) cp.onclick = async () => {
@@ -1543,12 +1644,13 @@ window.addEventListener('resize', setVvh);
 window.addEventListener('orientationchange', () => setTimeout(setVvh, 250));
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('sw.js')
-    .then(reg => { swReg = reg; }).catch(()=>{});
+    .then(reg => { swReg = reg; refreshPushSubscription(); }).catch(()=>{});
   // ضغط إشعار النظام: Service Worker يركّز النافذة ويرسل هنا لفتح المحادثة
   navigator.serviceWorker.addEventListener('message', e => {
     const d = e.data || {};
     if (d.type === 'open-notification' && d.peer && S.name) openChat(d.peer);
     else if (d.type === 'open-notification') render();
+    else if (d.type === 'push-subscription-changed') refreshPushSubscription();
   });
 }
 // فتح من إشعار/رابط #chat=<CODE>: افتح محادثة تلك الجهة مباشرة

@@ -362,11 +362,200 @@ export function shouldNtfyPush(topic, foregroundOnline) {
   return isValidNtfyTopic(topic) && !foregroundOnline;
 }
 /**
- * رسالة حضور مع موضوع ntfy (إن صالحًا). الحقل الإضافي آمن للخلف:
- * أندرويد والويب القديم يقرآن online/hidden/ts فقط ويتجاهلان الباقي.
+ * رسالة حضور مع موضوع ntfy واشتراك Web Push (إن صالحين). الحقول
+ * الإضافية آمنة للخلف: أندرويد والويب القديم يقرآن online/hidden/ts
+ * فقط ويتجاهلان الباقي. pushSub=null صراحةً تعني «ألغيت اشتراكي»
+ * فتمسح ما عند الجهات، وغياب الحقل (نسخة قديمة) لا يمسح شيئًا.
  */
-export function presenceMessage({ online, hidden, ts, ntfyTopic }) {
+export function presenceMessage({ online, hidden, ts, ntfyTopic, pushSub }) {
   const m = { type:'presence', online:!!online, hidden:!!hidden, ts:ts || 0 };
   if (isValidNtfyTopic(ntfyTopic)) m.ntfyTopic = ntfyTopic;
+  if (pushSub === null) m.pushSub = null;
+  else {
+    const clean = normalizePushSub(pushSub);
+    if (clean) m.pushSub = clean;
+  }
   return m;
+}
+
+// إشعارات الويب Web Push داخل «اتصالنا» نفسه (iOS 16.4+ والتطبيق
+// مثبّت على الشاشة الرئيسية): بلا تطبيق إضافي وبلا خادم. المتصفح
+// ينشئ اشتراك دفع (endpoint + مفاتيح p256dh/auth) يُشارك مع الجهات
+// فقط داخل رسالة الحضور المشفرة retained (حقل pushSub إضافي تتجاهله
+// النسخ القديمة، ويبقى في وصية الحضور ونحن مغلقون). عند الاتصال أو
+// الإرسال لطرف ليس في الواجهة، يبني جهاز المُرسِل نفسه طلب الدفع:
+// حمولة مشفرة RFC 8291 (aes128gcm) وتوقيع VAPID ‏(RFC 8292، ES256)
+// ثم POST مباشرة إلى endpoint خدمة الدفع (Apple غالبًا).
+//
+// ⚠️ خطر موثّق: مفتاح VAPID الخاص مضمّن أدناه في كود المُرسِل العام
+// (لا خادم يوقّع عنا)، فأي شخص يستطيع استخراجه من JS المنشور. من
+// يستخرجه لا يستطيع قراءة الحمولات (مشفرة لمفتاح اشتراك المستقبِل)
+// ولا معرفة endpoints الجهات (داخل حضور مشفر برمز الدعوة)، لكنه إن
+// حصل على endpoint+مفاتيح اشتراك شخص ما أمكنه إرسال إشعارات مزعجة
+// باسمنا حتى يُبدَّل زوج المفاتيح وتُعاد الاشتراكات. هذا ثمن صفر
+// الخادم/التكلفة؛ ntfy يبقى احتياطيًا إن حجب CORS الإرسال المباشر.
+export const WEB_PUSH_VAPID_PUBLIC_KEY =
+  'BMIHAUDBrVDmG72wyFV1MJi6KGOb5DfnFbL1ULDH53WcDKy7fo-jlkA-HTu-jd9vkBmeCgvlTCRwHjt5CH6v5bs';
+const WEB_PUSH_VAPID_PRIVATE_KEY = 'OLWlzN8keldw-j_JKMZDSTuDgfz4ErvMEbrvsdpAbDQ'; // يُستبدل وقت البناء من vapid.json (لا يُرفع الملف نفسه)
+export const WEB_PUSH_SUBJECT = 'https://wail3010-ops.github.io/ittisalna/';
+
+export function base64UrlEncode(bytes) {
+  const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let s = '';
+  for (let i = 0; i < b.length; i += 8192)
+    s += String.fromCharCode(...b.subarray(i, i + 8192));
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+export function base64UrlDecode(str) {
+  if (typeof str !== 'string' || !/^[A-Za-z0-9_-]+={0,2}$/.test(str)) return null;
+  try {
+    const b64 = str.replace(/-/g, '+').replace(/_/g, '/')
+      .padEnd(Math.ceil(str.length / 4) * 4, '=');
+    return Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+  } catch (_) { return null; }
+}
+/** اشتراك دفع صالح الشكل؟ endpoint https ومفتاح P-256 غير مضغوط وسر auth ‏16 بايت. */
+export function isValidPushSub(sub) {
+  if (!sub || typeof sub !== 'object' || !sub.keys) return false;
+  if (typeof sub.endpoint !== 'string' || sub.endpoint.length > 2048) return false;
+  let url;
+  try { url = new URL(sub.endpoint); } catch (_) { return false; }
+  if (url.protocol !== 'https:') return false;
+  const p256dh = base64UrlDecode(sub.keys.p256dh);
+  const auth = base64UrlDecode(sub.keys.auth);
+  return !!p256dh && p256dh.length === 65 && p256dh[0] === 4
+    && !!auth && auth.length === 16;
+}
+/** نسخة نظيفة قابلة للحفظ/المشاركة من اشتراك المتصفح، أو null. */
+export function normalizePushSub(sub) {
+  if (!isValidPushSub(sub)) return null;
+  return { endpoint: sub.endpoint,
+    keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth } };
+}
+const WEB_PUSH_KINDS = {
+  call:    { body:'📞 مكالمة واردة في اتصالنا — افتح التطبيق للرد', ttl:45 },
+  message: { body:'💬 رسالة جديدة في اتصالنا', ttl:3600 },
+  add:     { body:'👤 طلب إضافة جديد في اتصالنا', ttl:3600 },
+  test:    { body:'🔔 إشعار ويب تجريبي من اتصالنا — الإشعارات تعمل', ttl:60 },
+};
+/** حمولة إشعار عامة تمامًا (لا اسم مرسل ولا محتوى) يقرأها Service Worker. */
+export function webPushPayload(kind) {
+  const k = WEB_PUSH_KINDS[kind];
+  return k ? { kind, title:'اتصالنا', body:k.body } : null;
+}
+export function webPushTtl(kind) {
+  const k = WEB_PUSH_KINDS[kind];
+  return k ? k.ttl : null;
+}
+/** ندفع Web Push فقط إن عرفنا اشتراك الطرف ولم يكن في واجهة التطبيق الآن. */
+export function shouldWebPush(sub, foregroundOnline) {
+  return isValidPushSub(sub) && !foregroundOnline;
+}
+
+const concatBytes = (...parts) => {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let off = 0;
+  for (const p of parts) { out.set(p, off); off += p.length; }
+  return out;
+};
+async function hmacSha256(keyBytes, dataBytes) {
+  const key = await subtle.importKey('raw', keyBytes,
+    { name:'HMAC', hash:'SHA-256' }, false, ['sign']);
+  return new Uint8Array(await subtle.sign('HMAC', key, dataBytes));
+}
+async function importEcPrivateKey(dB64, publicBytes) {
+  return subtle.importKey('jwk', {
+    kty:'EC', crv:'P-256', d:dB64,
+    x:base64UrlEncode(publicBytes.slice(1, 33)),
+    y:base64UrlEncode(publicBytes.slice(33, 65)),
+  }, { name:'ECDH', namedCurve:'P-256' }, false, ['deriveBits']);
+}
+/**
+ * تشفير حمولة دفع RFC 8291 ‏(aes128gcm، سجل واحد):
+ * salt(16) || rs=4096(4) || idlen=65(1) || مفتاح المُرسِل المؤقت(65)
+ * || AES-128-GCM(النص || 0x02). opts للاختبار فقط: salt و
+ * senderPrivateKey/senderPublicKey (base64url) لتثبيت متجه RFC.
+ */
+export async function encryptWebPushPayload(sub, plaintext, opts = {}) {
+  const clean = normalizePushSub(sub);
+  if (!clean) return null;
+  const uaPublic = base64UrlDecode(clean.keys.p256dh);
+  const authSecret = base64UrlDecode(clean.keys.auth);
+  const plain = typeof plaintext === 'string' ? enc.encode(plaintext)
+    : new Uint8Array(plaintext);
+  if (plain.length > 3993) return null; // حد RFC 8291 لسجل واحد ضمن 4096
+  let senderPrivate, senderPublic;
+  if (opts.senderPrivateKey && opts.senderPublicKey) {
+    senderPublic = base64UrlDecode(opts.senderPublicKey);
+    senderPrivate = await importEcPrivateKey(opts.senderPrivateKey, senderPublic);
+  } else {
+    const pair = await subtle.generateKey(
+      { name:'ECDH', namedCurve:'P-256' }, true, ['deriveBits']);
+    senderPrivate = pair.privateKey;
+    senderPublic = new Uint8Array(await subtle.exportKey('raw', pair.publicKey));
+  }
+  const uaKey = await subtle.importKey('raw', uaPublic,
+    { name:'ECDH', namedCurve:'P-256' }, false, []);
+  const ecdhSecret = new Uint8Array(await subtle.deriveBits(
+    { name:'ECDH', public:uaKey }, senderPrivate, 256));
+  const prkKey = await hmacSha256(authSecret, ecdhSecret);
+  const ikm = await hmacSha256(prkKey, concatBytes(
+    enc.encode('WebPush: info'), new Uint8Array([0]), uaPublic, senderPublic,
+    new Uint8Array([1])));
+  const salt = opts.salt ? new Uint8Array(opts.salt) : (() => {
+    const s = new Uint8Array(16); globalThis.crypto.getRandomValues(s); return s; })();
+  const prk = await hmacSha256(salt, ikm);
+  const cek = (await hmacSha256(prk, concatBytes(
+    enc.encode('Content-Encoding: aes128gcm'), new Uint8Array([0, 1])))).slice(0, 16);
+  const nonce = (await hmacSha256(prk, concatBytes(
+    enc.encode('Content-Encoding: nonce'), new Uint8Array([0, 1])))).slice(0, 12);
+  const aesKey = await subtle.importKey('raw', cek, { name:'AES-GCM' }, false, ['encrypt']);
+  const cipher = new Uint8Array(await subtle.encrypt(
+    { name:'AES-GCM', iv:nonce, tagLength:128 }, aesKey,
+    concatBytes(plain, new Uint8Array([2])))); // فاصل حشو أخير 0x02
+  const header = new Uint8Array(21 + senderPublic.length);
+  header.set(salt, 0);
+  new DataView(header.buffer).setUint32(16, 4096);
+  header[20] = senderPublic.length;
+  header.set(senderPublic, 21);
+  return concatBytes(header, cipher);
+}
+/** ترويسة Authorization ‏VAPID ‏(RFC 8292): JWT ‏ES256 بـaud أصل الـendpoint. */
+export async function vapidAuthorization(endpoint, opts = {}) {
+  let aud;
+  try { aud = new URL(endpoint).origin; } catch (_) { return null; }
+  const nowSec = Math.floor((opts.nowMs ?? Date.now()) / 1000);
+  const header = base64UrlEncode(enc.encode(JSON.stringify({ typ:'JWT', alg:'ES256' })));
+  const claims = base64UrlEncode(enc.encode(JSON.stringify({
+    aud, exp: nowSec + 12 * 3600, sub: opts.subject || WEB_PUSH_SUBJECT })));
+  const signingInput = header + '.' + claims;
+  const publicBytes = base64UrlDecode(WEB_PUSH_VAPID_PUBLIC_KEY);
+  const privateKey = await subtle.importKey('jwk', {
+    kty:'EC', crv:'P-256', d: opts.privateKey || WEB_PUSH_VAPID_PRIVATE_KEY,
+    x:base64UrlEncode(publicBytes.slice(1, 33)),
+    y:base64UrlEncode(publicBytes.slice(33, 65)),
+  }, { name:'ECDSA', namedCurve:'P-256' }, false, ['sign']);
+  const signature = new Uint8Array(await subtle.sign(
+    { name:'ECDSA', hash:'SHA-256' }, privateKey, enc.encode(signingInput)));
+  return 'vapid t=' + signingInput + '.' + base64UrlEncode(signature)
+    + ', k=' + WEB_PUSH_VAPID_PUBLIC_KEY;
+}
+/**
+ * طلب POST جاهز لـfetch إلى endpoint الطرف، أو null.
+ * ملحوظة: خدمة دفع Apple قد لا تسمح بـCORS من المتصفح فيفشل الإرسال
+ * المباشر بصمت عند المُرسِل؛ عندها يبقى ntfy هو الاحتياطي العامل.
+ */
+export async function webPushRequest(sub, kind, opts = {}) {
+  const clean = normalizePushSub(sub);
+  const payload = webPushPayload(kind);
+  if (!clean || !payload) return null;
+  const body = await encryptWebPushPayload(clean, JSON.stringify(payload), opts);
+  const authorization = await vapidAuthorization(clean.endpoint, opts);
+  if (!body || !authorization) return null;
+  return { url: clean.endpoint, init:{ method:'POST',
+    headers:{ 'Authorization':authorization,
+      'TTL':String(webPushTtl(kind)), 'Urgency':'high',
+      'Content-Encoding':'aes128gcm',
+      'Content-Type':'application/octet-stream' },
+    body } };
 }
