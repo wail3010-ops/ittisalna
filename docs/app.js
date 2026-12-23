@@ -122,6 +122,7 @@ async function handleMqttMessage(topic, payload, retained) {
   else if (msg.type === 'contact' || (msg.type && msg.type.startsWith('chat'))) handleChat(msg, from, fromName);
   else if (msg.type === 'add_request') handleAddRequest(from, fromName, msg.ts || Date.now());
   else if (msg.type === 'offer') onOffer(msg, from, fromName);
+  else if (msg.type === 'ringing') onRinging(msg, from);
   else if (msg.type === 'answer') onAnswer(msg);
   else if (msg.type === 'ice') onIce(msg);
   else if (msg.type === 'reject' || msg.type === 'bye') onByeReject(msg, from, fromName);
@@ -222,42 +223,56 @@ const b64encode = buf => { let s=''; const b=new Uint8Array(buf);
 const b64decode = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
 const pendingChunks = {}; // msgId -> {meta, parts:{}, from}
 
-async function publishChatMessage(m) {
-  if (m.kind === 'voice') return publishVoice(m);
-  if (m.kind === 'contact') {
-    const ok = await sendEncrypted(m.peer,
-      P.contactCardMessage({ id:m.id, cardName:m.cardName, cardCode:m.cardCode,
-        ts:m.time, from:myCode(), fromName:S.name || 'مستخدم آيفون' }),
-      await P.chatTopicFor(m.peer, myCode(), m.id), true);
-    if (ok && m.status === 'pending') m.status = 'sent';
-    save(); renderChat(); return;
-  }
-  const ok = await sendEncrypted(m.peer, { type:'chat', kind:'text', msgId:m.id, body:m.body, ts:m.time },
-    await P.chatTopicFor(m.peer, myCode(), m.id), true);
-  if (ok && m.status === 'pending') m.status = 'sent';
+// نشر رسالة واحدة في كل مرة: الإرسال الأول وإعادة الاتصال والضغط على
+// «إعادة الإرسال» قد تتزامن، والحارس يمنع نشرها مرتين.
+const publishing = new Set();
+function finishPublish(m, ok) {
+  // لا تُخفِّض حالة وصلت أبعد (تأكيد الاستلام قد يسبق عودة النشر):
+  // المنشورة retained عند الوسيط = «أُرسلت — بانتظار الاستلام» حتى لو
+  // كان الطرف مغلقًا؛ الفشل الحقيقي وحده يظهر زر إعادة الإرسال.
+  if (m.status === 'pending' || m.status === 'failed')
+    m.status = P.chatStatusAfterPublish(ok, connected);
   save(); renderChat();
 }
+async function publishChatMessage(m) {
+  if (publishing.has(m.id)) return;
+  publishing.add(m.id);
+  try {
+    if (m.kind === 'voice') { await publishVoice(m); return; }
+    const ok = m.kind === 'contact'
+      ? await sendEncrypted(m.peer,
+          P.contactCardMessage({ id:m.id, cardName:m.cardName, cardCode:m.cardCode,
+            ts:m.time, from:myCode(), fromName:S.name || 'مستخدم آيفون' }),
+          await P.chatTopicFor(m.peer, myCode(), m.id), true)
+      : await sendEncrypted(m.peer, { type:'chat', kind:'text', msgId:m.id, body:m.body, ts:m.time },
+          await P.chatTopicFor(m.peer, myCode(), m.id), true);
+    finishPublish(m, ok);
+  } finally { publishing.delete(m.id); }
+}
 async function publishVoice(m) {
-  const blob = await voiceGet(m.id); if (!blob) return;
+  const blob = await voiceGet(m.id);
+  if (!blob) { finishPublish(m, false); return; }
   const data = new Uint8Array(await blob.arrayBuffer());
   const total = Math.max(1, Math.ceil(data.length / P.CHUNK_BYTES));
   m.chunks = total;
   if (!await sendEncrypted(m.peer, { type:'chat', kind:'voice', msgId:m.id, duration:m.duration,
       chunks:total, size:data.length, ts:m.time },
-      await P.chatTopicFor(m.peer, myCode(), m.id), true)) return;
+      await P.chatTopicFor(m.peer, myCode(), m.id), true)) { finishPublish(m, false); return; }
   for (let i = 0; i < total; i++) {
     const part = data.subarray(i * P.CHUNK_BYTES, (i + 1) * P.CHUNK_BYTES);
     if (!await sendEncrypted(m.peer, { type:'chat_chunk', msgId:m.id, idx:i, total,
         ts:m.time, data:b64encode(part) },
-        await P.chatTopicFor(m.peer, myCode(), m.id + '-' + i), true)) return;
+        await P.chatTopicFor(m.peer, myCode(), m.id + '-' + i), true)) { finishPublish(m, false); return; }
     m.progress = Math.round((i + 1) / total * 100); renderChat();
   }
-  if (m.status === 'pending') m.status = 'sent';
-  save(); renderChat();
+  finishPublish(m, true);
 }
 function flushOutbox() {
+  // فقط ما لم يُنشر فعلًا (pending/failed). «أُرسلت» محفوظة retained عند
+  // الوسيط وتنتظر الطرف، فإعادة نشرها عند كل اتصال عبث وقد تُحيي رسالة
+  // استلمها الطرف ومسحها إن ضاع تأكيد الاستلام.
   for (const list of Object.values(S.chats))
-    for (const m of list) if (m.mine && m.status !== 'read' && m.status !== 'delivered') publishChatMessage(m);
+    for (const m of list) if (P.shouldRepublishChat(m)) publishChatMessage(m);
 }
 function sendContactCard(peer, cardName, cardCode) {
   const m = { id:newMsgId(), peer:P.normalizeCode(peer), mine:true, kind:'contact',
@@ -274,7 +289,7 @@ async function sendVoice(peer, blob, duration) {
   const m = { id:newMsgId(), peer:P.normalizeCode(peer), mine:true, kind:'voice', duration,
     time:Date.now(), status:'pending', progress:0 };
   await voicePut(m.id, blob);
-  chatOf(peer).push(m); save(); publishVoice(m); renderChat();
+  chatOf(peer).push(m); save(); publishChatMessage(m); renderChat();
 }
 async function ackChat(from, msgId) { sendInbox(from, { type:'chat_ack', msgId }); }
 async function handleChat(msg, from, fromName) {
@@ -358,7 +373,8 @@ async function sendReadReceipt(peer) {
 
 // ---------- المكالمات (WebRTC) ----------
 const call = { state:'idle', pc:null, stream:null, peer:'', peerName:'', callId:'',
-  outgoing:false, pendingIce:[], remoteSet:false, timer:null, startedAt:0, dc:null };
+  outgoing:false, pendingIce:[], remoteSet:false, timer:null, startedAt:0, dc:null,
+  ringingAck:false, ackTimer:null };
 const endedCalls = new Set();
 const hangup = { callId:'', to:'', type:'bye', reason:null, timer:null, attempts:0 };
 let ringtone = null;
@@ -453,7 +469,8 @@ async function startCall(code, name) {
     renderCall(); setTimeout(() => { ui.callMessage=''; renderCall(); }, 4000); return; }
   call.peer = P.normalizeCode(code); call.peerName = name || contactName(code);
   call.callId = newMsgId(); call.outgoing = true; call.pendingIce = []; call.remoteSet = false; adoptEarlyIce();
-  setCallState('calling', 'جارٍ الاتصال بـ ' + call.peerName + '…');
+  call.ringingAck = false; clearTimeout(call.ackTimer);
+  setCallState('calling', P.outgoingCallLabel(call.peerName, false, 0));
   try {
     call.stream = await getMic();
     call.pc = newPc();
@@ -467,15 +484,34 @@ async function startCall(code, name) {
       { type:'offer', callId:call.callId, sdp:P.mungeSdp(call.pc.localDescription.sdp) });
     if (!sent) { endCallLocal('تعذّر إرسال طلب الاتصال، تحقق من الإنترنت'); return; }
     armCallTimeout(45000);
+    // إن لم يصل تأكيد رنين خلال 8 ثوانٍ فالعرض لم يصل على الأرجح
+    // (التطبيق مغلق/لا إنترنت عنده، أو نسخته قديمة لا ترسل التأكيد).
+    const cid = call.callId;
+    clearTimeout(call.ackTimer);
+    call.ackTimer = setTimeout(() => {
+      if (call.state === 'calling' && call.callId === cid && !call.ringingAck)
+        setCallState('calling', P.outgoingCallLabel(call.peerName, false, P.RINGING_ACK_TIMEOUT_MS));
+    }, P.RINGING_ACK_TIMEOUT_MS);
   } catch (e) {
     endCallLocal(call.stream ? 'تعذّر بدء المكالمة (' + (e.name || e) + ')' : micErrorMessage(e));
   }
 }
+// تأكيد للمتصل أن عرضه وصل ويرنّ هنا فعلًا (واجهة رنين أو شريط انتظار)
+function sendRingingAck(to, cid) {
+  sendInbox(to, P.ringingMessage({ callId:cid, from:myCode(),
+    fromName:S.name || 'مستخدم آيفون', ts:Date.now() }));
+}
+function onRinging(msg, from) {
+  if (call.state !== 'calling' || msg.callId !== call.callId || from !== call.peer) return;
+  call.ringingAck = true; clearTimeout(call.ackTimer);
+  setCallState('calling', P.outgoingCallLabel(call.peerName, true, 0));
+}
 function onOffer(msg, from, fromName) {
   const cid = msg.callId;
   if (endedCalls.has(cid)) { sendAck(from, cid); return; }
+  if (cid === call.callId && call.state === 'ringing') { sendRingingAck(from, cid); return; } // تكرار: التأكيد الأول قد ضاع
   if (cid === call.callId && call.state !== 'idle') return; // تكرار عرض المكالمة الحالية
-  if (waiting && cid === waiting.callId) return; // تكرار عرض مكالمة الانتظار
+  if (waiting && cid === waiting.callId) { sendRingingAck(from, cid); return; } // تكرار عرض الانتظار
   upsertContact(fromName, from);
   const action = P.callWaitingAction(call.state, !!waiting, from === call.peer);
   if (action === 'busy') {
@@ -490,12 +526,13 @@ function onOffer(msg, from, fromName) {
       expiresAt:Date.now() + P.WAITING_TIMEOUT_MS, timer:null };
     waiting.timer = setTimeout(() => expireWaiting(cid), P.WAITING_TIMEOUT_MS);
     notify('مكالمة واردة أثناء مكالمة', fromName);
-    startWaitingBeep(); renderCall(); return;
+    startWaitingBeep(); renderCall(); sendRingingAck(from, cid); return;
   }
   call.peer = from; call.peerName = fromName; call.callId = cid; call.outgoing = false;
   call.pendingOffer = msg.sdp; call.pendingIce = []; call.remoteSet = false; adoptEarlyIce();
   setCallState('ringing', '📞 مكالمة واردة من ' + fromName);
   notify('مكالمة واردة', fromName); startRingtone();
+  sendRingingAck(from, cid);
   armCallTimeout(45000);
 }
 // إنهاء مكالمة الانتظار محليًا (رفض/إلغاء/مهلة) مع تسجيلها في السجل
@@ -548,6 +585,7 @@ function promoteWaiting() {
   ui.callMessage = '';
   setCallState('ringing', '📞 مكالمة واردة من ' + w.peerName);
   notify('مكالمة واردة', w.peerName); startRingtone();
+  sendRingingAck(w.peer, w.callId); // صارت رنينًا عاديًا الآن
   armCallTimeout(Math.max(1000, w.expiresAt - Date.now()));
 }
 async function acceptCall() {
@@ -581,7 +619,8 @@ async function onAnswer(msg) {
     await call.pc.setRemoteDescription({ type:'answer', sdp:msg.sdp });
   } catch (e) { endCallLocal('تعذّر إكمال الاتصال (' + (e.name || e) + ')'); return; }
   call.remoteSet = true; flushIce();
-  setCallState('connecting', 'جارٍ الاتصال…');
+  clearTimeout(call.ackTimer);
+  setCallState('connecting', 'جارٍ إكمال الاتصال…');
   armCallTimeout(30000);
 }
 // مرشحات ICE قد تسبق العرض/الجواب: احفظها برقم المكالمة بدل حذفها
@@ -663,7 +702,8 @@ function endCallLocal(message, forceKind) {
   const kind = forceKind || (call.outgoing ? 'outgoing' : (dur ? 'incoming' : 'missed'));
   addHistory(call.peerName, call.peer, kind, dur);
   endedCalls.add(call.callId);
-  stopRingtone(); clearTimeout(call.timer); clearInterval(dcPingTimer); ui.audioBlocked = false;
+  stopRingtone(); clearTimeout(call.timer); clearTimeout(call.ackTimer); call.ringingAck = false;
+  clearInterval(dcPingTimer); ui.audioBlocked = false;
   try { call.stream && call.stream.getTracks().forEach(t => t.stop()); } catch(_){}
   try { call.pc && call.pc.close(); } catch(_){}
   Object.assign(call, { state:'idle', pc:null, stream:null, dc:null, startedAt:0, pendingOffer:null });
@@ -725,8 +765,6 @@ const KIND = { incoming:'📥 واردة', outgoing:'📤 صادرة', missed:'�
 const fmtTime = t => new Date(t).toLocaleString('ar', { day:'numeric', month:'numeric', hour:'numeric', minute:'2-digit' });
 const unread = code => chatOf(code).filter(m => !m.mine && !m.read).length;
 const totalUnread = () => S.contacts.reduce((n,c) => n + unread(c.code), 0);
-const ticks = m => m.status === 'read' ? '<span class="read">✓✓</span>'
-  : m.status === 'delivered' ? '✓✓' : m.status === 'sent' ? '✓' : '⏳';
 
 function linkify(text) {
   return esc(text).replace(/(https?:\/\/[^\s<]+|www\.[^\s<]+)/g, u => {
@@ -752,7 +790,10 @@ function renderTabs() {
     if (b.dataset.tab === 'chat') b.innerHTML = `💬 الدردشة${u ? ` <b class="badge">${u}</b>` : ''}`;
   });
 }
-function renderPresence() { if (!ui.chatPeer) { renderCalls(); renderChatList(); renderContacts(); }
+function renderPresence() {
+  const cp = $('#callPresence');
+  if (cp && call.peer) cp.textContent = presenceLabel(call.peer) || 'حالة الطرف الآخر غير معروفة';
+  if (!ui.chatPeer) { renderCalls(); renderChatList(); renderContacts(); }
   else { const el = $('#chatPresence'); if (el) el.textContent = presenceLabel(ui.chatPeer); } }
 function renderCalls() {
   const el = $('#callsList'); if (!el) return;
@@ -934,7 +975,9 @@ function renderChat() {
       ? (m.status === 'receiving' ? '🎤 جارٍ استلام رسالة صوتية…'
         : `<button class="btn small alt" data-play="${m.id}">▶ تشغيل</button> 🎤 ${m.duration || ''} ث${m.mine && m.progress != null && m.status==='pending' ? ' • جارٍ الإرسال ' + m.progress + '%' : ''}`)
       : linkify(m.body)}
-    <div class="meta">${fmtTime(m.time)} ${m.mine ? ticks(m) : ''}</div></div>`).join('');
+    <div class="meta">${fmtTime(m.time)} ${m.mine ? esc(P.chatStatusLabel(m)) : ''}</div>
+    ${m.mine && m.status === 'failed'
+      ? `<button class="btn small alt" data-retry="${m.id}">↻ إعادة الإرسال</button>` : ''}</div>`).join('');
   $('#messages').scrollTop = $('#messages').scrollHeight;
 }
 function renderCall() {
@@ -945,6 +988,8 @@ function renderCall() {
   }
   bar.hidden = false;
   bar.innerHTML = `<span>${esc(ui.callLabel)}</span>` +
+    (call.outgoing && (call.state === 'calling' || call.state === 'connecting')
+      ? `<div class="muted" id="callPresence" style="flex-basis:100%">${esc(presenceLabel(call.peer) || 'حالة الطرف الآخر غير معروفة')}</div>` : '') +
     (call.state === 'ringing'
       ? '<button class="btn green" id="acceptBtn">✅ رد</button><button class="btn danger" id="rejectBtn">🚫 رفض</button>'
       : '<button class="btn danger" id="hangBtn">📵 إنهاء</button>') +
@@ -975,7 +1020,7 @@ document.addEventListener('click', async e => {
     del = e.target.closest('[data-del]'), acc = e.target.closest('[data-accept]'),
     dec = e.target.closest('[data-decline]'), play = e.target.closest('[data-play]'),
     shareCard = e.target.closest('[data-sharecard]'), addCard = e.target.closest('[data-addcard]'),
-    pick = e.target.closest('[data-pick]');
+    pick = e.target.closest('[data-pick]'), retry = e.target.closest('[data-retry]');
   if (callBtn) startCall(callBtn.dataset.call, callBtn.dataset.name);
   if (chatBtn) openChat(chatBtn.dataset.chat);
   if (del && confirm('حذف هذه الجهة؟')) { S.contacts = S.contacts.filter(c => c.code !== del.dataset.del); save(); render(); }
@@ -993,6 +1038,9 @@ document.addEventListener('click', async e => {
     sendAddRequest(addCard.dataset.addcard); render(); }
   if (pick && pendingCard) { const { cardName, cardCode } = pendingCard; closePicker();
     sendContactCard(pick.dataset.pick, cardName, cardCode); openChat(pick.dataset.pick); }
+  if (retry && ui.chatPeer) { // إعادة نشر بنفس msgId/الموضوع فلا تتكرر عند الطرف
+    const m = chatOf(ui.chatPeer).find(x => x.id === retry.dataset.retry);
+    if (m && m.status === 'failed') { m.status = 'pending'; save(); renderChat(); publishChatMessage(m); } }
   if (e.target.id === 'pickerClose' || e.target.id === 'picker') closePicker();
 });
 function openChat(code) {

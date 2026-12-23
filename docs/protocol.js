@@ -11,6 +11,8 @@
 //  - الرسالة JSON: {type, from, fromName, callId, ts, ...}
 //    الأنواع: offer{sdp} answer{sdp} ice{mid,mline,candidate}
 //             reject{reason:busy|declined} bye bye_ack add_request
+//             ringing (تأكيد أن العرض وصل ويرنّ عند المستقبِل؛
+//             أندرويد القديم لا يعرفه فيتجاهله بلا أي أثر)
 // يعمل في المتصفح وفي Node (WebCrypto) حتى يُختبر آليًا بنفس الكود.
 
 const subtle = globalThis.crypto && globalThis.crypto.subtle;
@@ -212,4 +214,44 @@ export function callWaitingAction(state, hasWaiting, samePeer) {
       && (state === 'inCall' || state === 'connecting' || state === 'calling'))
     return 'wait';
   return 'busy'; // رنين وارد لم يُردّ بعد، أو انتظار ممتلئ، أو نفس الطرف الحالي
+}
+
+// تأكيد الرنين (ringing ack): عند وصول عرض وظهور واجهة الرنين — أو شريط
+// انتظار المكالمة — يرسل المستقبِل {type:'ringing',callId,from,ts} مشفرًا
+// إلى بريد المتصل، فيعرف أن هاتف الطرف الآخر يرنّ فعلًا لا أن الطلب ضاع.
+// إضافة آمنة للخلف: أندرويد القديم يوجّه حسب type ولا فرع لهذا النوع
+// فيتجاهله تمامًا (لا رفض ولا إنهاء ولا سجل).
+export const RINGING_ACK_TIMEOUT_MS = 8000;
+export function ringingMessage({ callId, from, fromName, ts }) {
+  return { type:'ringing', callId: String(callId || ''),
+    from: normalizeCode(from), fromName: fromName || '', ts: ts || 0 };
+}
+/** نص حالة المكالمة الصادرة: قبل التأكيد/بعده/عند تأخره. */
+export function outgoingCallLabel(peerName, ringingAck, waitedMs) {
+  if (ringingAck) return 'يرن الآن عند الطرف الآخر 🔔';
+  if (waitedMs >= RINGING_ACK_TIMEOUT_MS)
+    return 'لم يصل الاتصال بعد — قد يكون التطبيق مغلقًا أو غير متصل بالإنترنت';
+  return 'جاري الاتصال بـ ' + (peerName || 'الطرف الآخر') + '…';
+}
+
+// حالة إرسال رسائل الدردشة: الرسالة المنشورة retained عند الوسيط «أُرسلت»
+// وتنتظر تأكيد الاستلام (chat_ack) حتى لو كان الطرف مغلقًا — لا تُعاد
+// كتابتها عند كل إعادة اتصال. إعادة النشر فقط لما لم يُنشر فعلًا
+// (pending بانتظار الاتصال، أو failed فشل نشرها وهي متصلة)، وبنفس
+// msgId والموضوع المحفوظ نفسه فلا تتكرر عند المستقبِل (يُزال تكرارها بـid).
+export function chatStatusAfterPublish(ok, isConnected) {
+  return ok ? 'sent' : (isConnected ? 'failed' : 'pending');
+}
+export function shouldRepublishChat(m) {
+  return !!m && !!m.mine && (m.status === 'pending' || m.status === 'failed');
+}
+export function chatStatusLabel(m) {
+  if (!m || !m.mine) return '';
+  switch (m.status) {
+    case 'read': return '✓✓ قُرئت';
+    case 'delivered': return '✓✓ تم الاستلام';
+    case 'sent': return '✓ أُرسلت — بانتظار الاستلام';
+    case 'failed': return '⚠️ تعذّر الإرسال';
+    default: return '⏳ جارٍ الإرسال…';
+  }
 }
