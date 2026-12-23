@@ -124,6 +124,10 @@ html[data-theme=dark] .bubble .sender{color:#4db6ac}
 #groupModal[hidden]{display:none}
 #groupModal .card{max-width:460px;width:100%;max-height:calc(var(--vvh) - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 40px);overflow-y:auto;-webkit-overflow-scrolling:touch}
 #groupModal input[type=text]{width:100%;font-size:17px;padding:11px;border-radius:12px;border:1px solid var(--border);background:var(--bg);color:var(--text);margin:8px 0}
+#inviteLanding{position:fixed;top:var(--vvtop);left:0;right:0;height:100vh;height:-webkit-fill-available;height:100dvh;height:var(--vvh);background:var(--bg);z-index:25;display:flex;align-items:center;justify-content:center;padding:calc(20px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left))}
+#inviteLanding[hidden]{display:none}
+#inviteLanding .card{max-width:420px;width:100%;text-align:center}
+#inviteLanding .btn{display:block;width:100%;margin:10px 0;text-decoration:none;box-sizing:border-box}
 .checkrow{display:flex;align-items:center;gap:10px;padding:12px;border:1px solid var(--border);border-radius:12px;margin-bottom:8px;font-size:17px;cursor:pointer}
 .checkrow input{width:22px;height:22px;flex:none}
 .checkrow span{flex:1;min-width:0;overflow-wrap:anywhere}
@@ -274,6 +278,17 @@ button{min-height:44px}
     <p class="note">مكالمات ودردشة مجانية للعائلة والأصدقاء.<br>اكتب اسمك للبدء، وسيُنشأ لك رمز دعوة خاص.</p>
     <input id="setupName" placeholder="اسمك">
     <button class="btn" id="setupBtn" style="width:100%">بدء</button>
+  </div>
+</div>
+
+<div id="inviteLanding" hidden>
+  <div class="card">
+    <h1>📞 اتصالنا</h1>
+    <p class="note" id="inviteLandingText"></p>
+    <a class="btn" id="inviteOpenApp" href="#">📱 فتح في تطبيق اتصالنا</a>
+    <a class="btn alt" id="inviteDownload" href="https://github.com/wail3010-ops/ittisalna/releases/latest/download/FamilyCall.apk">⬇️ تحميل التطبيق للأندرويد</a>
+    <button class="btn alt" id="inviteWeb" type="button">🌐 المتابعة في المتصفح</button>
+    <p class="note">إن كان التطبيق مثبّتًا عندك افتح الدعوة فيه، وإن لم يكن حمّله أولًا ثم افتح الرابط من جديد.</p>
   </div>
 </div>
 

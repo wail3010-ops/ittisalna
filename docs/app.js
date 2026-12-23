@@ -3407,6 +3407,40 @@ function contactCardHtml(m) {
     <div class="muted" dir="ltr">${P.formatCode(code)}</div>${btn}</div>`;
 }
 // ---------- إضافة صديق بالباركود/الرابط ----------
+// صفحة توجيه ذكية: رابط دعوة (#add/#family) على أندرويد يعرض بطاقة
+// عربية أولًا (فتح في التطبيق/تحميله/المتابعة في المتصفح)؛ آيفون
+// وكمبيوتر يكملان تدفق الويب مباشرة. اختيار «المتابعة في المتصفح»
+// يعيد التدفق الحالي كما هو (إعداد الاسم ثم طلب الإضافة/الانضمام).
+let inviteLandingShownFor = '';
+function maybeShowInviteLanding() {
+  const invite = P.parseInviteHash(location.hash);
+  if (!invite || P.inviteLandingKind(location.hash, navigator.userAgent) !== 'android-card')
+    return false;
+  const key = invite.kind + ':' + invite.code;
+  if (inviteLandingShownFor === key && !$('#inviteLanding').hidden) return true;
+  inviteLandingShownFor = key;
+  $('#inviteLandingText').textContent = invite.kind === 'family'
+    ? 'دعوة للانضمام إلى مجموعة «' + invite.name + '» في اتصالنا.'
+    : 'دعوة لإضافة «' + (invite.name || 'صديق جديد') + '» إلى جهاتك في اتصالنا.';
+  const open = $('#inviteOpenApp');
+  open.textContent = P.INVITE_LANDING_TEXT.openApp;
+  open.href = P.buildAndroidIntentUrl(invite);
+  open.onclick = () => { // بديل الرابط العميق إن لم يتعامل المتصفح مع intent
+    setTimeout(() => { if (!document.hidden) location.href = P.buildAppDeepLink(invite); }, 600);
+  };
+  const dl = $('#inviteDownload');
+  dl.textContent = P.INVITE_LANDING_TEXT.download;
+  dl.href = P.ANDROID_APK_URL;
+  const web = $('#inviteWeb');
+  web.textContent = P.INVITE_LANDING_TEXT.web;
+  web.onclick = () => {
+    $('#inviteLanding').hidden = true;
+    processPendingAdd(); processPendingFamily();
+  };
+  $('#inviteLanding').hidden = false;
+  return true;
+}
+const inviteLandingVisible = () => !$('#inviteLanding').hidden;
 let pendingAdd = P.parseAddLink(location.hash);
 function clearAddHash() {
   if (location.hash) history.replaceState(null, '', location.pathname + location.search);
@@ -3426,15 +3460,19 @@ function promptAddFriend(add) {
   }
 }
 function processPendingAdd() {
+  if (inviteLandingVisible()) return; // بطاقة التوجيه أولًا على أندرويد
   if (!pendingAdd || !S.name) return; // ننتظر إتمام الإعداد/الاسم أولًا
   const add = pendingAdd; pendingAdd = null; clearAddHash();
   setTimeout(() => promptAddFriend(add), 300);
 }
 window.addEventListener('hashchange', () => {
   const add = P.parseAddLink(location.hash);
-  if (add) { pendingAdd = add; processPendingAdd(); }
+  if (add) pendingAdd = add;
   const fam = P.parseFamilyLink(location.hash);
-  if (fam) { pendingFamily = fam; processPendingFamily(); }
+  if (fam) pendingFamily = fam;
+  if ((add || fam) && maybeShowInviteLanding()) return;
+  if (add) processPendingAdd();
+  if (fam) processPendingFamily();
 });
 // رابط دعوة مجموعة #family=<CODE>&name=<groupName>: يُطلب الانضمام عند
 // الفتح (بعد إتمام الإعداد/الاسم إن كان أول فتح).
@@ -3453,6 +3491,7 @@ function promptJoinFamily(fam) {
     joinFamilyGroup(fam.name, fam.code);
 }
 function processPendingFamily() {
+  if (inviteLandingVisible()) return; // بطاقة التوجيه أولًا على أندرويد
   if (!pendingFamily || !S.name) return;
   const fam = pendingFamily; pendingFamily = null; clearAddHash();
   setTimeout(() => promptJoinFamily(fam), 300);
@@ -4163,6 +4202,7 @@ if (!S.name) {
   };
 } else connectMqtt();
 applyTheme(); render();
+maybeShowInviteLanding(); // دعوة على أندرويد: بطاقة التوجيه قبل أي طلب
 processPendingAdd();
 processPendingFamily();
 // ارتفاع المنطقة المرئية فعليًا (سفاري/PWA + لوحة المفاتيح) حتى لا يُقصّ شريط الكتابة أسفل الشاشة

@@ -208,6 +208,53 @@ export function parseScannedQr(input) {
   return { code, name: '' };
 }
 
+// ---------- صفحة توجيه ذكية لروابط الدعوة ----------
+// رابط دعوة صديق/مجموعة يُفتح على أندرويد: بطاقة عربية أولًا تخيّر بين
+// فتح تطبيق أندرويد المثبّت (رابط عميق ittisalna:// مع بديل intent)،
+// أو تحميل التطبيق، أو المتابعة في المتصفح. آيفون/كمبيوتر: تدفق الويب
+// مباشرة (APK لا يدعمهما).
+export const ANDROID_APK_URL =
+  'https://github.com/wail3010-ops/ittisalna/releases/latest/download/FamilyCall.apk';
+export const ANDROID_PACKAGE = 'app.familycall';
+export function isAndroidUA(ua) {
+  return /Android/i.test(String(ua ?? ''));
+}
+/** دعوة من هاش الرابط: {kind:'add'|'family',code,name} أو null. */
+export function parseInviteHash(input) {
+  const add = parseAddLink(input);
+  if (add) return { kind:'add', code:add.code, name:add.name };
+  const fam = parseFamilyLink(input);
+  if (fam) return { kind:'family', code:fam.code, name:fam.name };
+  return null;
+}
+/** 'android-card' لأندرويد مع دعوة صالحة، 'web' لغيره، null بلا دعوة. */
+export function inviteLandingKind(input, ua) {
+  if (!parseInviteHash(input)) return null;
+  return isAndroidUA(ua) ? 'android-card' : 'web';
+}
+function inviteQuery(invite) {
+  return 'code=' + encodeURIComponent(normalizeCode(invite.code))
+    + '&name=' + encodeURIComponent(String(invite.name || '').trim());
+}
+/** رابط عميق يفتح تطبيق أندرويد: ittisalna://add|family?code=..&name=.. */
+export function buildAppDeepLink(invite) {
+  if (!invite || (invite.kind !== 'add' && invite.kind !== 'family')) return '';
+  return 'ittisalna://' + invite.kind + '?' + inviteQuery(invite);
+}
+/** رابط intent لأندرويد/كروم: يفتح التطبيق إن ثُبّت، وإلا يحوّل
+ *  لتحميل APK الثابت (browser_fallback_url). */
+export function buildAndroidIntentUrl(invite) {
+  if (!invite || (invite.kind !== 'add' && invite.kind !== 'family')) return '';
+  return 'intent://' + invite.kind + '?' + inviteQuery(invite)
+    + '#Intent;scheme=ittisalna;package=' + ANDROID_PACKAGE
+    + ';S.browser_fallback_url=' + encodeURIComponent(ANDROID_APK_URL) + ';end';
+}
+export const INVITE_LANDING_TEXT = {
+  openApp: '📱 فتح في تطبيق اتصالنا',
+  download: '⬇️ تحميل التطبيق للأندرويد',
+  web: '🌐 المتابعة في المتصفح',
+};
+
 // قناة التحكم DataChannel — نفس صيغة أندرويد النصية حرفيًا:
 // "ping <callId>" نبضة، و"bye <callId>" إنهاء داخل قناة الوسائط.
 export const dcPingMessage = callId => 'ping ' + callId;
