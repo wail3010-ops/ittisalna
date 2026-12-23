@@ -5310,11 +5310,17 @@ function gameBoardHtml(game) {
   switch (game.kind) {
     case 'tictactoe': {
       const myMark = st.marks[myCode()];
-      return `<p class="center">أنت <b>${myMark}</b> — ${esc(gameStatusText(game))}</p>
-        <div class="gamegrid" style="grid-template-columns:repeat(3,1fr)">
+      const markCls = m => m === 'X' ? 'mark-x' : m === 'O' ? 'mark-o' : '';
+      const turnMark = st.status === 'playing' ? st.marks[st.turn] : '';
+      const turnHtml = turnMark
+        ? ` <span class="ttt-turn ${markCls(turnMark)}">دور ${turnMark}</span>` : '';
+      return `<p class="center">أنت <b class="ttt-mark ${markCls(myMark)}">${myMark}</b>
+        — ${esc(gameStatusText(game))}${turnHtml}</p>
+        <div class="gamegrid tttgrid" style="grid-template-columns:repeat(3,1fr)">
         ${st.board.map((v, i) => `<button data-gmove="cell" data-v="${i}"
-          class="${st.line?.includes(i) ? 'win' : ''}"
-          ${v || !isMyGameTurn(game) ? 'disabled' : ''}>${v === 'X' ? '❌' : v === 'O' ? '⭕' : ''}</button>`).join('')}
+          class="${markCls(v)}${st.line?.includes(i) ? ' win' : ''}"
+          aria-label="${v ? v : 'خلية فارغة'}"
+          ${v || !isMyGameTurn(game) ? 'disabled' : ''}>${v || ''}</button>`).join('')}
         </div>`;
     }
     case 'connect4': {

@@ -179,6 +179,24 @@ button{min-height:44px}
 .gamegrid button{min-height:64px;font-size:34px;border-radius:14px;border:2px solid var(--border);background:var(--card);color:var(--text);cursor:pointer}
 .gamegrid button:disabled{opacity:.85;cursor:default}
 .gamegrid button.win{border-color:#2e7d32;background:#c8e6c9}
+.tttgrid{direction:ltr}
+.tttgrid button{font-size:44px;font-weight:900;line-height:1}
+.tttgrid button.mark-x{color:#00838f}
+.tttgrid button.mark-o{color:#e65100}
+.tttgrid button.mark-x.win{border-color:#00838f;background:#b2ebf2;box-shadow:0 0 0 2px #00838f inset,0 0 14px #00acc188}
+.tttgrid button.mark-o.win{border-color:#e65100;background:#ffe0b2;box-shadow:0 0 0 2px #e65100 inset,0 0 14px #fb8c0088}
+.ttt-mark{font-weight:900}
+.ttt-mark.mark-x{color:#00838f}
+.ttt-mark.mark-o{color:#e65100}
+.ttt-turn{display:inline-block;border:2px solid;border-radius:999px;padding:2px 12px;font-weight:bold}
+.ttt-turn.mark-x{color:#006064;border-color:#00838f;background:#e0f7fa}
+.ttt-turn.mark-o{color:#bf360c;border-color:#e65100;background:#fff3e0}
+html[data-theme=dark] .tttgrid button.mark-x,html[data-theme=dark] .ttt-mark.mark-x{color:#26c6da}
+html[data-theme=dark] .tttgrid button.mark-o,html[data-theme=dark] .ttt-mark.mark-o{color:#ffa726}
+html[data-theme=dark] .tttgrid button.mark-x.win{background:#004d5a;border-color:#26c6da}
+html[data-theme=dark] .tttgrid button.mark-o.win{background:#5d2c00;border-color:#ffa726}
+html[data-theme=dark] .ttt-turn.mark-x{color:#80deea;border-color:#26c6da;background:#00363d}
+html[data-theme=dark] .ttt-turn.mark-o{color:#ffcc80;border-color:#ffa726;background:#4a2400}
 .smallgrid{gap:2px;max-width:440px}
 .smallgrid button{min-height:0;aspect-ratio:1;font-size:15px;padding:0;border-radius:6px}
 .grid2048 button{font-size:22px;font-weight:bold}
