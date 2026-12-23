@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>اتصالنا</title>
+<meta name="description" content="مكالمات صوتية ودردشة مجانية بين العائلة والأصدقاء عبر الإنترنت، باستهلاك بيانات قليل جدًا.">
+<meta name="theme-color" content="#00695c">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="اتصالنا">
+<style>
+:root{--teal:#00695c;--teal2:#00897b;--bg:#f4f7f6;--card:#fff;--text:#212121;--muted:#616161;
+--bubble-mine:#c8e6c9;--bubble-theirs:#fff;--link:#1565c0;--red:#c62828;--border:#e0e0e0}
+html[data-theme=dark]{--bg:#121212;--card:#1e1e1e;--text:#eee;--muted:#aaa;--bubble-mine:#1b5e20;
+--bubble-theirs:#2a2a2a;--link:#64b5f6;--border:#333}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:var(--bg);color:var(--text);
+font-family:-apple-system,"Segoe UI",Tahoma,Arial,sans-serif;
+padding:env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left)}
+main{max-width:640px;margin:0 auto;padding:12px 12px 110px}
+header{display:flex;align-items:center;gap:10px}
+h1{flex:1;text-align:center;color:var(--teal);margin:6px 0;font-size:30px}
+html[data-theme=dark] h1{color:#4db6ac}
+#status{text-align:center;font-weight:bold;padding:8px;border-radius:12px;background:var(--card);margin-bottom:12px}
+#status.ok{color:#2e7d32}#status.wait{color:#ef6c00}
+.card{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:14px;margin-bottom:12px}
+.card.warn{border-color:#ef6c00}
+.row{display:flex;align-items:center;gap:8px}.row b{flex:1;font-size:19px}
+.muted{color:var(--muted);margin-top:4px}.center{text-align:center}.red{color:var(--red)}
+.btn{background:var(--teal);color:#fff;border:0;border-radius:12px;padding:10px 16px;font-size:16px;cursor:pointer}
+.btn.alt{background:var(--teal2)}.btn.danger{background:var(--red)}.btn.green{background:#2e7d32}
+.btn.small{padding:7px 10px;font-size:14px;border-radius:10px}
+.rowbtns{display:flex;gap:6px}
+.mycode{font-size:30px;font-weight:bold;letter-spacing:2px;margin:8px 0;color:var(--teal)}
+#tabs{position:fixed;bottom:0;left:0;right:0;display:flex;gap:8px;padding:10px 12px calc(10px + env(safe-area-inset-bottom));
+background:var(--card);border-top:1px solid var(--border);z-index:5}
+#tabs button{flex:1;padding:12px;border-radius:14px;border:0;background:var(--bg);color:var(--text);font-size:16px}
+#tabs button.active{background:var(--teal);color:#fff}
+.badge{background:var(--red);color:#fff;border-radius:50%;padding:1px 7px;font-size:13px}
+#callBar{position:fixed;top:calc(8px + env(safe-area-inset-top));left:12px;right:12px;z-index:9;
+background:var(--card);border:2px solid var(--teal);border-radius:16px;padding:14px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+#callBar span{flex:1;font-size:18px;font-weight:bold}
+#chatView{position:fixed;inset:0;background:var(--bg);z-index:6;display:flex;flex-direction:column;
+padding-top:env(safe-area-inset-top)}
+#chatView[hidden]{display:none}
+.chathead{display:flex;align-items:center;gap:10px;padding:10px 12px;background:var(--card);border-bottom:1px solid var(--border)}
+.chathead .who{flex:1}.chathead b{font-size:19px}
+#messages{flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:8px}
+.bubble{max-width:82%;padding:10px 13px;border-radius:16px;font-size:17px;overflow-wrap:anywhere}
+.bubble.mine{background:var(--bubble-mine);align-self:flex-start}
+.bubble.theirs{background:var(--bubble-theirs);align-self:flex-end;border:1px solid var(--border)}
+.bubble a{color:var(--link)}
+.meta{font-size:12px;color:var(--muted);margin-top:4px}.meta .read{color:#1e88e5;font-weight:bold}
+.inputrow{display:flex;gap:8px;padding:10px 12px calc(10px + env(safe-area-inset-bottom));background:var(--card);border-top:1px solid var(--border)}
+.inputrow input{flex:1;font-size:17px;padding:11px;border-radius:12px;border:1px solid var(--border);
+background:var(--bg);color:var(--text)}
+#setup{position:fixed;inset:0;background:var(--bg);z-index:20;display:flex;align-items:center;justify-content:center;padding:20px}
+#setup[hidden]{display:none}
+#setup .card{max-width:420px;width:100%;text-align:center}
+#setup input{width:100%;font-size:18px;padding:12px;border-radius:12px;border:1px solid var(--border);margin:12px 0;
+background:var(--bg);color:var(--text)}
+.note{font-size:14px;color:var(--muted);line-height:1.9}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <button class="btn" id="addBtn" title="إضافة شخص">＋</button>
+    <h1>📞 اتصالنا</h1>
+    <button class="btn alt" id="themeBtn" title="الوضع الداكن">🌙</button>
+  </header>
+  <div id="status" class="wait">⏳ جارٍ الاتصال…</div>
+
+  <section data-view="calls"><h2>سجل المكالمات</h2><div id="callsList"></div></section>
+  <section data-view="chat" hidden><h2>الدردشة</h2><div id="chatList"></div></section>
+  <section data-view="contacts" hidden><h2>جهات الاتصال</h2><div id="contactsList"></div>
+    <div class="card note">
+      <b>تثبيت التطبيق على آيفون:</b> افتح هذه الصفحة في سفاري، اضغط زر المشاركة
+      <b>⎙</b> ثم «إضافة إلى الشاشة الرئيسية». سيظهر «اتصالنا» كتطبيق على شاشتك.
+      <br>ملاحظة: نسخة الآيفون تعمل والتطبيق مفتوح؛ إذا أُغلق أو قُفلت الشاشة
+      قد لا ترنّ المكالمات ولا تصل الإشعارات حتى تفتحه من جديد، لكن الرسائل
+      تنتظرك وتصلك عند الفتح.
+    </div>
+  </section>
+</main>
+
+<div id="callBar" hidden></div>
+<audio id="remoteAudio" autoplay playsinline></audio>
+
+<div id="chatView" hidden>
+  <div class="chathead">
+    <button class="btn alt" id="backBtn">رجوع</button>
+    <div class="who"><b id="chatTitle"></b><div class="muted" id="chatPresence"></div></div>
+    <button class="btn" id="chatCallBtn">📞 اتصال</button>
+  </div>
+  <div id="messages"></div>
+  <div class="inputrow">
+    <button class="btn alt" id="recBtn" title="رسالة صوتية">🎤</button>
+    <input id="chatInput" placeholder="اكتب رسالة…" autocomplete="off">
+    <button class="btn" id="sendBtn">إرسال</button>
+  </div>
+</div>
+
+<nav id="tabs">
+  <button data-tab="calls" class="active">🕐 المكالمات</button>
+  <button data-tab="chat">💬 الدردشة</button>
+  <button data-tab="contacts">👥 الجهات</button>
+</nav>
+
+<div id="setup" hidden>
+  <div class="card">
+    <h1>📞 اتصالنا</h1>
+    <p class="note">مكالمات ودردشة مجانية للعائلة والأصدقاء.<br>اكتب اسمك للبدء، وسيُنشأ لك رمز دعوة خاص.</p>
+    <input id="setupName" placeholder="اسمك">
+    <button class="btn" id="setupBtn" style="width:100%">بدء</button>
+  </div>
+</div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

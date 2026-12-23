@@ -1,0 +1,685 @@
+// «اتصالنا» — نسخة آيفون (ويب/PWA) متوافقة مع أندرويد v1.11+
+// نفس البروتوكول: رمز دعوة، MQTT مشفر AES-GCM، WebRTC صوت Opus ~12kbps،
+// دردشة نصية/صوتية محفوظة retained، حضور/يكتب، وضع داكن.
+import * as P from './protocol.js';
+import { MqttWsClient } from './mqtt.js';
+
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+// ---------- الحالة المحلية ----------
+const LS = 'ittisalna-web-v1';
+let S = JSON.parse(localStorage.getItem(LS) || 'null') || {
+  name:'', code:'', contacts:[], history:[], chats:{}, addRequests:[],
+  handledAdds:{}, presenceCache:{}, theme:'system', showPresence:true,
+  outgoingAdds:[], drafts:{}
+};
+const save = () => localStorage.setItem(LS, JSON.stringify(S));
+if (!S.code) { S.code = P.generateCode(); save(); }
+const myCode = () => P.normalizeCode(S.code);
+const contactName = code => (S.contacts.find(c => c.code === P.normalizeCode(code)) || {}).name || 'متصل جديد';
+function upsertContact(name, code) {
+  code = P.normalizeCode(code); if (!code || code === myCode()) return;
+  const c = S.contacts.find(x => x.code === code);
+  if (c) { if (name) c.name = name; } else S.contacts.push({ name: name || 'متصل جديد', code });
+  save(); subscribePresence(code);
+}
+function addHistory(name, code, kind, dur=0) {
+  S.history.unshift({ name, code: P.normalizeCode(code), kind, time: Date.now(), dur });
+  S.history = S.history.slice(0, 200); save();
+}
+
+// ---------- IndexedDB للرسائل الصوتية ----------
+const idb = new Promise((res, rej) => {
+  const r = indexedDB.open('ittisalna', 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('voice');
+  r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+});
+async function voicePut(id, blob) { const db = await idb; return new Promise(res => {
+  const tx = db.transaction('voice','readwrite'); tx.objectStore('voice').put(blob, id);
+  tx.oncomplete = res; tx.onerror = res; }); }
+async function voiceGet(id) { const db = await idb; return new Promise(res => {
+  const q = db.transaction('voice').objectStore('voice').get(id);
+  q.onsuccess = () => res(q.result || null); q.onerror = () => res(null); }); }
+
+// ---------- المظهر ----------
+function applyTheme() {
+  const dark = S.theme === 'dark' || (S.theme === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  $('#themeBtn').textContent = dark ? '☀️' : '🌙';
+}
+matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', applyTheme);
+
+// ---------- MQTT ----------
+let mqtt = null, connected = false, reconnectTimer = null;
+const presence = {}; // code -> {online,hidden,ts,lastSeen,receivedAt,retained,typingKind,typingUntil,known}
+for (const [code, r] of Object.entries(S.presenceCache)) presence[code] = { ...r, retained:true, receivedAt:0, known:true, typingKind:'', typingUntil:0 };
+
+async function sendEncrypted(toCode, msg, topic, retained=false) {
+  msg.from = myCode(); msg.fromName = S.name || 'مستخدم آيفون'; msg.callId = msg.callId ?? '';
+  if (!msg.ts) msg.ts = Date.now();
+  const payload = await P.encryptMessage(toCode, msg);
+  return mqtt && mqtt.publish(topic, payload, retained);
+}
+const sendInbox = (to, msg) => P.topicFor(to).then(t => sendEncrypted(to, msg, t, false));
+async function clearRetained(topic) { if (mqtt && connected) mqtt.publish(topic, new Uint8Array(0), true); }
+async function subscribePresence(code) {
+  if (mqtt && connected) mqtt.subscribe([await P.presenceTopicFor(code)]);
+}
+
+async function connectMqtt() {
+  if (mqtt && (connected)) return;
+  const topics = [await P.topicFor(myCode()), await P.addTopicPattern(myCode()),
+    await P.byeTopicPattern(myCode()), await P.chatTopicPattern(myCode()), await P.readTopicPattern(myCode())];
+  for (const c of S.contacts) topics.push(await P.presenceTopicFor(c.code));
+  mqtt = new MqttWsClient(P.BROKER_WSS_URL, {
+    onConnected: async () => {
+      connected = true; renderStatus();
+      for (const code of S.outgoingAdds.splice(0)) sendAddRequest(code);
+      save();
+      if (hangup.callId) sendHangupOnce();
+      flushOutbox(); publishPresence();
+    },
+    onDisconnected: () => { connected = false; renderStatus();
+      clearTimeout(reconnectTimer); reconnectTimer = setTimeout(connectMqtt, 5000); },
+    onMessage: handleMqttMessage
+  });
+  // وصية الحضور: غير متصل بلا وقت (ts=0) كما أندرويد
+  const willMsg = { type:'presence', online:false, hidden:!S.showPresence, ts:0,
+    from:myCode(), fromName:S.name || '', callId:'' };
+  mqtt.setWill(await P.presenceTopicFor(myCode()), await P.encryptMessage(myCode(), willMsg), true);
+  mqtt.connectAndSubscribe(topics);
+}
+
+async function handleMqttMessage(topic, payload, retained) {
+  if (!payload.length) return;
+  if (topic.endsWith('/presence')) {
+    for (const c of S.contacts) {
+      const msg = await P.decryptMessage(c.code, payload);
+      if (msg && msg.type === 'presence') { handlePresence(c.code, msg, retained); return; }
+    }
+    return;
+  }
+  const msg = await P.decryptMessage(myCode(), payload);
+  if (!msg) return;
+  const from = P.normalizeCode(msg.from), fromName = msg.fromName || 'متصل جديد';
+  if (msg.type === 'typing') handleTyping(from, msg);
+  else if (msg.type && msg.type.startsWith('chat')) handleChat(msg, from, fromName);
+  else if (msg.type === 'add_request') handleAddRequest(from, fromName, msg.ts || Date.now());
+  else if (msg.type === 'offer') onOffer(msg, from, fromName);
+  else if (msg.type === 'answer') onAnswer(msg);
+  else if (msg.type === 'ice') onIce(msg);
+  else if (msg.type === 'reject' || msg.type === 'bye') onByeReject(msg, from, fromName);
+  else if (msg.type === 'bye_ack') onByeAck(msg);
+}
+
+// ---------- طلبات الإضافة ----------
+async function sendAddRequest(code) {
+  code = P.normalizeCode(code);
+  const ok = await sendEncrypted(code, { type:'add_request' }, await P.addTopicFor(code, myCode()), true);
+  if (!ok && !S.outgoingAdds.includes(code)) { S.outgoingAdds.push(code); save(); }
+}
+async function clearAddRequest(code) { clearRetained(await P.addTopicFor(myCode(), code)); }
+function handleAddRequest(from, fromName, ts) {
+  if (!from || from === myCode()) return;
+  if (ts <= (S.handledAdds[from] || 0)) { clearAddRequest(from); return; }
+  if (S.contacts.some(c => c.code === from)) {
+    upsertContact(fromName, from); S.handledAdds[from] = ts; save(); clearAddRequest(from); render(); return;
+  }
+  if (!S.addRequests.some(r => r.code === from)) {
+    S.addRequests.push({ name: fromName, code: from, ts }); save();
+    notify('طلب إضافة', `أضافك ${fromName}`);
+  }
+  render();
+}
+
+// ---------- الحضور ----------
+let heartbeat = null;
+const effectivelyOnline = () => document.visibilityState === 'visible' || call.state !== 'idle';
+async function publishPresence() {
+  if (!mqtt || !connected) return;
+  const online = effectivelyOnline();
+  const msg = { type:'presence', online, hidden:!S.showPresence,
+    ts: S.showPresence ? Date.now() : 0 };
+  await sendEncrypted(myCode(), msg, await P.presenceTopicFor(myCode()), true);
+  clearInterval(heartbeat);
+  if (online) heartbeat = setInterval(publishPresence, 5000); // نبضة 5ث في الواجهة فقط
+}
+document.addEventListener('visibilitychange', publishPresence);
+function handlePresence(code, msg, retained) {
+  const now = Date.now();
+  const r = presence[code] || (presence[code] = { typingKind:'', typingUntil:0 });
+  r.known = true; r.online = !!msg.online; r.hidden = !!msg.hidden;
+  r.ts = Math.min(msg.ts || 0, now + 120000); r.receivedAt = now; r.retained = !!retained;
+  if (r.online) r.lastSeen = Math.max(r.lastSeen || 0, r.ts || now);
+  else if (r.ts > 0) r.lastSeen = r.ts;
+  S.presenceCache[code] = { online:r.online, hidden:r.hidden, ts:r.ts, lastSeen:r.lastSeen || 0 };
+  save(); renderPresence();
+}
+function isOnline(code) {
+  const r = presence[P.normalizeCode(code)]; if (!r || !r.online || r.hidden) return false;
+  const now = Date.now(), fresh = r.retained ? r.ts : Math.max(r.ts, r.receivedAt);
+  return fresh > 0 && now - fresh <= 12000; // عتبة 12ث => يختفي خلال 15ث
+}
+function presenceLabel(code) {
+  const r = presence[P.normalizeCode(code)];
+  if (r && Date.now() < r.typingUntil && r.typingKind)
+    return r.typingKind === 'recording' ? '🎤 يسجل صوتًا…' : '✍️ يكتب الآن…';
+  if (!r || !r.known || r.hidden) return '';
+  if (isOnline(code)) return '🟢 متصل الآن';
+  if (!r.lastSeen) return 'غير متصل';
+  const d = new Date(r.lastSeen), today = new Date(), y = new Date(Date.now() - 864e5);
+  const time = d.toLocaleTimeString('ar', { hour:'numeric', minute:'2-digit' });
+  if (d.toDateString() === today.toDateString()) return 'آخر ظهور اليوم ' + time;
+  if (d.toDateString() === y.toDateString()) return 'آخر ظهور أمس ' + time;
+  return 'آخر ظهور ' + d.toLocaleDateString('ar') + ' ' + time;
+}
+function handleTyping(from, msg) {
+  const r = presence[from] || (presence[from] = { known:false });
+  r.typingKind = msg.kind || ''; r.typingUntil = r.typingKind ? Date.now() + 4000 : 0;
+  renderPresence();
+  setTimeout(renderPresence, 4300);
+}
+const typingSent = {};
+function sendTyping(to, kind) {
+  if (!S.showPresence) return;
+  const key = to + ':' + kind, now = Date.now();
+  if (now - (typingSent[key] || 0) < 2500) return;
+  typingSent[key] = now;
+  sendInbox(to, { type:'typing', kind });
+}
+function sendTypingStop(to) { if (S.showPresence) sendInbox(to, { type:'typing', kind:'' }); }
+setInterval(renderPresence, 3000); // انقلاب متصل->آخر ظهور دون رسالة جديدة
+
+// ---------- الدردشة ----------
+const chatOf = code => S.chats[P.normalizeCode(code)] || (S.chats[P.normalizeCode(code)] = []);
+const newMsgId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+const b64encode = buf => { let s=''; const b=new Uint8Array(buf);
+  for (let i=0;i<b.length;i+=8192) s += String.fromCharCode(...b.subarray(i,i+8192)); return btoa(s); };
+const b64decode = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const pendingChunks = {}; // msgId -> {meta, parts:{}, from}
+
+async function publishChatMessage(m) {
+  if (m.kind === 'voice') return publishVoice(m);
+  const ok = await sendEncrypted(m.peer, { type:'chat', kind:'text', msgId:m.id, body:m.body, ts:m.time },
+    await P.chatTopicFor(m.peer, myCode(), m.id), true);
+  if (ok && m.status === 'pending') m.status = 'sent';
+  save(); renderChat();
+}
+async function publishVoice(m) {
+  const blob = await voiceGet(m.id); if (!blob) return;
+  const data = new Uint8Array(await blob.arrayBuffer());
+  const total = Math.max(1, Math.ceil(data.length / P.CHUNK_BYTES));
+  m.chunks = total;
+  if (!await sendEncrypted(m.peer, { type:'chat', kind:'voice', msgId:m.id, duration:m.duration,
+      chunks:total, size:data.length, ts:m.time },
+      await P.chatTopicFor(m.peer, myCode(), m.id), true)) return;
+  for (let i = 0; i < total; i++) {
+    const part = data.subarray(i * P.CHUNK_BYTES, (i + 1) * P.CHUNK_BYTES);
+    if (!await sendEncrypted(m.peer, { type:'chat_chunk', msgId:m.id, idx:i, total,
+        ts:m.time, data:b64encode(part) },
+        await P.chatTopicFor(m.peer, myCode(), m.id + '-' + i), true)) return;
+    m.progress = Math.round((i + 1) / total * 100); renderChat();
+  }
+  if (m.status === 'pending') m.status = 'sent';
+  save(); renderChat();
+}
+function flushOutbox() {
+  for (const list of Object.values(S.chats))
+    for (const m of list) if (m.mine && m.status !== 'read' && m.status !== 'delivered') publishChatMessage(m);
+}
+function sendText(peer, body) {
+  const m = { id:newMsgId(), peer:P.normalizeCode(peer), mine:true, kind:'text', body,
+    time:Date.now(), status:'pending' };
+  chatOf(peer).push(m); save(); publishChatMessage(m); renderChat();
+}
+async function sendVoice(peer, blob, duration) {
+  const m = { id:newMsgId(), peer:P.normalizeCode(peer), mine:true, kind:'voice', duration,
+    time:Date.now(), status:'pending', progress:0 };
+  await voicePut(m.id, blob);
+  chatOf(peer).push(m); save(); publishVoice(m); renderChat();
+}
+async function ackChat(from, msgId) { sendInbox(from, { type:'chat_ack', msgId }); }
+async function handleChat(msg, from, fromName) {
+  if (msg.type === 'chat_ack') {
+    const m = chatOf(from).find(x => x.id === msg.msgId);
+    if (m && m.status !== 'read') { m.status = 'delivered'; save(); renderChat(); }
+    return;
+  }
+  if (msg.type === 'chat_read') {
+    for (const m of chatOf(from)) if (m.mine && m.time <= msg.upTo) m.status = 'read';
+    save(); clearRetained(await P.readTopicFor(myCode(), from)); renderChat(); return;
+  }
+  upsertContact(fromName, from);
+  if (msg.type === 'chat_chunk') {
+    const p = pendingChunks[msg.msgId] || (pendingChunks[msg.msgId] = { parts:{}, from });
+    p.parts[msg.idx] = b64decode(msg.data); p.total = msg.total;
+    clearRetained(await P.chatTopicFor(myCode(), from, msg.msgId + '-' + msg.idx));
+    tryCompleteVoice(msg.msgId); return;
+  }
+  if (msg.type !== 'chat') return;
+  const list = chatOf(from);
+  if (msg.kind === 'voice') {
+    const p = pendingChunks[msg.msgId] || (pendingChunks[msg.msgId] = { parts:{}, from });
+    p.meta = msg; p.total = msg.chunks;
+    if (!list.some(x => x.id === msg.msgId)) {
+      list.push({ id:msg.msgId, peer:from, mine:false, kind:'voice', duration:msg.duration,
+        time:msg.ts, status:'receiving', read: ui.chatPeer === from });
+      save(); renderChat(); renderTabs();
+    }
+    tryCompleteVoice(msg.msgId); return;
+  }
+  if (!list.some(x => x.id === msg.msgId)) {
+    list.push({ id:msg.msgId, peer:from, mine:false, kind:'text', body:msg.body,
+      time:msg.ts, read: ui.chatPeer === from });
+    list.sort((a,b) => a.time - b.time); save();
+    if (ui.chatPeer !== from) notify(fromName, msg.body);
+    renderChat(); renderTabs(); renderChatList();
+  }
+  ackChat(from, msg.msgId);
+  clearRetained(await P.chatTopicFor(myCode(), from, msg.msgId));
+  if (ui.chatPeer === from) sendReadReceipt(from);
+}
+async function tryCompleteVoice(msgId) {
+  const p = pendingChunks[msgId]; if (!p || !p.meta) return;
+  const total = p.meta.chunks;
+  if (Object.keys(p.parts).length < total) return;
+  let size = 0; for (let i=0;i<total;i++) size += p.parts[i].length;
+  const data = new Uint8Array(size); let off = 0;
+  for (let i=0;i<total;i++) { data.set(p.parts[i], off); off += p.parts[i].length; }
+  // أندرويد يرسل AAC داخل MP4 (.m4a) — سفاري يشغّله مباشرة
+  await voicePut(msgId, new Blob([data], { type:'audio/mp4' }));
+  const m = chatOf(p.from).find(x => x.id === msgId);
+  if (m) { m.status = 'done'; m.read = ui.chatPeer === p.from; save(); }
+  delete pendingChunks[msgId];
+  ackChat(p.from, msgId);
+  clearRetained(await P.chatTopicFor(myCode(), p.from, msgId));
+  if (ui.chatPeer !== p.from) notify(contactName(p.from), '🎤 رسالة صوتية');
+  if (ui.chatPeer === p.from) sendReadReceipt(p.from);
+  renderChat(); renderTabs(); renderChatList();
+}
+async function sendReadReceipt(peer) {
+  const list = chatOf(peer).filter(m => !m.mine);
+  if (!list.length) return;
+  const upTo = Math.max(...list.map(m => m.time));
+  await sendEncrypted(peer, { type:'chat_read', upTo }, await P.readTopicFor(peer, myCode()), true);
+}
+
+// ---------- المكالمات (WebRTC) ----------
+const call = { state:'idle', pc:null, stream:null, peer:'', peerName:'', callId:'',
+  outgoing:false, pendingIce:[], remoteSet:false, timer:null, startedAt:0, dc:null };
+const endedCalls = new Set();
+const hangup = { callId:'', to:'', type:'bye', reason:null, timer:null, attempts:0 };
+let ringtone = null;
+
+function newPc() {
+  const pc = new RTCPeerConnection({ iceServers: P.STUN_SERVERS });
+  pc.onicecandidate = e => { if (e.candidate) sendInbox(call.peer,
+    { type:'ice', callId:call.callId, mid:e.candidate.sdpMid,
+      mline:e.candidate.sdpMLineIndex, candidate:e.candidate.candidate }); };
+  pc.ontrack = e => { const a = $('#remoteAudio'); a.srcObject = e.streams[0]; a.play().catch(()=>{}); };
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === 'connected') setCallState('inCall', 'متصل');
+    if (['failed','disconnected'].includes(pc.connectionState) && call.state === 'inCall')
+      setTimeout(() => { if (pc.connectionState !== 'connected') endCallLocal('انقطع الاتصال'); }, 4000);
+  };
+  pc.ondatachannel = e => setupDc(e.channel);
+  return pc;
+}
+function setupDc(dc) {
+  call.dc = dc;
+  dc.onmessage = e => { try { const m = JSON.parse(e.data);
+    if (m.type === 'bye') endCallLocal('انتهت المكالمة'); } catch(_){} };
+}
+async function getMic() {
+  return navigator.mediaDevices.getUserMedia({ audio:{ echoCancellation:true, noiseSuppression:true }, video:false });
+}
+async function startCall(code, name) {
+  if (call.state !== 'idle') return;
+  call.peer = P.normalizeCode(code); call.peerName = name || contactName(code);
+  call.callId = newMsgId(); call.outgoing = true; call.pendingIce = []; call.remoteSet = false;
+  setCallState('calling', 'جارٍ الاتصال بـ ' + call.peerName + '…');
+  try {
+    call.stream = await getMic();
+    call.pc = newPc();
+    call.stream.getTracks().forEach(t => call.pc.addTrack(t, call.stream));
+    setupDc(call.pc.createDataChannel('ctl'));
+    const offer = await call.pc.createOffer();
+    await call.pc.setLocalDescription({ type:'offer', sdp:P.mungeSdp(offer.sdp) });
+    if (call.state === 'idle') return; // أُلغيت قبل إرسال العرض
+    await sendInbox(call.peer, { type:'offer', callId:call.callId, sdp:call.pc.localDescription.sdp });
+    armCallTimeout(45000);
+  } catch (e) { endCallLocal('تعذّر فتح الميكروفون: اسمح بالميكروفون من إعدادات سفاري'); }
+}
+function onOffer(msg, from, fromName) {
+  const cid = msg.callId;
+  if (endedCalls.has(cid)) { sendAck(from, cid); return; }
+  if (cid === call.callId && call.state === 'ringing') return;
+  upsertContact(fromName, from);
+  if (call.state !== 'idle') {
+    sendInbox(from, { type:'reject', callId:cid, reason:'busy' });
+    addHistory(fromName, from, 'missed'); render(); return;
+  }
+  call.peer = from; call.peerName = fromName; call.callId = cid; call.outgoing = false;
+  call.pendingOffer = msg.sdp; call.pendingIce = []; call.remoteSet = false;
+  setCallState('ringing', '📞 مكالمة واردة من ' + fromName);
+  notify('مكالمة واردة', fromName); startRingtone();
+  armCallTimeout(45000);
+}
+async function acceptCall() {
+  stopRingtone();
+  try {
+    call.stream = await getMic();
+    call.pc = newPc();
+    call.stream.getTracks().forEach(t => call.pc.addTrack(t, call.stream));
+    await call.pc.setRemoteDescription({ type:'offer', sdp:call.pendingOffer });
+    call.remoteSet = true; flushIce();
+    const ans = await call.pc.createAnswer();
+    await call.pc.setLocalDescription({ type:'answer', sdp:P.mungeSdp(ans.sdp) });
+    await sendInbox(call.peer, { type:'answer', callId:call.callId, sdp:call.pc.localDescription.sdp });
+    setCallState('connecting', 'جارٍ الاتصال…');
+  } catch (e) { rejectCall(); alert('تعذّر فتح الميكروفون: اسمح بالميكروفون من إعدادات سفاري'); }
+}
+async function onAnswer(msg) {
+  if (call.state !== 'calling' || msg.callId !== call.callId || !call.pc) return;
+  clearTimeout(call.timer);
+  await call.pc.setRemoteDescription({ type:'answer', sdp:msg.sdp });
+  call.remoteSet = true; flushIce();
+  setCallState('connecting', 'جارٍ الاتصال…');
+}
+function onIce(msg) {
+  if (msg.callId !== call.callId || call.state === 'idle') return;
+  const c = { sdpMid:msg.mid, sdpMLineIndex:msg.mline, candidate:msg.candidate };
+  if (call.pc && call.remoteSet) call.pc.addIceCandidate(c).catch(()=>{});
+  else call.pendingIce.push(c);
+}
+function flushIce() { for (const c of call.pendingIce) call.pc.addIceCandidate(c).catch(()=>{}); call.pendingIce = []; }
+function sendAck(to, cid) { sendInbox(to, { type:'bye_ack', callId:cid }); }
+function onByeReject(msg, from, fromName) {
+  sendAck(from, msg.callId);
+  P.byeTopicFor(myCode(), from).then(clearRetained);
+  if (msg.callId === call.callId && call.state !== 'idle') {
+    const wasRinging = call.state === 'ringing';
+    endCallLocal(msg.type === 'reject'
+      ? (msg.reason === 'busy' ? 'الطرف الآخر مشغول بمكالمة' : 'رفض الطرف الآخر المكالمة')
+      : (wasRinging ? 'مكالمة فائتة من ' + call.peerName : 'انتهت المكالمة'), wasRinging ? 'missed' : null);
+  } else if (msg.callId && !endedCalls.has(msg.callId) && from !== myCode()) {
+    endedCalls.add(msg.callId);
+    if (Date.now() - (msg.ts || 0) < 180000) { upsertContact(fromName, from); addHistory(fromName, from, 'missed'); render(); }
+  }
+}
+function onByeAck(msg) {
+  if (msg.callId === hangup.callId) {
+    const to = hangup.to; cancelHangup();
+    P.byeTopicFor(to, myCode()).then(clearRetained);
+  }
+}
+async function sendHangupOnce() {
+  if (!hangup.callId || !hangup.to) return;
+  const m = { type:hangup.type, callId:hangup.callId }; if (hangup.reason) m.reason = hangup.reason;
+  sendInbox(hangup.to, { ...m });
+  sendEncrypted(hangup.to, { ...m }, await P.byeTopicFor(hangup.to, myCode()), true);
+}
+function sendHangupRepeated(to, cid, type, reason) {
+  cancelHangup();
+  Object.assign(hangup, { to, callId:cid, type, reason, attempts:0 });
+  sendHangupOnce();
+  const delays = [500,1000,2000,4000,7000,10000,15000,20000,30000,45000,60000];
+  const step = () => { if (hangup.callId !== cid || hangup.attempts >= delays.length) return;
+    sendHangupOnce(); hangup.attempts++;
+    if (hangup.attempts < delays.length) hangup.timer = setTimeout(step, delays[hangup.attempts] - delays[hangup.attempts-1]); };
+  hangup.timer = setTimeout(step, delays[0]);
+}
+function cancelHangup() { clearTimeout(hangup.timer); hangup.callId = ''; }
+function hangupCall() { // إنهاء/إلغاء من عندي
+  if (call.state === 'idle') return;
+  const { peer, callId } = call;
+  try { call.dc && call.dc.readyState === 'open' && call.dc.send(JSON.stringify({ type:'bye' })); } catch(_){}
+  sendHangupRepeated(peer, callId, 'bye', null);
+  endCallLocal('انتهت المكالمة');
+}
+function rejectCall() {
+  const { peer, callId } = call;
+  sendHangupRepeated(peer, callId, 'reject', 'declined');
+  endCallLocal('رفضت المكالمة', 'rejected');
+}
+function endCallLocal(message, forceKind) {
+  if (call.state === 'idle') { renderCall(); return; }
+  const dur = call.startedAt ? Math.round((Date.now() - call.startedAt) / 1000) : 0;
+  const kind = forceKind || (call.outgoing ? 'outgoing' : (dur ? 'incoming' : 'missed'));
+  addHistory(call.peerName, call.peer, kind, dur);
+  endedCalls.add(call.callId);
+  stopRingtone(); clearTimeout(call.timer);
+  try { call.stream && call.stream.getTracks().forEach(t => t.stop()); } catch(_){}
+  try { call.pc && call.pc.close(); } catch(_){}
+  Object.assign(call, { state:'idle', pc:null, stream:null, dc:null, startedAt:0, pendingOffer:null });
+  ui.callMessage = message; render(); publishPresence();
+  setTimeout(() => { ui.callMessage = ''; renderCall(); }, 4000);
+}
+function setCallState(state, label) {
+  call.state = state; ui.callLabel = label;
+  if (state === 'inCall' && !call.startedAt) call.startedAt = Date.now();
+  renderCall(); publishPresence();
+}
+function armCallTimeout(ms) {
+  clearTimeout(call.timer);
+  call.timer = setTimeout(() => { if (call.state === 'calling' || call.state === 'ringing') hangupCall(); }, ms);
+}
+function startRingtone() {
+  stopRingtone();
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const beep = () => { const o = ctx.createOscillator(), g = ctx.createGain();
+      o.frequency.value = 880; g.gain.value = 0.08; o.connect(g).connect(ctx.destination);
+      o.start(); o.stop(ctx.currentTime + 0.4); };
+    beep(); ringtone = setInterval(beep, 2000);
+    ringtone.ctx = ctx;
+  } catch(_){}
+  navigator.vibrate?.([300,200,300]);
+}
+function stopRingtone() { if (ringtone) { clearInterval(ringtone); ringtone.ctx?.close(); ringtone = null; } }
+function notify(title, body) {
+  if ('Notification' in window && Notification.permission === 'granted' && document.visibilityState !== 'visible')
+    new Notification(title, { body });
+}
+
+// ---------- الواجهة ----------
+const ui = { tab:'calls', chatPeer:null, callLabel:'', callMessage:'' };
+const KIND = { incoming:'📥 واردة', outgoing:'📤 صادرة', missed:'📵 فائتة', rejected:'🚫 مرفوضة' };
+const fmtTime = t => new Date(t).toLocaleString('ar', { day:'numeric', month:'numeric', hour:'numeric', minute:'2-digit' });
+const unread = code => chatOf(code).filter(m => !m.mine && !m.read).length;
+const totalUnread = () => S.contacts.reduce((n,c) => n + unread(c.code), 0);
+const ticks = m => m.status === 'read' ? '<span class="read">✓✓</span>'
+  : m.status === 'delivered' ? '✓✓' : m.status === 'sent' ? '✓' : '⏳';
+
+function linkify(text) {
+  return esc(text).replace(/(https?:\/\/[^\s<]+|www\.[^\s<]+)/g, u => {
+    const href = u.startsWith('www.') ? 'https://' + u : u;
+    return `<a href="${href}" target="_blank" rel="noopener">${u}</a>`;
+  }).replace(/(?<![\d+])(\+?\d[\d\s-]{7,}\d)(?!\d)/g, n =>
+    `<a href="tel:${n.replace(/[\s-]/g,'')}">${n}</a>`);
+}
+function rowButtons(code, name) {
+  const u = unread(code);
+  return `<span class="rowbtns">
+    <button class="btn small" data-call="${code}" data-name="${esc(name)}">📞 اتصال</button>
+    <button class="btn small alt" data-chat="${code}">💬 دردشة${u ? ` (${u})` : ''}</button></span>`;
+}
+function renderStatus() {
+  $('#status').textContent = connected ? '🟢 متصل وجاهز لاستقبال المكالمات' : '⏳ جارٍ الاتصال…';
+  $('#status').className = connected ? 'ok' : 'wait';
+}
+function renderTabs() {
+  const u = totalUnread();
+  document.querySelectorAll('#tabs button').forEach(b => {
+    b.classList.toggle('active', b.dataset.tab === ui.tab && !ui.chatPeer);
+    if (b.dataset.tab === 'chat') b.innerHTML = `💬 الدردشة${u ? ` <b class="badge">${u}</b>` : ''}`;
+  });
+}
+function renderPresence() { if (!ui.chatPeer) { renderCalls(); renderChatList(); renderContacts(); }
+  else { const el = $('#chatPresence'); if (el) el.textContent = presenceLabel(ui.chatPeer); } }
+function renderCalls() {
+  const el = $('#callsList'); if (!el) return;
+  el.innerHTML = (S.addRequests.length ? `<div class="card warn">طلبات إضافة: ${S.addRequests.map(r =>
+    `<div>${esc(r.name)} <button class="btn small" data-accept="${r.code}">قبول</button>
+     <button class="btn small danger" data-decline="${r.code}">رفض</button></div>`).join('')}</div>` : '')
+    + (S.history.length ? S.history.map(h => `<div class="card">
+      <div class="row"><b class="${h.kind==='missed'||h.kind==='rejected'?'red':''}">${esc(h.name)}</b>${rowButtons(h.code, h.name)}</div>
+      <div class="muted">${KIND[h.kind] || h.kind} • ${fmtTime(h.time)}${h.dur ? ' • المدة ' + h.dur + ' ث' : ''}</div>
+      <div class="muted presence" data-presence="${h.code}">${esc(presenceLabel(h.code))}</div></div>`).join('')
+    : '<p class="muted center">لا مكالمات بعد. أضف شخصًا بعلامة + ثم اتصل به.</p>');
+}
+function renderChatList() {
+  const el = $('#chatList'); if (!el) return;
+  const rows = S.contacts.map(c => ({ c, list: chatOf(c.code) }))
+    .sort((a,b) => (b.list.at(-1)?.time || 0) - (a.list.at(-1)?.time || 0));
+  el.innerHTML = rows.length ? rows.map(({c, list}) => {
+    const last = list.at(-1), typing = presenceLabel(c.code);
+    const preview = typing.includes('يكتب') || typing.includes('يسجل') ? typing
+      : last ? (last.kind === 'voice' ? '🎤 رسالة صوتية' : last.body) : '';
+    return `<div class="card"><div class="row"><b>${esc(c.name)}</b>${rowButtons(c.code, c.name)}</div>
+      <div class="muted">${esc(preview)}</div>
+      <div class="muted presence">${esc(typing)}</div></div>`;
+  }).join('') : '<p class="muted center">لا جهات بعد.</p>';
+}
+function renderContacts() {
+  const el = $('#contactsList'); if (!el) return;
+  el.innerHTML = `<div class="card center"><div class="muted">رمز الدعوة الخاص بك — شاركه مع عائلتك وأصدقائك فقط</div>
+    <div class="mycode" dir="ltr">${P.formatCode(myCode())}</div>
+    <button class="btn small" id="copyCode">📋 نسخ الرمز</button>
+    <button class="btn small alt" id="shareCode">مشاركة</button>
+    <div class="muted">اسمك: <b>${esc(S.name)}</b> <button class="btn small alt" id="editName">تعديل</button></div>
+    <div><button class="btn small alt" id="themePick">المظهر: ${{light:'☀️ فاتح',dark:'🌙 داكن',system:'📱 حسب النظام'}[S.theme]}</button>
+    <button class="btn small alt" id="presenceToggle">👁 إظهار حالتي: ${S.showPresence ? 'مفعّل' : 'مخفي'}</button></div></div>`
+    + S.contacts.map(c => `<div class="card"><div class="row"><b>${esc(c.name)}</b>${rowButtons(c.code, c.name)}</div>
+      <div class="muted" dir="ltr">${P.formatCode(c.code)}</div>
+      <div class="muted presence">${esc(presenceLabel(c.code))}</div>
+      <button class="btn small danger" data-del="${c.code}">حذف</button></div>`).join('');
+  $('#copyCode').onclick = () => navigator.clipboard?.writeText(P.formatCode(myCode()));
+  $('#shareCode').onclick = () => navigator.share?.({ text:'رمزي في «اتصالنا»: ' + P.formatCode(myCode()) });
+  $('#editName').onclick = () => { const n = prompt('اسمك', S.name); if (n) { S.name = n.trim(); save(); render(); } };
+  $('#themePick').onclick = () => { S.theme = S.theme === 'system' ? 'light' : S.theme === 'light' ? 'dark' : 'system';
+    save(); applyTheme(); renderContacts(); };
+  $('#presenceToggle').onclick = async () => { S.showPresence = !S.showPresence; save();
+    if (mqtt) { await publishPresence(); mqtt.close(); connected = false; setTimeout(connectMqtt, 300); }
+    renderContacts(); };
+}
+function renderChat() {
+  const view = $('#chatView');
+  if (!ui.chatPeer) { view.hidden = true; $('#tabs').hidden = false; return; }
+  view.hidden = false; $('#tabs').hidden = true;
+  $('#chatTitle').textContent = contactName(ui.chatPeer);
+  $('#chatPresence').textContent = presenceLabel(ui.chatPeer);
+  const list = chatOf(ui.chatPeer);
+  $('#messages').innerHTML = list.map(m => `<div class="bubble ${m.mine ? 'mine' : 'theirs'}">
+    ${m.kind === 'voice'
+      ? (m.status === 'receiving' ? '🎤 جارٍ استلام رسالة صوتية…'
+        : `<button class="btn small alt" data-play="${m.id}">▶ تشغيل</button> 🎤 ${m.duration || ''} ث${m.mine && m.progress != null && m.status==='pending' ? ' • جارٍ الإرسال ' + m.progress + '%' : ''}`)
+      : linkify(m.body)}
+    <div class="meta">${fmtTime(m.time)} ${m.mine ? ticks(m) : ''}</div></div>`).join('');
+  $('#messages').scrollTop = $('#messages').scrollHeight;
+}
+function renderCall() {
+  const bar = $('#callBar');
+  if (call.state === 'idle') {
+    bar.hidden = !ui.callMessage; bar.innerHTML = ui.callMessage ? `<span>${esc(ui.callMessage)}</span>` : '';
+    return;
+  }
+  bar.hidden = false;
+  bar.innerHTML = `<span>${esc(ui.callLabel)}</span>` +
+    (call.state === 'ringing'
+      ? '<button class="btn green" id="acceptBtn">✅ رد</button><button class="btn danger" id="rejectBtn">🚫 رفض</button>'
+      : '<button class="btn danger" id="hangBtn">📵 إنهاء</button>') +
+    (call.state === 'inCall' ? '<button class="btn alt" id="muteBtn">🔇 كتم</button>' : '');
+  const a = $('#acceptBtn'), r = $('#rejectBtn'), h = $('#hangBtn'), mu = $('#muteBtn');
+  if (a) a.onclick = acceptCall; if (r) r.onclick = rejectCall; if (h) h.onclick = hangupCall;
+  if (mu) mu.onclick = () => { const t = call.stream?.getAudioTracks()[0];
+    if (t) { t.enabled = !t.enabled; mu.textContent = t.enabled ? '🔇 كتم' : '🔊 إلغاء الكتم'; } };
+}
+function render() {
+  renderStatus(); renderTabs(); renderCalls(); renderChatList(); renderContacts(); renderChat(); renderCall();
+  document.querySelectorAll('section[data-view]').forEach(s =>
+    s.hidden = ui.chatPeer ? true : s.dataset.view !== ui.tab);
+}
+
+// ---------- أحداث ----------
+document.addEventListener('click', async e => {
+  const callBtn = e.target.closest('[data-call]'), chatBtn = e.target.closest('[data-chat]'),
+    del = e.target.closest('[data-del]'), acc = e.target.closest('[data-accept]'),
+    dec = e.target.closest('[data-decline]'), play = e.target.closest('[data-play]');
+  if (callBtn) startCall(callBtn.dataset.call, callBtn.dataset.name);
+  if (chatBtn) openChat(chatBtn.dataset.chat);
+  if (del && confirm('حذف هذه الجهة؟')) { S.contacts = S.contacts.filter(c => c.code !== del.dataset.del); save(); render(); }
+  if (acc) { const r = S.addRequests.find(x => x.code === acc.dataset.accept);
+    if (r) { upsertContact(r.name, r.code); S.handledAdds[r.code] = r.ts;
+      S.addRequests = S.addRequests.filter(x => x.code !== r.code); save(); clearAddRequest(r.code);
+      sendAddRequest(r.code); render(); } }
+  if (dec) { const r = S.addRequests.find(x => x.code === dec.dataset.decline);
+    if (r) { S.handledAdds[r.code] = r.ts; S.addRequests = S.addRequests.filter(x => x.code !== r.code);
+      save(); clearAddRequest(r.code); render(); } }
+  if (play) { const blob = await voiceGet(play.dataset.play);
+    if (blob) { const a = new Audio(URL.createObjectURL(blob)); a.play(); } }
+});
+function openChat(code) {
+  ui.chatPeer = P.normalizeCode(code);
+  for (const m of chatOf(code)) m.read = true;
+  save(); sendReadReceipt(code); render();
+  $('#chatInput').value = S.drafts[code] || '';
+}
+$('#backBtn').onclick = () => { sendTypingStop(ui.chatPeer); ui.chatPeer = null; render(); };
+$('#chatCallBtn').onclick = () => startCall(ui.chatPeer, contactName(ui.chatPeer));
+document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { ui.tab = b.dataset.tab; ui.chatPeer = null; render(); });
+$('#themeBtn').onclick = () => { S.theme = S.theme === 'dark' ? 'light' : 'dark'; save(); applyTheme(); renderContacts(); };
+$('#addBtn').onclick = () => {
+  const name = prompt('اسم الشخص'); if (!name) return;
+  const code = prompt('رمز الدعوة الخاص به (مثال: ABCD-EFGH-23)'); if (!code) return;
+  const c = P.normalizeCode(code);
+  if (c.length < 8) { alert('الرمز غير صحيح'); return; }
+  upsertContact(name.trim(), c); sendAddRequest(c); render();
+};
+$('#sendBtn').onclick = () => {
+  const v = $('#chatInput').value.trim(); if (!v || !ui.chatPeer) return;
+  $('#chatInput').value = ''; delete S.drafts[ui.chatPeer]; save();
+  sendTypingStop(ui.chatPeer); sendText(ui.chatPeer, v);
+};
+$('#chatInput').addEventListener('input', e => {
+  if (!ui.chatPeer) return;
+  S.drafts[ui.chatPeer] = e.target.value; save();
+  if (e.target.value) sendTyping(ui.chatPeer, 'typing');
+});
+
+// تسجيل صوتي: سفاري يدعم audio/mp4 (AAC) فيتوافق مع أندرويد .m4a
+let recorder = null, recChunks = [], recStart = 0;
+$('#recBtn').onclick = async () => {
+  if (recorder && recorder.state === 'recording') { recorder.stop(); return; }
+  try {
+    const stream = await getMic();
+    const mime = ['audio/mp4', 'audio/aac', 'audio/webm;codecs=opus', 'audio/webm']
+      .find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m));
+    recorder = new MediaRecorder(stream, mime ? { mimeType:mime, audioBitsPerSecond:24000 } : undefined);
+    recChunks = []; recStart = Date.now();
+    recorder.ondataavailable = e => e.data.size && recChunks.push(e.data);
+    recorder.onstop = async () => {
+      stream.getTracks().forEach(t => t.stop());
+      $('#recBtn').textContent = '🎤'; sendTypingStop(ui.chatPeer);
+      const blob = new Blob(recChunks, { type: recorder.mimeType || 'audio/mp4' });
+      const dur = Math.max(1, Math.round((Date.now() - recStart) / 1000));
+      if (confirm(`إرسال الرسالة الصوتية (${dur} ثانية)؟`)) sendVoice(ui.chatPeer, blob, dur);
+    };
+    recorder.start(); $('#recBtn').textContent = '⏹ إيقاف';
+    sendTyping(ui.chatPeer, 'recording');
+    setTimeout(() => { if (recorder?.state === 'recording') recorder.stop(); }, 120000);
+  } catch (e) { alert('تعذّر فتح الميكروفون: اسمح بالميكروفون من إعدادات سفاري'); }
+};
+
+// ---------- بدء ----------
+if (!S.name) {
+  $('#setup').hidden = false;
+  $('#setupBtn').onclick = () => {
+    const n = $('#setupName').value.trim(); if (!n) return;
+    S.name = n; save(); $('#setup').hidden = true; render(); connectMqtt();
+    Notification?.requestPermission?.();
+  };
+} else connectMqtt();
+applyTheme(); render();
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});

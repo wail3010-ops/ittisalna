@@ -1,0 +1,147 @@
+// «اتصال العائلة» — بروتوكول الإشارة المشترك مع تطبيق أندرويد (app.familycall).
+// هذا الملف يطابق منطق CallManager.java حرفيًا:
+//  - تطبيع الرمز: أحرف كبيرة وحذف كل ما ليس A-Z0-9
+//  - موضوع البريد:  familycall/v1/<SHA-256 hex للرمز>/inbox
+//  - موضوع طلب الإضافة (محفوظ retained لكل زوج مستقبِل/مُرسِل):
+//        familycall/v1/<SHA-256 للمستقبِل>/<SHA-256 للمُرسِل>/add
+//    والاشتراك بنمط: familycall/v1/<SHA-256 لرمزي>/+/add
+//  - مفتاح AES-256 = SHA-256("FamilyCall-v1:" + رمز المستقبِل المطبّع)
+//  - التشفير AES-GCM بوسم 128 بت، وIV عشوائي 12 بايت يُسبق للنص المشفر:
+//        payload = IV(12) || ciphertext+tag
+//  - الرسالة JSON: {type, from, fromName, callId, ts, ...}
+//    الأنواع: offer{sdp} answer{sdp} ice{mid,mline,candidate}
+//             reject{reason:busy|declined} bye bye_ack add_request
+// يعمل في المتصفح وفي Node (WebCrypto) حتى يُختبر آليًا بنفس الكود.
+
+const subtle = globalThis.crypto && globalThis.crypto.subtle;
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+export function normalizeCode(s) {
+  return (s == null ? '' : String(s)).toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+export function formatCode(code) {
+  const c = normalizeCode(code);
+  if (c.length === 10) return c.slice(0, 4) + '-' + c.slice(4, 8) + '-' + c.slice(8);
+  return c;
+}
+
+// نفس أبجدية أندرويد (بدون I/O/0/1 حتى لا تلتبس عند القراءة).
+export function generateCode() {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const buf = new Uint8Array(10);
+  globalThis.crypto.getRandomValues(buf);
+  let out = '';
+  for (let i = 0; i < 10; i++) out += alphabet[buf[i] % alphabet.length];
+  return out;
+}
+
+export async function sha256Hex(s) {
+  const d = await subtle.digest('SHA-256', enc.encode(s));
+  return [...new Uint8Array(d)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+export async function topicFor(code) {
+  return 'familycall/v1/' + (await sha256Hex(normalizeCode(code))) + '/inbox';
+}
+
+export async function addTopicFor(recipientCode, senderCode) {
+  return 'familycall/v1/' + (await sha256Hex(normalizeCode(recipientCode)))
+    + '/' + (await sha256Hex(normalizeCode(senderCode))) + '/add';
+}
+
+export async function addTopicPattern(myCode) {
+  return 'familycall/v1/' + (await sha256Hex(normalizeCode(myCode))) + '/+/add';
+}
+
+const keyCache = new Map();
+async function keyFor(code) {
+  const c = normalizeCode(code);
+  if (!keyCache.has(c)) {
+    const raw = await subtle.digest('SHA-256', enc.encode('FamilyCall-v1:' + c));
+    keyCache.set(c, await subtle.importKey('raw', raw, { name: 'AES-GCM' }, false,
+      ['encrypt', 'decrypt']));
+  }
+  return keyCache.get(c);
+}
+
+/** تشفير رسالة JSON لرمز المستقبِل. يعيد Uint8Array بصيغة IV||ciphertext+tag. */
+export async function encryptMessage(toCode, msgObj) {
+  const iv = new Uint8Array(12);
+  globalThis.crypto.getRandomValues(iv);
+  const key = await keyFor(toCode);
+  const cipher = await subtle.encrypt(
+    { name: 'AES-GCM', iv, tagLength: 128 }, key, enc.encode(JSON.stringify(msgObj)));
+  const out = new Uint8Array(12 + cipher.byteLength);
+  out.set(iv, 0);
+  out.set(new Uint8Array(cipher), 12);
+  return out;
+}
+
+/** فك تشفير رسالة واردة بمفتاح رمزي. يعيد كائن JSON أو null (كما في أندرويد). */
+export async function decryptMessage(myCode, data) {
+  try {
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    if (bytes.length <= 12) return null;
+    const iv = bytes.slice(0, 12);
+    const key = await keyFor(myCode);
+    const plain = await subtle.decrypt(
+      { name: 'AES-GCM', iv, tagLength: 128 }, key, bytes.slice(12));
+    return JSON.parse(dec.decode(plain));
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * تقييد Opus بنحو 12 كيلوبت/ثانية أحادي القناة مع DTX/FEC —
+ * نفس سطر fmtp الذي يضعه أندرويد في mungeSdp.
+ */
+export function mungeSdp(sdp) {
+  const m = /a=rtpmap:(\d+) opus\/48000\/2/.exec(sdp);
+  if (!m) return sdp;
+  const pt = m[1];
+  const fmtpLine = 'a=fmtp:' + pt
+    + ' minptime=20;useinbandfec=1;usedtx=1;stereo=0;sprop-stereo=0'
+    + ';maxaveragebitrate=12000;maxplaybackrate=16000';
+  const existing = new RegExp('a=fmtp:' + pt + ' .*');
+  if (existing.test(sdp)) return sdp.replace(existing, fmtpLine);
+  return sdp.replace(m[0], m[0] + '\r\n' + fmtpLine);
+}
+
+export const STUN_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+];
+
+// نفس الوسيط المجاني الذي يستخدمه أندرويد عبر TLS على 8883،
+// لكن عبر WebSocket آمن (wss) كما يلزم للمتصفح: المنفذ 8084 والمسار /mqtt.
+export const BROKER_WSS_URL = 'wss://broker.emqx.io:8084/mqtt';
+
+// ---- مواضيع v1.6+ (دردشة) وv1.10+ (حضور) — مطابقة CallManager.java ----
+export async function byeTopicFor(recipientCode, senderCode) {
+  return 'familycall/v1/' + (await sha256Hex(normalizeCode(recipientCode)))
+    + '/' + (await sha256Hex(normalizeCode(senderCode))) + '/bye';
+}
+export async function byeTopicPattern(myCode) {
+  return 'familycall/v1/' + (await sha256Hex(normalizeCode(myCode))) + '/+/bye';
+}
+export async function chatTopicFor(recipientCode, senderCode, key) {
+  return 'familycall/v1/' + (await sha256Hex(normalizeCode(recipientCode)))
+    + '/' + (await sha256Hex(normalizeCode(senderCode))) + '/chat/' + key;
+}
+export async function chatTopicPattern(myCode) {
+  return 'familycall/v1/' + (await sha256Hex(normalizeCode(myCode))) + '/+/chat/+';
+}
+export async function readTopicFor(recipientCode, senderCode) {
+  return 'familycall/v1/' + (await sha256Hex(normalizeCode(recipientCode)))
+    + '/' + (await sha256Hex(normalizeCode(senderCode))) + '/read';
+}
+export async function readTopicPattern(myCode) {
+  return 'familycall/v1/' + (await sha256Hex(normalizeCode(myCode))) + '/+/read';
+}
+export async function presenceTopicFor(code) {
+  return 'familycall/v1/' + (await sha256Hex(normalizeCode(code))) + '/presence';
+}
+export const CHUNK_BYTES = 32768; // ChatManager.CHUNK_BYTES
