@@ -44,6 +44,10 @@ background:var(--card);border-top:1px solid var(--border);z-index:5}
 #tabs button{flex:1;min-width:0;padding:12px 4px;white-space:normal;overflow-wrap:anywhere;border-radius:14px;border:0;background:var(--bg);color:var(--text);font-size:16px}
 #tabs button.active{background:var(--teal);color:#fff}
 .badge{background:var(--red);color:#fff;border-radius:50%;padding:1px 7px;font-size:13px}
+.blockedbadge{background:var(--red);color:#fff;border-radius:999px;padding:1px 8px;font-size:13px;white-space:nowrap}
+#blockedBanner{flex:none;display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px calc(12px + env(safe-area-inset-right)) 10px calc(12px + env(safe-area-inset-left));background:var(--card);border-top:1px solid var(--border);color:var(--red);font-weight:bold}
+#blockedBanner[hidden]{display:none}
+#blockedBanner span{flex:1;min-width:0}
 #callBar{position:fixed;top:calc(8px + env(safe-area-inset-top));left:calc(12px + env(safe-area-inset-left));right:calc(12px + env(safe-area-inset-right));z-index:9;max-height:calc(var(--vvh) - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 16px);overflow-y:auto;
 background:var(--card);border:2px solid var(--teal);border-radius:16px;padding:14px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 #callBar span{flex:1;font-size:18px;font-weight:bold}
@@ -166,9 +170,12 @@ button{min-height:44px}
   <div class="chathead">
     <button class="btn alt" id="backBtn">رجوع</button>
     <div class="who"><b id="chatTitle"></b><div class="muted" id="chatPresence"></div></div>
+    <button class="btn danger" id="chatBlockBtn">🚫 حظر</button>
     <button class="btn" id="chatCallBtn">📞 اتصال</button>
   </div>
   <div id="messages"></div>
+  <div id="blockedBanner" hidden><span>🚫 هذا الشخص محظور: لا مكالمات ولا رسائل حتى إلغاء الحظر.</span>
+    <button class="btn small" id="blockedUnblockBtn">إلغاء الحظر</button></div>
   <div id="attachMenu" hidden>
     <button class="btn alt" id="attachMediaBtn">📷 صورة أو فيديو</button>
     <button class="btn alt" id="attachDocBtn">📄 مستند</button>

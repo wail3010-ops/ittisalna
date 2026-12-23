@@ -15,7 +15,7 @@ const LS = 'ittisalna-web-v1';
 let S = JSON.parse(localStorage.getItem(LS) || 'null') || {
   name:'', code:'', contacts:[], history:[], chats:{}, addRequests:[],
   handledAdds:{}, presenceCache:{}, theme:'system', showPresence:true,
-  outgoingAdds:[], drafts:{}, ntfyTopic:'', pushSub:null
+  outgoingAdds:[], drafts:{}, ntfyTopic:'', pushSub:null, blocked:[]
 };
 const save = () => localStorage.setItem(LS, JSON.stringify(S));
 if (!S.code) { S.code = P.generateCode(); save(); }
@@ -25,6 +25,37 @@ if (!P.isValidNtfyTopic(S.ntfyTopic)) { S.ntfyTopic = P.generateNtfyTopic(); sav
 // اشتراك Web Push الخاص بي (إن فعّلته) — يُشارك مع الجهات داخل الحضور المشفر
 S.pushSub = P.normalizePushSub(S.pushSub);
 const myCode = () => P.normalizeCode(S.code);
+// الحظر محلي فقط (localStorage): قائمة [{code,name,ts}] لا تُرسل لأحد
+S.blocked = P.normalizeBlockedList(S.blocked, myCode());
+const isBlocked = code => P.isBlockedCode(S.blocked, code);
+const blockedBadge = code => isBlocked(code) ? ` <span class="blockedbadge">${P.BLOCKED_BADGE}</span>` : '';
+function setBlocked(code, name, block) {
+  code = P.normalizeCode(code);
+  if (!code || code === myCode()) return;
+  if (block) sendTypingStop(code); // قبل تفعيل الحظر حتى تصل فعلًا
+  S.blocked = block
+    ? P.withBlocked(S.blocked, { code, name: name || contactName(code), ts:Date.now() }, myCode())
+    : P.withoutBlocked(S.blocked, code, myCode());
+  if (block) {
+    // طلب إضافة معلّق منه يختفي، وحضوره/«يكتب» يُخفى فورًا
+    S.addRequests = S.addRequests.filter(r => r.code !== code);
+    const r = presence[code]; if (r) { r.typingKind = ''; r.typingUntil = 0; }
+    if (waiting && waiting.peer === code) { // منتظر محظور الآن: ارفضه بصمت
+      const w = clearWaiting(null); endedCalls.add(w.callId); earlyIce.delete(w.callId);
+      sendInbox(code, { type:'reject', callId:w.callId, reason:'declined' });
+    }
+    if (call.peer === code && call.state !== 'idle') hangupCall(); // إنهاء أي مكالمة جارية معه
+  }
+  if (!block) subscribePresence(code); // عودة الحضور بعد إلغاء الحظر
+  save(); render();
+}
+function confirmToggleBlock(code, name) {
+  code = P.normalizeCode(code);
+  const label = name || contactName(code);
+  if (isBlocked(code)) {
+    if (confirm(P.unblockConfirmText(label))) setBlocked(code, label, false);
+  } else if (confirm(P.blockConfirmText(label))) setBlocked(code, label, true);
+}
 const contactName = code => (S.contacts.find(c => c.code === P.normalizeCode(code)) || {}).name || 'متصل جديد';
 function upsertContact(name, code) {
   code = P.normalizeCode(code); if (!code || code === myCode()) return;
@@ -108,6 +139,7 @@ function sendEncrypted(toCode, msg, topic, retained=false) {
 const sendInbox = (to, msg) => P.topicFor(to).then(t => sendEncrypted(to, msg, t, false));
 async function clearRetained(topic) { if (mqtt && connected) mqtt.publish(topic, new Uint8Array(0), true); }
 async function subscribePresence(code) {
+  if (isBlocked(code)) return; // حضور المحظور مخفي: لا نشترك فيه أصلًا
   if (mqtt && connected) mqtt.subscribe([await P.presenceTopicFor(code)]);
 }
 
@@ -116,7 +148,7 @@ async function connectMqtt() {
   const topics = [await P.topicFor(myCode()), await P.addTopicPattern(myCode()),
     await P.byeTopicPattern(myCode()), await P.chatTopicPattern(myCode()),
     await P.readTopicPattern(myCode()), await P.mediaTopicPattern(myCode())];
-  for (const c of S.contacts) topics.push(await P.presenceTopicFor(c.code));
+  for (const c of S.contacts) if (!isBlocked(c.code)) topics.push(await P.presenceTopicFor(c.code));
   const client = new MqttWsClient(P.BROKER_WSS_URL, {
     onConnected: async () => {
       if (mqtt !== client) return; // عميل قديم، تجاهل
@@ -154,6 +186,7 @@ async function handleMqttMessage(topic, payload, retained) {
   }
   if (topic.endsWith('/presence')) {
     for (const c of S.contacts) {
+      if (isBlocked(c.code)) continue; // حضور المحظور مخفي تمامًا
       const msg = await P.decryptMessage(c.code, payload);
       if (msg && msg.type === 'presence') { handlePresence(c.code, msg, retained); return; }
     }
@@ -162,6 +195,34 @@ async function handleMqttMessage(topic, payload, retained) {
   const msg = await P.decryptMessage(myCode(), payload);
   if (!msg) return;
   const from = P.normalizeCode(msg.from), fromName = msg.fromName || 'متصل جديد';
+  if (P.incomingBlockedAction(S.blocked, from) === 'ignore'
+      && ['offer','add_request','typing','contact','media','media_req'].includes(msg.type)
+      || isBlocked(from) && msg.type && msg.type.startsWith('chat')) {
+    // محظور: مكالمة تُرفض تلقائيًا بصمت (لا رنين/إشعار/سجل)، ورسائل/
+    // وسائط/طلب إضافة تُتجاهل بلا إشعار ولا تأكيد استلام/قراءة.
+    if (msg.type === 'offer' && msg.callId && !endedCalls.has(msg.callId)) {
+      endedCalls.add(msg.callId); earlyIce.delete(msg.callId);
+      const m = { type:'reject', callId:msg.callId, reason:'declined' };
+      sendInbox(from, { ...m });
+      P.byeTopicFor(from, myCode()).then(t => sendEncrypted(from, { ...m }, t, true));
+    } else if (msg.type === 'add_request') {
+      S.handledAdds[from] = Math.max(S.handledAdds[from] || 0, msg.ts || Date.now());
+      save(); clearAddRequest(from);
+    } else if (msg.type === 'media' && P.isMediaMessage(msg)) {
+      // امسح الوصف وأجزاءه المحفوظة حتى لا تُعاد عند كل اتصال
+      clearRetained(await P.chatTopicFor(myCode(), from, msg.msgId));
+      for (let i = 0; i < msg.chunks; i++)
+        clearRetained(await P.mediaTopicFor(myCode(), msg.mediaId, i));
+      delete pendingMedia[msg.mediaId];
+    } else if (msg.type === 'chat_read') {
+      clearRetained(await P.readTopicFor(myCode(), from));
+    } else if (msg.type === 'chat' || msg.type === 'contact' || msg.type === 'chat_chunk') {
+      const id = msg.msgId || msg.id;
+      if (id) clearRetained(await P.chatTopicFor(myCode(), from,
+        msg.type === 'chat_chunk' ? id + '-' + msg.idx : id));
+    }
+    return;
+  }
   if (msg.type === 'typing') handleTyping(from, msg);
   else if (msg.type === 'contact' || msg.type === 'media' || msg.type === 'media_req'
       || (msg.type && msg.type.startsWith('chat'))) handleChat(msg, from, fromName);
@@ -180,13 +241,14 @@ async function handleMqttMessage(topic, payload, retained) {
 // ---------- طلبات الإضافة ----------
 async function sendAddRequest(code) {
   code = P.normalizeCode(code);
+  if (isBlocked(code)) return;
   const ok = await sendEncrypted(code, { type:'add_request' }, await P.addTopicFor(code, myCode()), true);
   if (ok) maybeClosedAppPush(code, 'add');
   if (!ok && !S.outgoingAdds.includes(code)) { S.outgoingAdds.push(code); save(); }
 }
 async function clearAddRequest(code) { clearRetained(await P.addTopicFor(myCode(), code)); }
 function handleAddRequest(from, fromName, ts) {
-  if (!from || from === myCode()) return;
+  if (!from || from === myCode() || isBlocked(from)) return;
   if (ts <= (S.handledAdds[from] || 0)) { clearAddRequest(from); return; }
   if (S.contacts.some(c => c.code === from)) {
     upsertContact(fromName, from); S.handledAdds[from] = ts; save(); clearAddRequest(from); render(); return;
@@ -252,6 +314,7 @@ function isForegroundOnline(code) {
   return fresh > 0 && now - fresh <= 12000;
 }
 function presenceLabel(code) {
+  if (isBlocked(code)) return ''; // حضور المحظور و«يكتب الآن» مخفيان
   const r = presence[P.normalizeCode(code)];
   if (r && Date.now() < r.typingUntil && r.typingKind)
     return r.typingKind === 'recording' ? '🎤 يسجل صوتًا…' : '✍️ يكتب الآن…';
@@ -265,6 +328,7 @@ function presenceLabel(code) {
   return 'آخر ظهور ' + d.toLocaleDateString('ar') + ' ' + time;
 }
 function handleTyping(from, msg) {
+  if (isBlocked(from)) return;
   const r = presence[from] || (presence[from] = { known:false });
   r.typingKind = msg.kind || ''; r.typingUntil = r.typingKind ? Date.now() + 4000 : 0;
   renderPresence();
@@ -272,13 +336,13 @@ function handleTyping(from, msg) {
 }
 const typingSent = {};
 function sendTyping(to, kind) {
-  if (!S.showPresence) return;
+  if (!S.showPresence || isBlocked(to)) return;
   const key = to + ':' + kind, now = Date.now();
   if (now - (typingSent[key] || 0) < 2500) return;
   typingSent[key] = now;
   sendInbox(to, { type:'typing', kind });
 }
-function sendTypingStop(to) { if (S.showPresence) sendInbox(to, { type:'typing', kind:'' }); }
+function sendTypingStop(to) { if (S.showPresence && to && !isBlocked(to)) sendInbox(to, { type:'typing', kind:'' }); }
 setInterval(renderPresence, 3000); // انقلاب متصل->آخر ظهور دون رسالة جديدة
 
 // ---------- إشعارات ntfy (آيفون مغلق/مقفل) ----------
@@ -329,6 +393,7 @@ function maybeWebPush(peer, kind) {
 }
 /** تنبيه طرف مغلق التطبيق بالقناتين: Web Push داخل اتصالنا + ntfy احتياطيًا. */
 function maybeClosedAppPush(peer, kind) {
+  if (isBlocked(peer)) return;
   maybeWebPush(peer, kind);
   maybeNtfyPush(peer, kind);
 }
@@ -399,6 +464,7 @@ function finishPublish(m, ok) {
   save(); renderChat();
 }
 async function publishChatMessage(m) {
+  if (isBlocked(m.peer)) return; // لا نشر لمحظور حتى لو كانت معلّقة قبل الحظر
   if (publishing.has(m.id)) return;
   publishing.add(m.id);
   try {
@@ -526,6 +592,7 @@ async function tryCompleteMedia(mediaId) {
   renderChat(); renderTabs(); renderChatList();
 }
 async function sendMedia(peer, prep) {
+  if (isBlocked(peer)) return; // محظور: لا مراسلة حتى إلغاء الحظر
   const m = { id:newMsgId(), mediaId:newMsgId() + newMsgId(), peer:P.normalizeCode(peer),
     mine:true, kind:'media', mediaKind:prep.kind, mime:prep.blob.type || prep.mime,
     name:prep.name || '', width:prep.width || 0, height:prep.height || 0,
@@ -609,7 +676,7 @@ async function prepareVideo(file) {
   } finally { URL.revokeObjectURL(url); }
 }
 async function attachFile(file, asDocument) {
-  if (!file || !ui.chatPeer) return;
+  if (!file || !ui.chatPeer || isBlocked(ui.chatPeer)) return;
   try {
     let prep;
     if (asDocument) {
@@ -636,6 +703,7 @@ function flushOutbox() {
     for (const m of list) if (P.shouldRepublishChat(m)) publishChatMessage(m);
 }
 function sendContactCard(peer, cardName, cardCode) {
+  if (isBlocked(peer)) return; // محظور: لا مراسلة حتى إلغاء الحظر
   const m = { id:newMsgId(), peer:P.normalizeCode(peer), mine:true, kind:'contact',
     cardName, cardCode:P.normalizeCode(cardCode), time:Date.now(), status:'pending' };
   chatOf(peer).push(m); save(); publishChatMessage(m); maybeClosedAppPush(peer, 'message');
@@ -643,17 +711,22 @@ function sendContactCard(peer, cardName, cardCode) {
   return m;
 }
 function sendText(peer, body) {
+  if (isBlocked(peer)) return; // محظور: لا مراسلة حتى إلغاء الحظر
   const m = { id:newMsgId(), peer:P.normalizeCode(peer), mine:true, kind:'text', body,
     time:Date.now(), status:'pending' };
   chatOf(peer).push(m); save(); publishChatMessage(m); maybeClosedAppPush(peer, 'message'); renderChat();
 }
 async function sendVoice(peer, blob, duration) {
+  if (isBlocked(peer)) return; // محظور: لا مراسلة حتى إلغاء الحظر
   const m = { id:newMsgId(), peer:P.normalizeCode(peer), mine:true, kind:'voice', duration,
     time:Date.now(), status:'pending', progress:0 };
   await voicePut(m.id, blob);
   chatOf(peer).push(m); save(); publishChatMessage(m); maybeClosedAppPush(peer, 'message'); renderChat();
 }
-async function ackChat(from, msgId) { sendInbox(from, { type:'chat_ack', msgId }); }
+async function ackChat(from, msgId) {
+  if (isBlocked(from)) return; // لا تأكيد استلام للمحظور
+  sendInbox(from, { type:'chat_ack', msgId });
+}
 async function handleChat(msg, from, fromName) {
   if (msg.type === 'chat_ack') {
     const m = chatOf(from).find(x => x.id === msg.msgId);
@@ -765,6 +838,7 @@ async function tryCompleteVoice(msgId) {
   renderChat(); renderTabs(); renderChatList();
 }
 async function sendReadReceipt(peer) {
+  if (isBlocked(peer)) return; // لا تأكيد قراءة للمحظور
   const list = chatOf(peer).filter(m => !m.mine);
   if (!list.length) return;
   const upTo = Math.max(...list.map(m => m.time));
@@ -1115,6 +1189,8 @@ function onVideoOff(msg, from) {
 
 async function startCall(code, name) {
   if (call.state !== 'idle') return;
+  if (isBlocked(code)) { ui.callMessage = '🚫 هذا الشخص محظور — ألغِ الحظر أولًا للمكالمة';
+    renderCall(); setTimeout(() => { ui.callMessage=''; renderCall(); }, 4000); return; }
   unlockAudio();
   if (!connected) { ui.callMessage = 'لا يوجد اتصال بالإنترنت الآن، حاول بعد لحظات';
     renderCall(); setTimeout(() => { ui.callMessage=''; renderCall(); }, 4000); return; }
@@ -1305,6 +1381,8 @@ function sendAck(to, cid) { sendInbox(to, { type:'bye_ack', callId:cid }); }
 function onByeReject(msg, from, fromName) {
   sendAck(from, msg.callId);
   P.byeTopicFor(myCode(), from).then(clearRetained);
+  if (isBlocked(from) && !(msg.callId === call.callId && call.state !== 'idle'))
+    return; // محظور: لا سجل ولا إشعار، حتى لو ألغى بعد الرفض التلقائي
   if (waiting && msg.callId === waiting.callId) {
     // ألغى المتصل المنتظر (أو انتهت مهلته عنده): يختفي الشريط وتُسجَّل فائتة،
     // والمكالمة الحالية لا تتأثر.
@@ -1425,6 +1503,7 @@ function stopWaitingBeep() { if (waitingBeep) { clearInterval(waitingBeep); wait
 // الضغط عليه فيفتح التطبيق/المحادثة، وtag يمنع تكدّس المكرر.
 let swReg = null;
 function notify(title, body, opts = {}) {
+  if (opts.peer && isBlocked(opts.peer)) return; // لا إشعار من محظور أبدًا
   if (document.visibilityState === 'visible') return;
   if (!('Notification' in window) || Notification.permission !== 'granted') return;
   const data = { peer: opts.peer || '', kind: opts.kind || '' };
@@ -1446,7 +1525,7 @@ const ui = { tab:'calls', chatPeer:null, callLabel:'', callMessage:'', audioBloc
 const KIND = { incoming:'📥 واردة', outgoing:'📤 صادرة', missed:'📵 فائتة', rejected:'🚫 مرفوضة', declined:'🚫 تم الرفض', busy:'📵 مشغول' };
 const fmtTime = t => new Date(t).toLocaleString('ar', { day:'numeric', month:'numeric', hour:'numeric', minute:'2-digit' });
 const unread = code => chatOf(code).filter(m => !m.mine && !m.read).length;
-const totalUnread = () => S.contacts.reduce((n,c) => n + unread(c.code), 0);
+const totalUnread = () => S.contacts.reduce((n,c) => n + (isBlocked(c.code) ? 0 : unread(c.code)), 0);
 
 function linkify(text) {
   return esc(text).replace(/(https?:\/\/[^\s<]+|www\.[^\s<]+)/g, u => {
@@ -1456,9 +1535,11 @@ function linkify(text) {
     `<a href="tel:${n.replace(/[\s-]/g,'')}">${n}</a>`);
 }
 function rowButtons(code, name) {
-  const u = unread(code);
+  const blocked = isBlocked(code), u = blocked ? 0 : unread(code);
+  // المحظور: زر الاتصال معطّل، والدردشة تُفتح للقراءة/إلغاء الحظر فقط
+  // (الإرسال معطّل داخلها حتى إلغاء الحظر).
   return `<span class="rowbtns">
-    <button class="btn small" data-call="${code}" data-name="${esc(name)}">📞 اتصال</button>
+    <button class="btn small" data-call="${code}" data-name="${esc(name)}"${blocked ? ' disabled' : ''}>📞 اتصال</button>
     <button class="btn small alt" data-chat="${code}">💬 دردشة${u ? ` (${u})` : ''}</button></span>`;
 }
 function renderStatus() {
@@ -1476,14 +1557,16 @@ function renderPresence() {
   const cp = $('#callPresence');
   if (cp && call.peer) cp.textContent = presenceLabel(call.peer) || 'حالة الطرف الآخر غير معروفة';
   if (!ui.chatPeer) { renderCalls(); renderChatList(); renderContacts(); }
-  else { const el = $('#chatPresence'); if (el) el.textContent = presenceLabel(ui.chatPeer); } }
+  else { const el = $('#chatPresence');
+    if (el) el.textContent = isBlocked(ui.chatPeer) ? P.BLOCKED_BADGE : presenceLabel(ui.chatPeer); } }
 function renderCalls() {
   const el = $('#callsList'); if (!el) return;
   el.innerHTML = (S.addRequests.length ? `<div class="card warn">طلبات إضافة: ${S.addRequests.map(r =>
     `<div>${esc(r.name)} <button class="btn small" data-accept="${r.code}">قبول</button>
-     <button class="btn small danger" data-decline="${r.code}">رفض</button></div>`).join('')}</div>` : '')
+     <button class="btn small danger" data-decline="${r.code}">رفض</button>
+     <button class="btn small danger" data-block="${r.code}" data-name="${esc(r.name)}">🚫 حظر</button></div>`).join('')}</div>` : '')
     + (S.history.length ? S.history.map(h => `<div class="card">
-      <div class="row"><b class="${['missed','rejected','declined','busy'].includes(h.kind)?'red':''}">${esc(h.name)}</b>${rowButtons(h.code, h.name)}</div>
+      <div class="row"><b class="${['missed','rejected','declined','busy'].includes(h.kind)?'red':''}">${esc(h.name)}${blockedBadge(h.code)}</b>${rowButtons(h.code, h.name)}</div>
       <div class="muted">${KIND[h.kind] || h.kind} • ${fmtTime(h.time)}${h.dur ? ' • المدة ' + h.dur + ' ث' : ''}</div>
       <div class="muted presence" data-presence="${h.code}">${esc(presenceLabel(h.code))}</div></div>`).join('')
     : '<p class="muted center">لا مكالمات بعد. أضف شخصًا بعلامة + ثم اتصل به.</p>');
@@ -1500,7 +1583,7 @@ function renderChatList() {
           : last.mediaKind === 'video' ? '🎥 مقطع فيديو'
           : '📄 مستند: ' + (last.name || ''))
         : last.kind === 'contact' ? '👤 بطاقة جهة: ' + last.cardName : last.body) : '';
-    return `<div class="card"><div class="row"><b>${esc(c.name)}</b>${rowButtons(c.code, c.name)}</div>
+    return `<div class="card"><div class="row"><b>${esc(c.name)}${blockedBadge(c.code)}</b>${rowButtons(c.code, c.name)}</div>
       <div class="muted">${esc(preview)}</div>
       <div class="muted presence">${esc(typing)}</div></div>`;
   }).join('') : '<p class="muted center">لا جهات بعد.</p>';
@@ -1592,6 +1675,17 @@ function wireNotificationsCard() {
     renderContacts();
   };
 }
+function blockedListHtml() {
+  if (!S.blocked.length) return '';
+  return `<div class="card"><div><b>🚫 المحظورون (${S.blocked.length})</b></div>
+    <div class="note">مكالماتهم تُرفض بصمت ورسائلهم لا تصلك، ولا يعلمون بالحظر.
+    الحظر على رمز الدعوة الحالي؛ رمز جديد يتجاوزه.</div>`
+    + S.blocked.map(e => `<div class="row" style="margin-top:8px">
+      <b>${esc(e.name || contactName(e.code))}${blockedBadge(e.code)}</b>
+      <button class="btn small" data-block="${e.code}" data-name="${esc(e.name || contactName(e.code))}">إلغاء الحظر</button></div>
+      <div class="muted" dir="ltr">${P.formatCode(e.code)}</div>`).join('')
+    + '</div>';
+}
 function renderContacts() {
   const el = $('#contactsList'); if (!el) return;
   el.innerHTML = `<div class="card center"><div class="muted">باركودك — يمسحه صديقك بكاميرا جواله فيُضاف إلى جهاته</div>
@@ -1606,11 +1700,13 @@ function renderContacts() {
     <div><button class="btn small alt" id="themePick">المظهر: ${{light:'☀️ فاتح',dark:'🌙 داكن',system:'📱 حسب النظام'}[S.theme]}</button>
     <button class="btn small alt" id="presenceToggle">👁 إظهار حالتي: ${S.showPresence ? 'مفعّل' : 'مخفي'}</button></div></div>`
     + notificationsCardHtml()
-    + S.contacts.map(c => `<div class="card"><div class="row"><b>${esc(c.name)}</b>${rowButtons(c.code, c.name)}</div>
+    + S.contacts.map(c => `<div class="card"><div class="row"><b>${esc(c.name)}${blockedBadge(c.code)}</b>${rowButtons(c.code, c.name)}</div>
       <div class="muted" dir="ltr">${P.formatCode(c.code)}</div>
       <div class="muted presence">${esc(presenceLabel(c.code))}</div>
-      <button class="btn small alt" data-sharecard="${c.code}" data-name="${esc(c.name)}">📤 اقتراح صديق</button>
-      <button class="btn small danger" data-del="${c.code}">حذف</button></div>`).join('');
+      <button class="btn small alt" data-sharecard="${c.code}" data-name="${esc(c.name)}"${isBlocked(c.code) ? ' disabled' : ''}>📤 اقتراح صديق</button>
+      <button class="btn small danger" data-block="${c.code}" data-name="${esc(c.name)}">${isBlocked(c.code) ? 'إلغاء الحظر' : '🚫 حظر'}</button>
+      <button class="btn small danger" data-del="${c.code}">حذف</button></div>`).join('')
+    + blockedListHtml();
   $('#scanQr').onclick = startScan;
   $('#copyCode').onclick = () => navigator.clipboard?.writeText(P.formatCode(myCode()));
   $('#shareCode').onclick = async () => {
@@ -1633,7 +1729,9 @@ function contactCardHtml(m) {
   const exists = S.contacts.some(c => c.code === code);
   const btn = own
     ? '<button class="btn small alt" disabled>بطاقتك</button>'
-    : exists
+    : isBlocked(code)
+      ? `<button class="btn small alt" disabled>${P.BLOCKED_BADGE}</button>`
+      : exists
       ? '<button class="btn small alt" disabled>✓ في جهاتك</button>'
       : `<button class="btn small" data-addcard="${code}" data-name="${esc(m.cardName)}">➕ إضافة إلى جهاتي</button>`;
   return `<div class="contactcard"><div class="ccname">👤 ${esc(m.cardName)}</div>
@@ -1648,6 +1746,7 @@ function promptAddFriend(add) {
   if (!add) return;
   const name = add.name || 'صديق جديد';
   if (add.code === myCode()) { alert('هذا باركودك أنت'); return; }
+  if (isBlocked(add.code)) { alert(`🚫 «${name}» محظور عندك — ألغِ الحظر من الجهات أولًا إن أردت إضافته`); return; }
   if (S.contacts.some(c => c.code === add.code)) {
     upsertContact(add.name, add.code); render();
     alert(`«${name}» موجود في جهاتك أصلًا`); return;
@@ -1771,7 +1870,8 @@ $('#scanClose').onclick = stopScan;
 // منتقي مستقبِل بطاقة جهة: يرسل البطاقة في دردشة الشخص المختار ويفتحها
 let pendingCard = null;
 function pickRecipient(cardName, cardCode) {
-  const recipients = S.contacts.filter(c => c.code !== P.normalizeCode(cardCode));
+  if (isBlocked(cardCode)) { alert('🚫 هذا الشخص محظور — ألغِ الحظر أولًا'); return; }
+  const recipients = S.contacts.filter(c => c.code !== P.normalizeCode(cardCode) && !isBlocked(c.code));
   if (!recipients.length) { alert('لا توجد جهة أخرى لإرسال البطاقة إليها بعد. أضف جهات أولًا.'); return; }
   pendingCard = { cardName, cardCode:P.normalizeCode(cardCode) };
   $('#pickerTitle').textContent = `إرسال بطاقة «${cardName}» إلى:`;
@@ -1819,8 +1919,18 @@ function renderChat() {
   const view = $('#chatView');
   if (!ui.chatPeer) { view.hidden = true; $('#tabs').hidden = false; return; }
   view.hidden = false; $('#tabs').hidden = true;
-  $('#chatTitle').textContent = contactName(ui.chatPeer);
-  $('#chatPresence').textContent = presenceLabel(ui.chatPeer);
+  const blocked = isBlocked(ui.chatPeer);
+  $('#chatTitle').textContent = contactName(ui.chatPeer) + (blocked ? ' ' + P.BLOCKED_BADGE : '');
+  $('#chatPresence').textContent = blocked ? P.BLOCKED_BADGE : presenceLabel(ui.chatPeer);
+  $('#chatCallBtn').disabled = blocked;
+  const bb = $('#chatBlockBtn');
+  if (bb) bb.textContent = blocked ? 'إلغاء الحظر' : '🚫 حظر';
+  const banner = $('#blockedBanner');
+  if (banner) banner.hidden = !blocked;
+  for (const id of ['attachBtn','recBtn','chatInput','sendBtn']) {
+    const el = $('#' + id); if (el) el.disabled = blocked;
+  }
+  if (blocked) $('#attachMenu').hidden = true;
   const list = chatOf(ui.chatPeer);
   $('#messages').innerHTML = list.map(m => `<div class="bubble ${m.mine ? 'mine' : 'theirs'}">
     ${m.kind === 'contact' ? contactCardHtml(m)
@@ -1896,11 +2006,13 @@ document.addEventListener('click', async e => {
     pick = e.target.closest('[data-pick]'), retry = e.target.closest('[data-retry]'),
     mediaOpen = e.target.closest('[data-media-open]'),
     mediaDl = e.target.closest('[data-media-download]'),
-    mediaCancel = e.target.closest('[data-media-cancel]');
+    mediaCancel = e.target.closest('[data-media-cancel]'),
+    blockBtn = e.target.closest('[data-block]');
+  if (blockBtn) confirmToggleBlock(blockBtn.dataset.block, blockBtn.dataset.name);
   if (callBtn) startCall(callBtn.dataset.call, callBtn.dataset.name);
   if (chatBtn) openChat(chatBtn.dataset.chat);
   if (del && confirm('حذف هذه الجهة؟')) { S.contacts = S.contacts.filter(c => c.code !== del.dataset.del); save(); render(); }
-  if (acc) { const r = S.addRequests.find(x => x.code === acc.dataset.accept);
+  if (acc && !isBlocked(acc.dataset.accept)) { const r = S.addRequests.find(x => x.code === acc.dataset.accept);
     if (r) { upsertContact(r.name, r.code); S.handledAdds[r.code] = r.ts;
       S.addRequests = S.addRequests.filter(x => x.code !== r.code); save(); clearAddRequest(r.code);
       sendAddRequest(r.code); render(); } }
@@ -1909,8 +2021,8 @@ document.addEventListener('click', async e => {
       save(); clearAddRequest(r.code); render(); } }
   if (play) { const blob = await voiceGet(play.dataset.play);
     if (blob) { const a = new Audio(URL.createObjectURL(blob)); a.play(); } }
-  if (shareCard) pickRecipient(shareCard.dataset.name, shareCard.dataset.sharecard);
-  if (addCard) { upsertContact(addCard.dataset.name, addCard.dataset.addcard);
+  if (shareCard && !isBlocked(shareCard.dataset.sharecard)) pickRecipient(shareCard.dataset.name, shareCard.dataset.sharecard);
+  if (addCard && !isBlocked(addCard.dataset.addcard)) { upsertContact(addCard.dataset.name, addCard.dataset.addcard);
     sendAddRequest(addCard.dataset.addcard); render(); }
   if (pick && pendingCard) { const { cardName, cardCode } = pendingCard; closePicker();
     sendContactCard(pick.dataset.pick, cardName, cardCode); openChat(pick.dataset.pick); }
@@ -1953,6 +2065,12 @@ function openChat(code) {
 }
 $('#backBtn').onclick = () => { sendTypingStop(ui.chatPeer); ui.chatPeer = null; render(); };
 $('#chatCallBtn').onclick = () => startCall(ui.chatPeer, contactName(ui.chatPeer));
+const chatBlockBtn = $('#chatBlockBtn');
+if (chatBlockBtn) chatBlockBtn.onclick = () =>
+  ui.chatPeer && confirmToggleBlock(ui.chatPeer, contactName(ui.chatPeer));
+const bannerUnblock = $('#blockedUnblockBtn');
+if (bannerUnblock) bannerUnblock.onclick = () =>
+  ui.chatPeer && confirmToggleBlock(ui.chatPeer, contactName(ui.chatPeer));
 document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { ui.tab = b.dataset.tab; ui.chatPeer = null; render(); });
 $('#themeBtn').onclick = () => { S.theme = S.theme === 'dark' ? 'light' : 'dark'; save(); applyTheme(); renderContacts(); };
 $('#addBtn').onclick = () => {
@@ -1960,6 +2078,7 @@ $('#addBtn').onclick = () => {
   const code = prompt('رمز الدعوة الخاص به (مثال: ABCD-EFGH-23)'); if (!code) return;
   const c = P.normalizeCode(code);
   if (c.length < 8) { alert('الرمز غير صحيح'); return; }
+  if (isBlocked(c)) { alert('🚫 هذا الرمز محظور عندك — ألغِ الحظر من الجهات أولًا'); return; }
   upsertContact(name.trim(), c); sendAddRequest(c); render();
 };
 $('#mediaInput').addEventListener('change', e => {
@@ -1967,7 +2086,7 @@ $('#mediaInput').addEventListener('change', e => {
 $('#docInput').addEventListener('change', e => {
   attachFile(e.target.files[0], true); e.target.value = ''; });
 $('#sendBtn').onclick = () => {
-  const v = $('#chatInput').value.trim(); if (!v || !ui.chatPeer) return;
+  const v = $('#chatInput').value.trim(); if (!v || !ui.chatPeer || isBlocked(ui.chatPeer)) return;
   $('#chatInput').value = ''; delete S.drafts[ui.chatPeer]; save();
   sendTypingStop(ui.chatPeer); sendText(ui.chatPeer, v);
 };
@@ -2001,6 +2120,7 @@ $('#chatInput').addEventListener('input', e => {
 // تسجيل صوتي: سفاري يدعم audio/mp4 (AAC) فيتوافق مع أندرويد .m4a
 let recorder = null, recChunks = [], recStart = 0;
 $('#recBtn').onclick = async () => {
+  if (ui.chatPeer && isBlocked(ui.chatPeer)) return;
   if (recorder && recorder.state === 'recording') { recorder.stop(); return; }
   try {
     const stream = await getMic();

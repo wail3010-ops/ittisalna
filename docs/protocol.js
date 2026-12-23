@@ -692,3 +692,67 @@ export async function decryptBytes(myCode, data) {
     return new Uint8Array(plain);
   } catch (_) { return null; }
 }
+
+// الحظر (مطابق أندرويد v1.22): قائمة محلية فقط في localStorage، لا تُرسل
+// لأحد ولا يعرفها المحظور. مكالماته تُرفض تلقائيًا بصمت (بلا رنين ولا
+// إشعار ولا سجل)، ورسائله/وسائطه/طلبات إضافته تُتجاهل بلا إشعار ولا
+// تأكيد استلام/قراءة، ويُخفى حضوره و«يكتب الآن» عنه، وتُعطَّل مكالمته
+// ومراسلته حتى إلغاء الحظر. الحظر على رمز الدعوة: إن غيّر المحظور رمزه
+// (حذف التطبيق/بياناته) عاد كشخص جديد لا يعرفه الحظر — يُنبَّه المستخدم
+// لذلك في حوار التأكيد. ولا يمكن إخفاء حضوري أنا عنه انتقائيًا: الحضور
+// موضوع واحد مشفر برمزي يقرأه كل من يعرف الرمز، فإخفاؤه عنه وحده
+// يتطلب رمزًا جديدًا لي أنا.
+export const BLOCKED_BADGE = '🚫 محظور';
+/** قائمة محظورين نظيفة: [{code,name,ts}] بلا تكرار ولا رمزي أنا ولا رموز قصيرة. */
+export function normalizeBlockedList(list, myCode = '') {
+  const mine = normalizeCode(myCode), seen = new Set(), out = [];
+  for (const e of Array.isArray(list) ? list : []) {
+    const code = normalizeCode(typeof e === 'string' ? e : e && e.code);
+    if (code.length < 8 || code.length > 16 || code === mine || seen.has(code))
+      continue;
+    seen.add(code);
+    out.push({ code,
+      name: String((e && e.name) || '').trim().slice(0, 60),
+      ts: Number(e && e.ts) || 0 });
+  }
+  return out;
+}
+export function blockedEntry(list, code) {
+  const c = normalizeCode(code);
+  return normalizeBlockedList(list).find(e => e.code === c) || null;
+}
+export const isBlockedCode = (list, code) => !!blockedEntry(list, code);
+/** قرار الوارد من شخص: المحظور يُتجاهل/يُرفض بصمت، وغيره يمر كالمعتاد. */
+export const incomingBlockedAction = (list, from) =>
+  isBlockedCode(list, from) ? 'ignore' : 'allow';
+/** هل أستطيع مكالمة/مراسلة هذا الرمز؟ لا إن كان محظورًا أو رمزي أنا. */
+export function canContactCode(list, code, myCode = '') {
+  const c = normalizeCode(code);
+  return c.length >= 8 && c !== normalizeCode(myCode) && !isBlockedCode(list, c);
+}
+export function withBlocked(list, entry, myCode = '') {
+  const clean = normalizeBlockedList(list, myCode);
+  const code = normalizeCode(entry && entry.code);
+  if (code.length < 8 || code === normalizeCode(myCode)) return clean;
+  const old = clean.find(e => e.code === code);
+  if (old) { if (entry.name) old.name = String(entry.name).trim().slice(0, 60); return clean; }
+  return [...clean, { code,
+    name: String(entry.name || '').trim().slice(0, 60),
+    ts: Number(entry.ts) || 0 }];
+}
+export function withoutBlocked(list, code, myCode = '') {
+  const c = normalizeCode(code);
+  return normalizeBlockedList(list, myCode).filter(e => e.code !== c);
+}
+/** نص تأكيد الحظر، مع تنبيه أن رمزًا جديدًا يتجاوز الحظر. */
+export function blockConfirmText(name) {
+  return 'حظر «' + (name || 'هذا الشخص') + '»؟\n'
+    + 'لن ترنّ مكالماته ولن تصلك رسائله أو طلبات إضافته، ولن ترى حضوره، '
+    + 'ولن تستطيع مكالمته أو مراسلته حتى تلغي الحظر. لا يعلم هو بالحظر.\n'
+    + 'تنبيه: الحظر على رمز دعوته الحالي؛ إن غيّر رمزه عاد كشخص جديد '
+    + 'لا يشمله الحظر.';
+}
+export function unblockConfirmText(name) {
+  return 'إلغاء حظر «' + (name || 'هذا الشخص') + '»؟\n'
+    + 'ستعود مكالماته ورسائله وحضوره كما كانت.';
+}
