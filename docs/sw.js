@@ -5,8 +5,8 @@
 // endpoint خدمة الدفع، فيصل حدث push هنا حتى و«اتصالنا» مغلق، ونعرض
 // إشعارًا عامًا باسم «اتصالنا» (لا اسم مرسل ولا محتوى). إن حجب CORS
 // الإرسال المباشر من متصفح المُرسِل يبقى ntfy احتياطيًا من الصفحة.
-const CACHE = 'ittisalna-v18';
-const FILES = ['./','index.html','app.js','protocol.js','mqtt.js','qrcode.js','jsqr.js','manifest.webmanifest','icon-192.png','icon-512.png','apple-touch-icon.png'];
+const CACHE = 'ittisalna-v21';
+const FILES = ['./','index.html','app.js','protocol.js','games.js','quiz-bank.json','mqtt.js','qrcode.js','jsqr.js','manifest.webmanifest','icon-192.png','icon-512.png','apple-touch-icon.png'];
 self.addEventListener('install', e => e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting())));
 self.addEventListener('activate', e => e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())));
 self.addEventListener('fetch', e => {
@@ -21,7 +21,7 @@ self.addEventListener('push', e => {
   let data = {};
   try { data = e.data ? e.data.json() : {}; }
   catch (_) { try { data = { body: e.data.text() }; } catch (_) {} }
-  const kind = ['call','message','add','test'].includes(data.kind) ? data.kind : 'message';
+  const kind = ['call','message','add','test','game'].includes(data.kind) ? data.kind : 'message';
   const body = typeof data.body === 'string' && data.body
     ? data.body : '💬 رسالة جديدة في اتصالنا';
   e.waitUntil(self.registration.showNotification('اتصالنا', {

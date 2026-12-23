@@ -11,6 +11,11 @@
 //  - الرسالة JSON: {type, from, fromName, callId, ts, ...}
 //    الأنواع: offer{sdp} answer{sdp} ice{mid,mline,candidate}
 //             reject{reason:busy|declined} bye bye_ack add_request
+//  - موضوع رفض محفوظ لكل مكالمة (v1.29): familycall/v1/<SHA-256
+//    لرمز المتصل>/call/<callId>/reject، حمولته مشفرة لرمز المتصل
+//    {type:'reject',callId,from,fromName,reason,ts}، والمتصل مشترك بنمط
+//    familycall/v1/<SHA-256 لرمزه>/call/+/reject فيصله الرفض ولو
+//    أعاد الاتصال بعد لحظة الرفض، ثم يمسح النسخة المحفوظة.
 //             ringing (تأكيد أن العرض وصل ويرنّ عند المستقبِل؛
 //             أندرويد القديم لا يعرفه فيتجاهله بلا أي أثر)
 //             video_offer{sdp} video_answer{sdp} video_off
@@ -142,6 +147,63 @@ export async function byeTopicFor(recipientCode, senderCode) {
 }
 export async function byeTopicPattern(myCode) {
   return 'familycall/v1/' + (await sha256Hex(normalizeCode(myCode))) + '/+/bye';
+}
+// رفض محفوظ لكل مكالمة (نفس بروتوكول أندرويد v1.29): الرفض اليدوي
+// reason:'declined' («🚫 تم الرفض» عند المتصل)، والمشغول/المحظور/
+// «جهاتي فقط» reason:'busy'. يُنشر retained على موضوع خاص بالمكالمة
+// عند المتصل إضافةً لبريد reject وموضوع bye القديمين (توافق خلفي)،
+// فلا يضيع إن انقطع اتصال المتصل لحظة الرفض ثم عاد. callId مقيد
+// بمحارف آمنة للموضوع (UUID أندرويد ورقم الويب base36 كلاهما داخلها)
+// حتى لا يكسر رمزٌ غريب بنية الموضوع أو يحقن مستويات إضافية.
+export const REJECT_MAX_AGE_MS = 60000; // رفض أقدم من دقيقة يُتجاهل
+export const REJECT_SKEW_MS = 120000; // تسامح ساعة مُرسِل متقدمة (كأندرويد)
+export const isValidCallId = id => /^[A-Za-z0-9_-]{1,64}$/.test(String(id || ''));
+export async function rejectTopicFor(callerCode, callId) {
+  if (!isValidCallId(callId)) return null;
+  return 'familycall/v1/' + (await sha256Hex(normalizeCode(callerCode)))
+    + '/call/' + callId + '/reject';
+}
+export async function rejectTopicPattern(myCode) {
+  return 'familycall/v1/' + (await sha256Hex(normalizeCode(myCode))) + '/call/+/reject';
+}
+export function parseRejectTopic(topic) {
+  const m = /^familycall\/v1\/([0-9a-f]{64})\/call\/([A-Za-z0-9_-]{1,64})\/reject$/
+    .exec(String(topic || ''));
+  return m ? { callerHash:m[1], callId:m[2] } : null;
+}
+/** حمولة الرفض كما في أندرويد v1.29؛ كل نسخ/تكرار الرفض نفسه بنفس ts. */
+export function rejectMessage({ callId, from, fromName, reason, ts }) {
+  return { type:'reject', callId:String(callId || ''),
+    from:normalizeCode(from), fromName:fromName || '',
+    reason:reason === 'busy' ? 'busy' : 'declined', ts:ts || 0 };
+}
+/** موضوع العرض المحفوظ لكل مكالمة عند المستقبِل (بلا /reject)؛
+ * الويب لا ينشره/يشترك فيه، لكنه يمسحه عند الرفض حتى لا يُعاد عرض
+ * أندرويد محفوظ بعد رفضه. */
+export async function callTopicFor(recipientCode, callId) {
+  if (!isValidCallId(callId)) return null;
+  return 'familycall/v1/' + (await sha256Hex(normalizeCode(recipientCode)))
+    + '/call/' + callId;
+}
+/**
+ * قرار استلام رفض عند المتصل (مرآة RejectProtocol.decide في أندرويد،
+ * لكل النسخ: بريد/bye/الموضوع المحفوظ): 'apply' فقط إن كان حديثًا
+ * (عمره بين ‎-120 و60 ثانية) ولمكالمتنا الجارية نفسها ولم ينتهِ
+ * بعد؛ 'drop-waiting' إن كان لمكالمة الانتظار؛ وغيره يُتجاهل —
+ * لكن يُؤكَّد (bye_ack) وتُمْسح نسخه المحفوظة في كل حال حتى يتوقف
+ * الرافض عن التكرار ولا يُعاد عند كل إعادة اتصال.
+ */
+export function rejectReceiptDecision(msg, { topicCallId = '', callId = '',
+    waitingCallId = '', active = false, ended = false, now = Date.now() } = {}) {
+  if (!msg || msg.type !== 'reject' || !msg.callId) return 'invalid';
+  if (topicCallId && topicCallId !== msg.callId) return 'wrong-call';
+  const ts = Number(msg.ts) || 0, age = now - ts;
+  if (!ts || age < -REJECT_SKEW_MS || age > REJECT_MAX_AGE_MS) return 'stale';
+  if (ended) return 'ended';
+  if (waitingCallId && msg.callId === waitingCallId) return 'drop-waiting';
+  if (msg.callId !== callId) return 'wrong-call';
+  if (!active) return 'inactive';
+  return 'apply';
 }
 export async function chatTopicFor(recipientCode, senderCode, key) {
   return 'familycall/v1/' + (await sha256Hex(normalizeCode(recipientCode)))
@@ -409,6 +471,8 @@ const NTFY_KINDS = {
              priority:'4', tags:'speech_balloon' }, // 4 = عالٍ
   add:     { body:'👤 طلب إضافة جديد في اتصالنا',
              priority:'4', tags:'bust_in_silhouette' },
+  game:    { body:'🎮 دعوة لعبة في اتصالنا — افتح التطبيق للعب',
+             priority:'4', tags:'video_game' },
   test:    { body:'🔔 إشعار تجريبي من اتصالنا — الإشعارات تعمل',
              priority:'4', tags:'bell' },
 };
@@ -500,6 +564,7 @@ const WEB_PUSH_KINDS = {
   call:    { body:'📞 مكالمة واردة في اتصالنا — افتح التطبيق للرد', ttl:45 },
   message: { body:'💬 رسالة جديدة في اتصالنا', ttl:3600 },
   add:     { body:'👤 طلب إضافة جديد في اتصالنا', ttl:3600 },
+  game:    { body:'🎮 دعوة لعبة في اتصالنا — افتح التطبيق للعب', ttl:3600 },
   test:    { body:'🔔 إشعار ويب تجريبي من اتصالنا — الإشعارات تعمل', ttl:60 },
 };
 /** حمولة إشعار عامة تمامًا (لا اسم مرسل ولا محتوى) يقرأها Service Worker. */
@@ -1086,7 +1151,7 @@ export function isContactCode(contacts, code) {
   return c.length >= 8 && (Array.isArray(contacts) ? contacts : [])
     .some(x => normalizeCode(x && x.code) === c);
 }
-const CONTACTS_ONLY_REQUEST_TYPES = ['offer', 'chat', 'chat_chunk', 'contact', 'media', 'group_msg', 'group_offer'];
+const CONTACTS_ONLY_REQUEST_TYPES = ['offer', 'chat', 'chat_chunk', 'contact', 'media', 'group_msg', 'group_offer', 'game'];
 const CONTACTS_ONLY_IGNORE_TYPES = ['typing', 'media_req'];
 /**
  * قرار وارد في وضع «جهاتي فقط»: 'allow' يمر كالمعتاد (مطفأ/جهة/أنا/
@@ -1113,6 +1178,7 @@ export function contactsOnlyVia(msg) {
     return 'voice';
   if (msg.type === 'chat') return 'message';
   if (msg.type === 'group_msg' || msg.type === 'group_offer') return 'group';
+  if (msg.type === 'game') return 'game';
   return 'add';
 }
 export const ADD_REQUEST_VIA_LABELS = {
@@ -1123,6 +1189,7 @@ export const ADD_REQUEST_VIA_LABELS = {
   media:'حاول إرسال صورة/فيديو/مستند إليك',
   card:'حاول إرسال بطاقة جهة إليك',
   group:'دعاك إلى مجموعة أو حاول مراسلتك فيها',
+  game:'دعاك إلى لعبة',
 };
 /** قائمة طلبات إضافة معلّقة نظيفة [{name,code,ts,via}] بلا تكرار. */
 export function normalizeAddRequests(list, myCode = '') {
@@ -1522,3 +1589,95 @@ export const GROUP_LIMITS_TEXT =
   'مجموعة حتى 20 عضوًا: كل رسالة تُرسل نسخة مشفرة لكل عضو، فالصوت '
   + 'والصور والمستندات تستهلك بيانات بعدد الأعضاء. الأعضاء المحظورون '
   + 'عندك مخفيون ولا تصلك رسائلهم.';
+
+// الألعاب (المخطط الموحد v2 المشترك حرفيًا مع أندرويد — انظر
+// games.js وREADME): رسالة بريد مشفرة
+// {type:'game', v:2, gameId, kind, action, state, move?,
+//  players:[{code,name}], host, groupId, accepted, status,
+//  from, fromName, ts}
+// kind: tictactoe|rps|connect4|memory|quiz|wordguess|dice|colorcards|okey
+// action: invite|accept|decline|move|state|rematch|quit|hand|commit|reveal
+// آخر حالة محفوظة retained على
+// familycall/v1/<sha256(المستقبِل)>/game/<gameId> مشفرة لرمز المستقبِل
+// (لكل مستقبِل نسخته؛ نسخة صاحب اليد وحدها تحمل state.myHand)،
+// واليد الخاصة محفوظة على .../game/<gameId>/hand لصاحبها فقط،
+// والاشتراك بنمطي .../game/+ و.../game/+/hand فتُستأنف اللعبة
+// بعد انقطاع/إغلاق، وتُمْسح النسخ المحفوظة عند quit/رفض جولة.
+// «جهاتي فقط»: دعوة لعبة من غير جهة تتحول لطلب إضافة معلّق صامت
+// (via:'game') ولا تظهر اللعبة؛ والمحظور تُتجاهل دعوته وحركاته بصمت.
+// عضو مجموعة معروفة مقبولة أو مشارك في لعبة قائمة يمرّ ولو لم يكن جهة
+// (قرار التطبيق بسياقه كما في رسائل المجموعات).
+export const GAME_ACTIONS =
+  ['invite','accept','decline','move','state','rematch','quit','hand',
+   'commit','reveal'];
+export const isValidGameId = id => /^[A-Za-z0-9_-]{4,64}$/.test(String(id || ''));
+export async function gameTopicFor(recipientCode, gameId) {
+  if (!isValidGameId(gameId)) return null;
+  return 'familycall/v1/' + (await sha256Hex(normalizeCode(recipientCode)))
+    + '/game/' + gameId;
+}
+export async function gameTopicPattern(myCode) {
+  return 'familycall/v1/' + (await sha256Hex(normalizeCode(myCode))) + '/game/+';
+}
+export async function gameHandTopicFor(recipientCode, gameId) {
+  if (!isValidGameId(gameId)) return null;
+  return 'familycall/v1/' + (await sha256Hex(normalizeCode(recipientCode)))
+    + '/game/' + gameId + '/hand';
+}
+export async function gameHandTopicPattern(myCode) {
+  return 'familycall/v1/' + (await sha256Hex(normalizeCode(myCode)))
+    + '/game/+/hand';
+}
+export function parseGameHandTopic(topic) {
+  const m = /^familycall\/v1\/[0-9a-f]{64}\/game\/([A-Za-z0-9_-]{4,64})\/hand$/
+    .exec(String(topic || ''));
+  return m ? { gameId: m[1] } : null;
+}
+export function parseGameTopic(topic) {
+  const m = /^familycall\/v1\/[0-9a-f]{64}\/game\/([A-Za-z0-9_-]{4,64})$/
+    .exec(String(topic || ''));
+  return m ? { gameId: m[1] } : null;
+}
+export function normalizeGamePlayers(players) {
+  const seen = new Set(), out = [];
+  for (const p of Array.isArray(players) ? players : []) {
+    const code = normalizeCode(p && p.code);
+    if (code.length < 8 || code.length > 16 || seen.has(code)) continue;
+    seen.add(code);
+    out.push({ code, name: String((p && p.name) || '').trim().slice(0, 60)
+      || 'لاعب' });
+  }
+  return out.slice(0, 8);
+}
+export function gameMessage({ gameId, kind, action, state, move, players,
+    host, groupId, accepted, status, from, fromName, ts }) {
+  const m = { type:'game', v:2, gameId:String(gameId || ''),
+    kind:String(kind || ''),
+    action:String(action || ''), state: state || null,
+    players: normalizeGamePlayers(players),
+    host: normalizeCode(host), groupId: groupId ? String(groupId) : '',
+    accepted: Array.isArray(accepted)
+      ? accepted.map(normalizeCode).filter(Boolean) : [],
+    status: status ? String(status) : '',
+    from: normalizeCode(from), fromName: fromName || '',
+    callId:'', ts: ts || 0 };
+  if (move != null) m.move = move;
+  return m;
+}
+export function isGameMessage(msg) {
+  return !!msg && msg.type === 'game' && isValidGameId(msg.gameId)
+    && typeof msg.kind === 'string' && msg.kind.length > 0
+    && GAME_ACTIONS.includes(msg.action)
+    && normalizeGamePlayers(msg.players).length >= 2;
+}
+/** التزام حجرة ورقة مقص: sha256(choice+salt) سداسي عشري. */
+export async function rpsCommitHash(choice, salt) {
+  return sha256Hex(String(choice) + String(salt));
+}
+export const GAME_LIMITS_TEXT =
+  'الألعاب بين جهاتك ومجموعاتك فقط، وحالتها محفوظة مشفرة عند الوسيط '
+  + 'حتى تُستأنف بعد الانقطاع وتُمْسح عند إنهائها. ألعاب المضيف الحاكم '
+  + '(مسابقات/تخمين الكلمة/بطاقات الألوان/أوكي/دومينو/سودوكو/كلمات متقاطعة/رسم وتخمين/برا السالفة) تتوقف إن أغلق '
+  + 'المضيف التطبيق حتى يعود. يدك الخاصة لا يراها إلا أنت والمضيف '
+  + 'الذي وزّعها، وكلمة التخمين لا تُرسل أبدًا، وإجابات المسابقات '
+  + 'ورميات النرد ملتزم بها بمشفّر قبل كشفها فلا تتغير بعد رؤية غيرها.';

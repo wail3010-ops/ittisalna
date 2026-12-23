@@ -3,6 +3,7 @@
 // وفيديو اختياري قليل البيانات (~250kbps) بإعادة تفاوض video_offer/answer،
 // دردشة نصية/صوتية محفوظة retained، حضور/يكتب، وضع داكن.
 import * as P from './protocol.js';
+import * as G from './games.js';
 import { MqttWsClient } from './mqtt.js';
 import qrcode from './qrcode.js'; // مولّد QR محلي (MIT) — بلا أي CDN خارجي
 import jsQR from './jsqr.js'; // قارئ QR محلي (Apache-2.0) لمسح سفاري/آيفون
@@ -21,7 +22,8 @@ let S = JSON.parse(localStorage.getItem(LS) || 'null') || {
   directoryEnabled:false, directoryNotifyNew:true, directoryMembers:[],
   directoryDismissed:[], directoryKnown:{ codes:[], initialDone:false },
   directoryAlerts:[], directoryPendingClear:false, contactsOnly:false,
-  groups:[], groupChats:{}, groupInvites:[], groupHandled:{}, groupOutbox:[]
+  groups:[], groupChats:{}, groupInvites:[], groupHandled:{}, groupOutbox:[],
+  pendingRejects:[], games:{}, gameScores:{}
 };
 const save = () => localStorage.setItem(LS, JSON.stringify(S));
 if (!S.code) { S.code = P.generateCode(); save(); }
@@ -48,9 +50,10 @@ function setBlocked(code, name, block) {
     const r = presence[code]; if (r) { r.typingKind = ''; r.typingUntil = 0; }
     if (waiting && waiting.peer === code) { // منتظر محظور الآن: ارفضه بصمت
       const w = clearWaiting(null); endedCalls.add(w.callId); earlyIce.delete(w.callId);
-      sendInbox(code, { type:'reject', callId:w.callId, reason:'declined' });
+      sendReject(code, w.callId, 'busy'); // محظور: busy لا declined
     }
     if (call.peer === code && call.state !== 'idle') hangupCall(); // إنهاء أي مكالمة جارية معه
+    dropGamesWith(code); // ألعاب المحظور تختفي وتُمْسح حالتها المحفوظة عندي
     if (typeof gcall !== 'undefined' && gcall.state !== 'idle'
         && gcall.peers.has(code)) dropGroupPeer(code, 'left'); // حظر أثناء مكالمة جماعية: اقطع زوجه فقط
   }
@@ -118,7 +121,20 @@ S.groupInvites = P.normalizeGroupInvites(S.groupInvites, myCode())
   .filter(inv => !S.groups.some(g => g.groupId === inv.groupId));
 if (!S.groupHandled || typeof S.groupHandled !== 'object') S.groupHandled = {};
 if (!Array.isArray(S.groupOutbox)) S.groupOutbox = [];
+// رفض معلّق محفوظ محليًا (v1.29): ينجو من إعادة تحميل الصفحة ويُعاد
+// نشره حتى يؤكده المتصل أو يقدُم عن 60 ثانية فيُحذف وتُمْسح نسخته.
+S.pendingRejects = (Array.isArray(S.pendingRejects) ? S.pendingRejects : [])
+  .filter(r => r && P.normalizeCode(r.to).length >= 8 && P.isValidCallId(r.callId)
+    && Number(r.ts) > 0)
+  .map(r => ({ to:P.normalizeCode(r.to), callId:r.callId,
+    reason:r.reason === 'busy' ? 'busy' : 'declined', ts:Number(r.ts) }));
 if (!S.handledAdds || typeof S.handledAdds !== 'object') S.handledAdds = {};
+// الألعاب: ألعاب نشطة/دعوات محليًا + نقاط متراكمة لكل لعبة
+if (!S.games || typeof S.games !== 'object' || Array.isArray(S.games)) S.games = {};
+for (const [id, g] of Object.entries(S.games))
+  if (!g || !G.isGameKind(g.kind) || !Array.isArray(g.players)
+      || g.status === 'quit') delete S.games[id];
+if (!S.gameScores || typeof S.gameScores !== 'object') S.gameScores = {};
 const isContact = code => P.isContactCode(S.contacts, code);
 const contactName = code => (S.contacts.find(c => c.code === P.normalizeCode(code)) || {}).name || 'متصل جديد';
 function upsertContact(name, code) {
@@ -205,6 +221,73 @@ function sendEncrypted(toCode, msg, topic, retained=false) {
 }
 const sendInbox = (to, msg) => P.topicFor(to).then(t => sendEncrypted(to, msg, t, false));
 async function clearRetained(topic) { if (mqtt && connected) mqtt.publish(topic, new Uint8Array(0), true); }
+// طابور رفض معلّق محفوظ في localStorage (كأندرويد v1.29): يُكتب
+// قبل النشر، ويُعاد نشره كل 5 ثوانٍ وعند عودة الاتصال حتى يصل
+// bye_ack من المتصل أو يقدُم عن 60 ثانية فيُحذف وتُمْسح نسخته
+// المحفوظة — فانقطاع لحظي/نصف مفتوح عند أي طرف لا يضيّع «تم الرفض».
+let rejectRepeatTimer = null;
+function queuePendingReject(to, cid, reason, ts) {
+  if (!to || !cid) return;
+  S.pendingRejects = (S.pendingRejects || []).filter(r => r.callId !== cid);
+  S.pendingRejects.push({ to:P.normalizeCode(to), callId:cid,
+    reason:reason === 'busy' ? 'busy' : 'declined', ts });
+  save(); scheduleRejectRepeats();
+}
+function removePendingReject(cid) {
+  const before = (S.pendingRejects || []).length;
+  S.pendingRejects = (S.pendingRejects || []).filter(r => r.callId !== cid);
+  if (S.pendingRejects.length !== before) save();
+}
+function scheduleRejectRepeats() {
+  if (rejectRepeatTimer || !(S.pendingRejects || []).length) return;
+  rejectRepeatTimer = setTimeout(() => {
+    rejectRepeatTimer = null; flushPendingRejects();
+  }, 5000);
+}
+function flushPendingRejects() {
+  const now = Date.now();
+  for (const r of [...(S.pendingRejects || [])]) {
+    if (now - r.ts > P.REJECT_MAX_AGE_MS) { // قديم: احذفه وامسح نسخته
+      removePendingReject(r.callId);
+      P.rejectTopicFor(r.to, r.callId).then(t => { if (t) clearRetained(t); });
+    } else publishRejectCopies(r.to, r.callId, r.reason, r.ts);
+  }
+  scheduleRejectRepeats();
+}
+/** مسح العرض المحفوظ لهذه المكالمة عند مستقبِله حتى لا يُعاد/يرنّ. */
+function clearRetainedOffer(recipientCode, cid) {
+  P.callTopicFor(recipientCode, cid).then(t => { if (t) clearRetained(t); });
+}
+/** نشر الرفض retained على موضوع المكالمة عند المتصل (أندرويد v1.29).
+ * خارج طابور الإرسال عمدًا: لا ينتظر تشفير دردشة/وسائط سابقة، ولا
+ * ترتيب يلزمه (العرض وصلنا أصلًا). */
+function publishRetainedReject(to, cid, reason, ts) {
+  return (async () => {
+    const topic = await P.rejectTopicFor(to, cid);
+    if (!topic) return false;
+    const payload = await P.encryptMessage(to, P.rejectMessage({
+      callId:cid, from:myCode(), fromName:S.name || 'مستخدم آيفون',
+      reason, ts:ts || Date.now() }));
+    return !!(mqtt && mqtt.publish(topic, payload, true));
+  })().catch(() => false);
+}
+/** نسخ الرفض الثلاث بنفس ts الأصلي: بريد + bye محفوظ (قديم) +
+ * call/<callId>/reject محفوظ (v1.29) يصل المتصل ولو أعاد الاتصال. */
+function publishRejectCopies(to, cid, reason, ts) {
+  const m = { type:'reject', callId:cid, reason, ts };
+  sendInbox(to, { ...m });
+  P.byeTopicFor(to, myCode()).then(t => sendEncrypted(to, { ...m }, t, true));
+  publishRetainedReject(to, cid, reason, ts);
+}
+/** الرفض الوحيد لكل الحالات: يدوي declined، ومشغول/محظور/«جهاتي
+ * فقط» busy. يُحفظ في الطابور أولًا ثم يُنشر ويُكرر حتى التأكيد. */
+function sendReject(to, cid, reason, ts = Date.now()) {
+  if (!to || !cid) return;
+  queuePendingReject(to, cid, reason, ts);
+  publishRejectCopies(to, cid, reason, ts);
+  clearRetainedOffer(myCode(), cid); // عرض موجّه لي: عولج، لا يُعاد
+}
+scheduleRejectRepeats(); // رفض معلّق من جلسة سابقة
 async function subscribePresence(code) {
   if (isBlocked(code)) return; // حضور المحظور مخفي: لا نشترك فيه أصلًا
   if (mqtt && connected) mqtt.subscribe([await P.presenceTopicFor(code)]);
@@ -441,13 +524,11 @@ function setContactsOnly(on) {
     if (waiting && !isContact(waiting.peer)) {
       const w = clearWaiting(null);
       queuePendingAddRequest(w.peer, w.peerName, Date.now(), 'call', false);
-      const m = { type:'reject', callId:w.callId, reason:'declined' };
-      sendInbox(w.peer, { ...m });
-      P.byeTopicFor(w.peer, myCode()).then(t => sendEncrypted(w.peer, { ...m }, t, true));
+      sendReject(w.peer, w.callId, 'busy'); // «جهاتي فقط»: busy
     }
     if (call.state === 'ringing' && !isContact(call.peer)) {
       queuePendingAddRequest(call.peer, call.peerName, Date.now(), 'call', false);
-      sendHangupRepeated(call.peer, call.callId, 'reject', 'declined');
+      sendHangupRepeated(call.peer, call.callId, 'reject', 'busy');
       endCallLocal('', null, false); // بلا سجل: لم ترنّ فعليًا بعد التفعيل
     }
   }
@@ -507,8 +588,11 @@ function addDirectorySuggestion(name, code) {
 async function connectMqtt() {
   if (mqtt && (connected)) return;
   const topics = [await P.topicFor(myCode()), await P.addTopicPattern(myCode()),
-    await P.byeTopicPattern(myCode()), await P.chatTopicPattern(myCode()),
-    await P.readTopicPattern(myCode()), await P.mediaTopicPattern(myCode())];
+    await P.byeTopicPattern(myCode()), await P.rejectTopicPattern(myCode()),
+    await P.chatTopicPattern(myCode()),
+    await P.readTopicPattern(myCode()), await P.mediaTopicPattern(myCode()),
+    await P.gameTopicPattern(myCode()),
+    await P.gameHandTopicPattern(myCode())];
   for (const c of S.contacts) if (!isBlocked(c.code)) topics.push(await P.presenceTopicFor(c.code));
   await refreshFamilyTopicMap();
   for (const g of S.familyGroups) topics.push(await P.familyMemberTopicPattern(g.code));
@@ -520,7 +604,8 @@ async function connectMqtt() {
       for (const code of S.outgoingAdds.splice(0)) sendAddRequest(code);
       save();
       if (hangup.callId) sendHangupOnce();
-      flushOutbox(); publishPresence();
+      flushPendingRejects();
+      flushOutbox(); flushGameClears(); publishPresence();
       clearPendingFamilyLeaves(); publishAllFamilyMembers();
       clearPendingDirectoryClear(); subscribeDirectory();
     },
@@ -555,6 +640,28 @@ async function handleMqttMessage(topic, payload, retained) {
   if (P.parseFamilyMemberTopic(topic)) { // بطاقة عضو أو مسحها عند مغادرته
     await handleFamilyMember(topic, payload); return;
   }
+  const rejectPart = P.parseRejectTopic(topic);
+  if (rejectPart) { // رفض محفوظ لمكالمة أنا بدأتها (v1.29)
+    if (!payload.length) return; // صدى مسحنا للنسخة المحفوظة
+    const rmsg = await P.decryptMessage(myCode(), payload);
+    if (!rmsg) { clearRetained(topic); return; }
+    handleRetainedReject(rmsg, topic, rejectPart);
+    return;
+  }
+  const gameHandPart = P.parseGameHandTopic(topic);
+  if (gameHandPart) { // يدي الخاصة المحفوظة لي وحدي
+    if (!payload.length) return;
+    const hmsg = await P.decryptMessage(myCode(), payload);
+    if (hmsg && hmsg.type === 'game') await handleGameMsg(hmsg, true);
+    return;
+  }
+  const gamePart = P.parseGameTopic(topic);
+  if (gamePart) { // آخر حالة لعبة محفوظة لي (استئناف بعد انقطاع)
+    if (!payload.length) return; // صدى مسح عند quit
+    const gmsg = await P.decryptMessage(myCode(), payload);
+    if (gmsg && gmsg.type === 'game') await handleGameMsg(gmsg, true);
+    return;
+  }
   if (!payload.length) return;
   const mediaPart = P.parseMediaTopic(topic);
   if (mediaPart) { // جزء وسائط خام مشفر بمفتاح رمزي
@@ -579,6 +686,7 @@ async function handleMqttMessage(topic, payload, retained) {
   if (msg.type === 'group_ack') { handleGroupAck(msg, from); return; }
   if (P.GROUP_CALL_SIGNAL_TYPES.includes(msg.type)) {
     await handleGroupCallSignal(msg, from, fromName); return; }
+  if (msg.type === 'game') { await handleGameMsg(msg, false); return; }
   if ((msg.type === 'chat_chunk' || msg.type === 'media_req') && msg.groupId) {
     if (!isBlocked(from)) handleChat(msg, from, fromName);
     return; }
@@ -589,9 +697,7 @@ async function handleMqttMessage(topic, payload, retained) {
     // وسائط/طلب إضافة تُتجاهل بلا إشعار ولا تأكيد استلام/قراءة.
     if (msg.type === 'offer' && msg.callId && !endedCalls.has(msg.callId)) {
       endedCalls.add(msg.callId); earlyIce.delete(msg.callId);
-      const m = { type:'reject', callId:msg.callId, reason:'declined' };
-      sendInbox(from, { ...m });
-      P.byeTopicFor(from, myCode()).then(t => sendEncrypted(from, { ...m }, t, true));
+      sendReject(from, msg.callId, 'busy'); // محظور/«جهاتي فقط»: busy لا declined
     } else if (msg.type === 'add_request') {
       S.handledAdds[from] = Math.max(S.handledAdds[from] || 0, msg.ts || Date.now());
       save(); clearAddRequest(from);
@@ -630,7 +736,7 @@ async function handleMqttMessage(topic, payload, retained) {
   else if (msg.type === 'video_off') onVideoOff(msg, from);
   else if (msg.type === 'ice') onIce(msg, from);
   else if (msg.type === 'reject' || msg.type === 'bye') onByeReject(msg, from, fromName);
-  else if (msg.type === 'bye_ack') onByeAck(msg);
+  else if (msg.type === 'bye_ack') onByeAck(msg, from);
 }
 
 // محاولة محجوبة بـ«جهاتي فقط»: طلب معلّق صامت + رفض تلقائي للمكالمة
@@ -643,15 +749,13 @@ async function handleContactsOnlyBlocked(msg, from, fromName, action) {
   if (msg.type === 'offer' && msg.callId) {
     if (waiting && waiting.callId === msg.callId) clearWaiting(null);
     if (call.callId === msg.callId && call.state === 'ringing') {
-      sendHangupRepeated(from, msg.callId, 'reject', 'declined');
+      sendHangupRepeated(from, msg.callId, 'reject', 'busy');
       endCallLocal('', null, false);
       return;
     }
     if (!endedCalls.has(msg.callId)) {
       endedCalls.add(msg.callId); earlyIce.delete(msg.callId);
-      const m = { type:'reject', callId:msg.callId, reason:'declined' };
-      sendInbox(from, { ...m });
-      P.byeTopicFor(from, myCode()).then(t => sendEncrypted(from, { ...m }, t, true));
+      sendReject(from, msg.callId, 'busy'); // محظور/«جهاتي فقط»: busy لا declined
     }
   } else if (msg.type === 'media' && P.isMediaMessage(msg)) {
     gatedMediaIds.add(msg.mediaId);
@@ -1747,7 +1851,7 @@ const call = { state:'idle', pc:null, stream:null, peer:'', peerName:'', callId:
   videoPrompt:false, videoNegotiating:false, videoOfferSent:false, remoteVideoStream:null,
   videoWanted:false, videoTimer:null };
 const endedCalls = new Set();
-const hangup = { callId:'', to:'', type:'bye', reason:null, timer:null, attempts:0 };
+const hangup = { callId:'', to:'', type:'bye', reason:null, timer:null, attempts:0, rejectTs:0 };
 let ringtone = null;
 // مكالمة انتظار واحدة: عرض وارد أثناء مكالمة حالية، بلا رفض «مشغول»
 // حتى يرفضها المستخدم أو ينهي الحالية ويرد، أو يلغي المتصل/تنتهي المهلة.
@@ -2132,7 +2236,7 @@ function onRinging(msg, from) {
 function onOffer(msg, from, fromName) {
   const cid = msg.callId;
   if (gcall.state !== 'idle') { // مشغول بمكالمة جماعية
-    sendInbox(from, { type:'reject', callId:cid, reason:'busy' });
+    sendReject(from, cid, 'busy');
     endedCalls.add(cid); earlyIce.delete(cid);
     addHistory(fromName, from, 'missed'); render(); return;
   }
@@ -2143,7 +2247,7 @@ function onOffer(msg, from, fromName) {
   upsertContact(fromName, from);
   const action = P.callWaitingAction(call.state, !!waiting, from === call.peer);
   if (action === 'busy') {
-    sendInbox(from, { type:'reject', callId:cid, reason:'busy' });
+    sendReject(from, cid, 'busy');
     endedCalls.add(cid); earlyIce.delete(cid);
     addHistory(fromName, from, 'missed'); render(); return;
   }
@@ -2180,11 +2284,9 @@ function expireWaiting(cid) {
 function rejectWaiting() {
   const w = clearWaiting('rejected');
   if (!w) return;
-  // reject عادية (declined) في البريد + محفوظة على موضوع bye كالرفض العادي،
-  // دون احتلال قناة الإنهاء المتكرر الخاصة بالمكالمة الحالية.
-  const m = { type:'reject', callId:w.callId, reason:'declined' };
-  sendInbox(w.peer, { ...m });
-  P.byeTopicFor(w.peer, myCode()).then(t => sendEncrypted(w.peer, { ...m }, t, true));
+  // رفض يدوي declined بالقنوات الثلاث (بريد + bye + call/<id>/reject
+  // المحفوظ)، دون احتلال قناة الإنهاء المتكرر الخاصة بالمكالمة الحالية.
+  sendReject(w.peer, w.callId, 'declined');
   render();
 }
 async function answerWaiting() { // إنهاء الحالية والرد على المنتظرة
@@ -2281,7 +2383,33 @@ function adoptEarlyIce() {
 }
 function flushIce() { if (!call.pc) return; for (const c of call.pendingIce) call.pc.addIceCandidate(c).catch(()=>{}); call.pendingIce = []; }
 function sendAck(to, cid) { sendInbox(to, { type:'bye_ack', callId:cid }); }
+// استلام الرفض المحفوظ عند المتصل: يُؤكَّد وتُمْسح نسخه دائمًا
+// (مطبَّقًا كان أم قديمًا/لغير مكالمتنا/بعد إلغائنا أو مهلتنا) حتى لا
+// تُعاد عند كل إعادة اتصال؛ وسباق الإلغاء/المهلة لا يبدّل الحالة
+// ولا يكرر السجل (قرار rejectReceiptDecision كأندرويد).
+function handleRetainedReject(msg, topic, parsed) {
+  // أكّد وامسح كل النسخ المحفوظة أولًا مهما كان القرار، حتى يتوقف
+  // الرافض عن التكرار ولا يُعاد الرفض عند إعادة الاتصال.
+  clearRetained(topic);
+  const from = P.normalizeCode(msg.from);
+  if (from && from !== myCode()) sendAck(from, msg.callId);
+  if (from) P.byeTopicFor(myCode(), from).then(clearRetained);
+  if (from) clearRetainedOffer(from, msg.callId);
+  const decision = P.rejectReceiptDecision(msg, {
+    topicCallId:parsed ? parsed.callId : '', callId:call.callId,
+    waitingCallId:waiting ? waiting.callId : '',
+    active:call.state !== 'idle', ended:endedCalls.has(msg.callId) });
+  if (decision === 'drop-waiting') { clearWaiting('missed'); render(); return; }
+  if (decision !== 'apply') return; // قديم/غير مكالمتنا/انتهت بإلغاء أو مهلة
+  const outcome = P.rejectOutcome(msg.reason);
+  navigator.vibrate?.([200]);
+  endCallLocal(outcome.label, outcome.kind); // يوقف الرنين/المهلة ويسجّل
+}
 function onByeReject(msg, from, fromName) {
+  // وصل الرفض بقناة قديمة (بريد/bye): امسح نسخته المحفوظة أيضًا حتى
+  // لا تُعاد لاحقًا؛ وإن نُشرت بعد مسحنا وصلتنا حيّة فتُتجاهل وتُمْسح.
+  if (msg.type === 'reject' && msg.callId)
+    P.rejectTopicFor(myCode(), msg.callId).then(t => { if (t) clearRetained(t); });
   // «جهاتي فقط»: إنهاء/رفض من غير جهة لا علاقة له بمكالمة جارية أو
   // منتظرة عندي (كمكالمة رفضناها تلقائيًا) — بلا تأكيد ولا سجل ولا
   // حفظ في الجهات. مكالمة أنا بدأتها معه تُعالج كالمعتاد.
@@ -2296,6 +2424,21 @@ function onByeReject(msg, from, fromName) {
   P.byeTopicFor(myCode(), from).then(clearRetained);
   if (isBlocked(from) && !(msg.callId === call.callId && call.state !== 'idle'))
     return; // محظور: لا سجل ولا إشعار، حتى لو ألغى بعد الرفض التلقائي
+  if (msg.type === 'reject') {
+    // نفس قرار النسخة المحفوظة لكل النسخ (كأندرويد): قديم >60ث أو
+    // لمكالمة انتهت بإلغائنا/مهلتنا يُتجاهل بلا سجل «فائتة» مضلّل.
+    clearRetainedOffer(from, msg.callId);
+    const decision = P.rejectReceiptDecision(msg, { callId:call.callId,
+      waitingCallId:waiting ? waiting.callId : '',
+      active:call.state !== 'idle', ended:endedCalls.has(msg.callId) });
+    if (decision === 'drop-waiting') { clearWaiting('missed'); render(); }
+    else if (decision === 'apply') {
+      const outcome = P.rejectOutcome(msg.reason);
+      navigator.vibrate?.([200]);
+      endCallLocal(outcome.label, outcome.kind);
+    }
+    return;
+  }
   if (waiting && msg.callId === waiting.callId) {
     // ألغى المتصل المنتظر (أو انتهت مهلته عنده): يختفي الشريط وتُسجَّل فائتة،
     // والمكالمة الحالية لا تتأثر.
@@ -2303,21 +2446,21 @@ function onByeReject(msg, from, fromName) {
   }
   if (msg.callId === call.callId && call.state !== 'idle') {
     const wasRinging = call.state === 'ringing';
-    if (msg.type === 'reject') {
-      // «تم الرفض» واضحة للمتصل ومميزة عن «مشغول» في الشاشة والسجل
-      const outcome = P.rejectOutcome(msg.reason);
-      navigator.vibrate?.([200]);
-      endCallLocal(outcome.label, outcome.kind);
-    } else {
-      endCallLocal(wasRinging ? 'مكالمة فائتة من ' + call.peerName : 'انتهت المكالمة',
-        wasRinging ? 'missed' : null);
-    }
+    endCallLocal(wasRinging ? 'مكالمة فائتة من ' + call.peerName : 'انتهت المكالمة',
+      wasRinging ? 'missed' : null);
   } else if (msg.callId && !endedCalls.has(msg.callId) && from !== myCode()) {
     endedCalls.add(msg.callId);
     if (Date.now() - (msg.ts || 0) < 180000) { upsertContact(fromName, from); addHistory(fromName, from, 'missed'); render(); }
   }
 }
-function onByeAck(msg) {
+function onByeAck(msg, from) {
+  // المتصل أكّد الرفض: أخرجه من الطابور المعلّق وامسح نسخته المحفوظة
+  // (هو يمسحها أيضًا؛ أيّنا بقي متصلًا يكفي) حتى لا تبقى يتيمة.
+  if (msg.callId) {
+    removePendingReject(msg.callId);
+    if (from) P.rejectTopicFor(from, msg.callId)
+      .then(t => { if (t) clearRetained(t); });
+  }
   if (msg.callId === hangup.callId) {
     const to = hangup.to; cancelHangup();
     P.byeTopicFor(to, myCode()).then(clearRetained);
@@ -2325,13 +2468,24 @@ function onByeAck(msg) {
 }
 async function sendHangupOnce() {
   if (!hangup.callId || !hangup.to) return;
+  // الرفض عبر قناة التكرار هو نسخ الرفض الثلاث نفسها بنفس ts الأصلي،
+  // حتى تبقى قاعدة «أقدم من 60 ثانية يُتجاهل» صادقة مهما تكرر النشر.
+  if (hangup.type === 'reject') {
+    publishRejectCopies(hangup.to, hangup.callId, hangup.reason,
+      hangup.rejectTs || Date.now());
+    return;
+  }
   const m = { type:hangup.type, callId:hangup.callId }; if (hangup.reason) m.reason = hangup.reason;
   sendInbox(hangup.to, { ...m });
   sendEncrypted(hangup.to, { ...m }, await P.byeTopicFor(hangup.to, myCode()), true);
 }
 function sendHangupRepeated(to, cid, type, reason) {
   cancelHangup();
-  Object.assign(hangup, { to, callId:cid, type, reason, attempts:0 });
+  Object.assign(hangup, { to, callId:cid, type, reason, attempts:0, rejectTs:Date.now() });
+  if (type === 'reject') { // طابور معلّق محفوظ فوق تكرار الإنهاء
+    queuePendingReject(to, cid, reason, hangup.rejectTs);
+    clearRetainedOffer(myCode(), cid);
+  }
   sendHangupOnce();
   const delays = [500,1000,2000,4000,7000,10000,15000,20000,30000,45000,60000];
   const step = () => { if (hangup.callId !== cid || hangup.attempts >= delays.length) return;
@@ -2995,7 +3149,7 @@ function notify(title, body, opts = {}) {
   // «جهاتي فقط»: لا إشعار مكالمة/رسالة من غير جهة (طلب الإضافة يمر).
   // إشعار مجموعة مقبولة يمر ولو لم يكن المُرسِل جهة (opts.group).
   if (opts.peer && !opts.group && S.contactsOnly && !isContact(opts.peer)
-      && ['call', 'message'].includes(opts.kind)) return;
+      && ['call', 'message', 'game'].includes(opts.kind)) return;
   if (document.visibilityState === 'visible') return;
   if (!('Notification' in window) || Notification.permission !== 'granted') return;
   const data = { peer: opts.peer || '', group: opts.group || '', kind: opts.kind || '' };
@@ -3015,7 +3169,7 @@ function notify(title, body, opts = {}) {
 }
 
 // ---------- الواجهة ----------
-const ui = { tab:'calls', chatPeer:null, chatGroup:null, callLabel:'', callMessage:'', audioBlocked:false, videoMessage:'' };
+const ui = { tab:'calls', chatPeer:null, chatGroup:null, gameId:null, callLabel:'', callMessage:'', audioBlocked:false, videoMessage:'' };
 const KIND = { incoming:'📥 واردة', outgoing:'📤 صادرة', missed:'📵 فائتة', rejected:'🚫 مرفوضة', declined:'🚫 تم الرفض', busy:'📵 مشغول' };
 const fmtTime = t => new Date(t).toLocaleString('ar', { day:'numeric', month:'numeric', hour:'numeric', minute:'2-digit' });
 const unread = code => chatOf(code).filter(m => !m.mine && !m.read).length;
@@ -3035,7 +3189,8 @@ function rowButtons(code, name) {
   // (الإرسال معطّل داخلها حتى إلغاء الحظر).
   return `<span class="rowbtns">
     <button class="btn small" data-call="${code}" data-name="${esc(name)}"${blocked ? ' disabled' : ''}>📞 اتصال</button>
-    <button class="btn small alt" data-chat="${code}">💬 دردشة${u ? ` (${u})` : ''}</button></span>`;
+    <button class="btn small alt" data-chat="${code}">💬 دردشة${u ? ` (${u})` : ''}</button>
+    <button class="btn small alt" data-game-peer="${code}" data-name="${esc(name)}"${blocked ? ' disabled' : ''}>🎮 لعبة</button></span>`;
 }
 function renderStatus() {
   $('#status').textContent = connected ? '🟢 متصل وجاهز لاستقبال المكالمات' : '⏳ جارٍ الاتصال…';
@@ -3044,8 +3199,12 @@ function renderStatus() {
 function renderTabs() {
   const u = totalUnread(), req = S.addRequests.length;
   document.querySelectorAll('#tabs button').forEach(b => {
-    b.classList.toggle('active', b.dataset.tab === ui.tab && !ui.chatPeer && !ui.chatGroup);
+    b.classList.toggle('active', b.dataset.tab === ui.tab && !ui.chatPeer && !ui.chatGroup && !ui.gameId);
     if (b.dataset.tab === 'chat') b.innerHTML = `💬 الدردشة${u ? ` <b class="badge">${u}</b>` : ''}`;
+    if (b.dataset.tab === 'games') {
+      const n = gameBadgeCount();
+      b.innerHTML = `🎮 الألعاب${n ? ` <b class="badge">${n}</b>` : ''}`;
+    }
     if (b.dataset.tab === 'contacts')
       b.innerHTML = `👥 الجهات${req ? ` <b class="badge">${req}</b>` : ''}`;
   });
@@ -3671,6 +3830,8 @@ function renderChat() {
     bb.textContent = blocked ? 'إلغاء الحظر' : '🚫 حظر'; }
   const gb = $('#chatGroupBtn');
   if (gb) gb.hidden = !group;
+  const gmb = $('#chatGameBtn');
+  if (gmb) gmb.disabled = readOnly;
   const banner = $('#blockedBanner');
   if (banner) banner.hidden = !blocked;
   for (const id of ['attachBtn','recBtn','chatInput','sendBtn']) {
@@ -3764,9 +3925,11 @@ function renderCall() {
   updateVideoStage();
 }
 function render() {
-  renderStatus(); renderTabs(); renderCalls(); renderChatList(); renderContacts(); renderChat(); renderCall(); renderGroupStage();
+  renderStatus(); renderTabs(); renderCalls(); renderChatList(); renderContacts();
+  renderGames(); renderChat(); renderCall(); renderGroupStage();
+  renderGameView(); renderGameBanner();
   document.querySelectorAll('section[data-view]').forEach(s =>
-    s.hidden = (ui.chatPeer || ui.chatGroup) ? true : s.dataset.view !== ui.tab);
+    s.hidden = (ui.chatPeer || ui.chatGroup || ui.gameId) ? true : s.dataset.view !== ui.tab);
 }
 
 
@@ -3946,6 +4109,7 @@ function groupListHtml() {
         <span class="rowbtns">
           <button class="btn small" data-group-call="${g.groupId}"${g.removed ? ' disabled' : ''}>📞 جماعية</button>
           <button class="btn small alt" data-group-open="${g.groupId}">💬 فتح${u ? ` (${u})` : ''}</button>
+          <button class="btn small alt" data-game-group="${g.groupId}"${g.removed ? ' disabled' : ''}>🎮 لعبة</button>
         </span></div>
         <div class="muted">${g.members.length} عضو${g.removed ? ' — أُزلت منها' : ''}</div>
         <div class="muted">${esc(preview)}</div></div>`;
@@ -3954,7 +4118,7 @@ function groupListHtml() {
 function openGroup(groupId) {
   const group = groupById(groupId);
   if (!group) return;
-  ui.chatGroup = group.groupId; ui.chatPeer = null;
+  ui.chatGroup = group.groupId; ui.chatPeer = null; ui.gameId = null;
   sendGroupReadReceipts(group.groupId); // قبل التعليم مقروءة
   for (const m of groupChatOf(group.groupId)) m.read = true;
   save(); render();
@@ -4081,7 +4245,7 @@ document.addEventListener('click', async e => {
   if (e.target.id === 'groupModal') closeGroupModal();
 });
 function openChat(code) {
-  ui.chatPeer = P.normalizeCode(code); ui.chatGroup = null;
+  ui.chatPeer = P.normalizeCode(code); ui.chatGroup = null; ui.gameId = null;
   for (const m of chatOf(code)) m.read = true;
   save(); sendReadReceipt(code); render();
   $('#chatInput').value = S.drafts[code] || '';
@@ -4098,13 +4262,20 @@ if (chatGroupBtn) chatGroupBtn.onclick = () => {
   const g = ui.chatGroup && groupById(ui.chatGroup);
   if (g) openGroupMembers(g);
 };
+const chatGameBtn = $('#chatGameBtn');
+if (chatGameBtn) chatGameBtn.onclick = () => {
+  if (ui.chatGroup) { const g = groupById(ui.chatGroup);
+    if (g && !g.removed) openGameCreate({ group:g }); }
+  else if (ui.chatPeer && !isBlocked(ui.chatPeer))
+    openGameCreate({ peer:ui.chatPeer, peerName:contactName(ui.chatPeer) });
+};
 const chatBlockBtn = $('#chatBlockBtn');
 if (chatBlockBtn) chatBlockBtn.onclick = () =>
   ui.chatPeer && confirmToggleBlock(ui.chatPeer, contactName(ui.chatPeer));
 const bannerUnblock = $('#blockedUnblockBtn');
 if (bannerUnblock) bannerUnblock.onclick = () =>
   ui.chatPeer && confirmToggleBlock(ui.chatPeer, contactName(ui.chatPeer));
-document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { ui.tab = b.dataset.tab; ui.chatPeer = null; ui.chatGroup = null; render(); });
+document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { ui.tab = b.dataset.tab; ui.chatPeer = null; ui.chatGroup = null; ui.gameId = null; render(); });
 $('#themeBtn').onclick = () => { S.theme = S.theme === 'dark' ? 'light' : 'dark'; save(); applyTheme(); renderContacts(); };
 $('#addBtn').onclick = () => {
   const name = prompt('اسم الشخص'); if (!name) return;
@@ -4189,6 +4360,1668 @@ $('#recBtn').onclick = async () => {
     setTimeout(() => { if (recorder?.state === 'recording') recorder.stop(); }, 120000);
   } catch (e) { alert('تعذّر فتح الميكروفون: اسمح بالميكروفون من إعدادات سفاري'); }
 };
+
+
+// ---------- 🎮 الألعاب ----------
+// بروتوكول type:'game' المشترك مع أندرويد (انظر protocol.js/games.js):
+// دعوة/قبول/رفض/حركة/حالة/إعادة/إنهاء/يد خاصة/التزام وكشف، وآخر
+// حالة محفوظة retained لكل مستقبِل على موضوعه game/<gameId> مشفرة
+// لرمزه فتُستأنف بعد الانقطاع، وتُمْسح عند الإنهاء. الحظر و«جهاتي
+// فقط» يسريان على الدعوات والحركات كما على المكالمات والرسائل.
+let quizBank = null;
+fetch('quiz-bank.json').then(r => r.ok ? r.json() : null)
+  .then(b => { if (b && Array.isArray(b.questions)) { quizBank = b; renderGames(); renderGameView(); } })
+  .catch(() => {});
+if (!Array.isArray(S.gameClears)) S.gameClears = [];
+let gameBannerMsg = '';
+const gameList = () => Object.values(S.games)
+  .sort((a, b) => (b.updated || 0) - (a.updated || 0));
+const gameName = (game, code) =>
+  code === myCode() ? 'أنت'
+  : (game.players.find(p => p.code === code) || {}).name || contactName(code);
+const isMyGameTurn = game => game.status === 'playing' && game.state
+  && game.state.status === 'playing' && game.state.turn === myCode()
+  && !(game.kind === 'wordguess' && game.host === myCode());
+function gameBadgeCount() {
+  return gameList().filter(g => g.status === 'invited' || isMyGameTurn(g)).length;
+}
+async function clearGameTopic(code, gameId) {
+  const topic = await P.gameTopicFor(code, gameId);
+  if (topic) clearRetained(topic);
+  const handTopic = await P.gameHandTopicFor(code, gameId);
+  if (handTopic) clearRetained(handTopic);
+}
+function queueGameClear(gameId) {
+  if (!S.gameClears.includes(gameId)) { S.gameClears.push(gameId); save(); }
+  clearGameTopic(myCode(), gameId);
+}
+function flushGameClears() {
+  for (const id of S.gameClears.splice(0)) clearGameTopic(myCode(), id);
+  save();
+}
+function dropGamesWith(code) {
+  let changed = false;
+  for (const game of gameList())
+    if (game.players.some(p => p.code === code)) {
+      delete S.games[game.id]; queueGameClear(game.id); changed = true;
+      if (ui.gameId === game.id) ui.gameId = null;
+    }
+  if (changed) save();
+}
+function gameEnvelope(game, action, extra = {}) {
+  return P.gameMessage({ gameId: game.id, kind: game.kind, action,
+    state: extra.state !== undefined ? extra.state : null,
+    move: extra.move, players: game.players, host: game.host,
+    groupId: game.groupId || '', accepted: game.accepted || [],
+    status: game.status || '', from: myCode(), fromName: S.name,
+    ts: Date.now() });
+}
+async function sendGameTo(code, game, action, extra = {}) {
+  if (code === myCode() || isBlocked(code)) return false;
+  return sendInbox(code, gameEnvelope(game, action, extra));
+}
+function publicGameState(game) {
+  if (!game.state) return null;
+  const { myHand, ...rest } = game.state;
+  return G.canonicalizeState(game.kind, rest, game.players, game.id);
+}
+/** بث الحالة الموحدة: بريد فوري + نسخة محفوظة لكل لاعب (يد صاحبها
+ * وحدها في نسخته) + رسالة hand خاصة (نصوص+كائنات) محفوظة لصاحبها. */
+async function publishGameState(game, action = 'state', move = null) {
+  const pub = publicGameState(game);
+  if (pub) game.state = pub;
+  for (const p of game.players) {
+    const hand = game.private && game.private.hands
+      ? game.private.hands[p.code] : null;
+    const variant = pub && hand ? { ...pub, myHand: hand } : pub;
+    const topic = await P.gameTopicFor(p.code, game.id);
+    if (topic) sendEncrypted(p.code,
+      gameEnvelope(game, 'state', { state: variant }), topic, true);
+    if (hand) {
+      const handEnv = gameEnvelope(game, 'hand', {
+        state: { hand, myHand: hand },
+        move: { hand: G.handStrings(game.kind, hand),
+          handObjects: hand } });
+      const handTopic = await P.gameHandTopicFor(p.code, game.id);
+      if (handTopic) sendEncrypted(p.code, handEnv, handTopic, true);
+      if (p.code !== myCode())
+        sendInbox(p.code, handEnv);
+    }
+    if (p.code !== myCode())
+      sendGameTo(p.code, game, action, { state: pub, move });
+  }
+}
+function recordGameScore(game) {
+  const st = game.state;
+  if (!st || st.status !== 'finished') return;
+  const key = game.id + ':' + (st.round || 1);
+  if (game.recordedKey === key) return;
+  game.recordedKey = key;
+  game.matchWins = game.matchWins || {};
+  if (st.winner && st.winner !== 'draw')
+    game.matchWins[st.winner] = (game.matchWins[st.winner] || 0) + 1;
+  const rec = S.gameScores[game.kind]
+    || (S.gameScores[game.kind] = { wins:0, losses:0, draws:0, points:0 });
+  if (st.winner === myCode()) rec.wins++;
+  else if (st.winner === 'draw') rec.draws++;
+  else rec.losses++;
+  rec.points += ['quiz','memory','wordguess'].includes(game.kind)
+    ? (st.scores?.[myCode()] || 0)
+    : (st.winner === myCode() ? (st.gained || 0) : 0);
+  save();
+}
+function adoptGameState(game, state, fromCode) {
+  if (!state) return false;
+  const canon = G.canonicalizeState(game.kind, state, game.players,
+    game.id);
+  const localSeq = game.state ? game.state.seq || 0 : 0;
+  const waitingUpdate = canon.status === 'waiting'
+    && game.status === 'waiting';
+  if ((canon.seq || 0) < localSeq && game.status === 'playing')
+    return false;
+  if ((canon.seq || 0) === localSeq && game.state && !waitingUpdate
+      && game.status !== 'invited') return false;
+  const wasMyTurn = isMyGameTurn(game);
+  if (state.myHand) game.myHand = state.myHand;
+  const { myHand, ...pub } = canon;
+  game.state = pub;
+  game.status = pub.status === 'finished' ? 'finished'
+    : pub.status === 'waiting'
+      ? (game.status === 'invited' ? 'invited' : 'waiting')
+      : 'playing';
+  if (Array.isArray(pub.accepted) && pub.accepted.length)
+    game.accepted = pub.accepted;
+  game.updated = Date.now();
+  recordGameScore(game);
+  save();
+  if (!wasMyTurn && isMyGameTurn(game) && ui.gameId !== game.id) {
+    notify('🎮 دورك في اللعبة',
+      'دورك الآن في «' + G.GAME_KINDS[game.kind].label + '»',
+      { peer: fromCode || game.host, kind:'game', tag:'game-' + game.id,
+        group: game.groupId || '' });
+  }
+  if (pub.status === 'finished' && ui.gameId !== game.id && fromCode
+      && fromCode !== myCode())
+    notify('🎮 انتهت اللعبة', 'انتهت «' + G.GAME_KINDS[game.kind].label + '»',
+      { peer: fromCode, kind:'game', tag:'game-' + game.id,
+        group: game.groupId || '' });
+  render();
+  return true;
+}
+function createGame(kind, others, opts = {}) {
+  const players = [{ code: myCode(), name: S.name || 'أنا' },
+    ...others.filter(p => p.code !== myCode() && !isBlocked(p.code))];
+  const meta = G.GAME_KINDS[kind];
+  if (players.length < meta.min || players.length > meta.max) {
+    alert('عدد اللاعبين في «' + meta.label + '» من ' + meta.min
+      + ' إلى ' + meta.max); return null;
+  }
+  const game = { id: 'g' + Date.now().toString(36)
+      + Math.random().toString(36).slice(2, 8),
+    kind, host: myCode(), players, groupId: opts.groupId || '',
+    status:'waiting', accepted:[myCode()], state:null, private:null,
+    myHand:null, pendingWord: opts.word || '', pendingCategory: opts.category || 'all',
+    created: Date.now(), updated: Date.now(), matchWins:{}, recordedKey:'' };
+  const wordNorm = kind === 'wordguess' && game.pendingWord
+    ? G.normalizeArabicWord(game.pendingWord) : '';
+  game.state = G.waitingState(players, myCode(), [myCode()], {
+    kind, gameId: game.id,
+    wordLength: wordNorm ? [...wordNorm].length : 0,
+    wordHash: wordNorm ? G.sha256HexSync(wordNorm) : '' });
+  S.games[game.id] = game; save();
+  for (const p of players.slice(1)) {
+    sendGameTo(p.code, game, 'invite', { state: game.state });
+    P.gameTopicFor(p.code, game.id).then(topic => topic
+      && sendEncrypted(p.code,
+        gameEnvelope(game, 'invite', { state: game.state }),
+        topic, true));
+    maybeClosedAppPush(p.code, 'game');
+  }
+  ui.gameId = game.id; ui.chatPeer = null; ui.chatGroup = null;
+  render();
+  return game;
+}
+async function hostStartGame(game, force = false) {
+  if (game.host !== myCode()) return;
+  const meta = G.GAME_KINDS[game.kind];
+  const accepted = game.players.filter(p => game.accepted.includes(p.code));
+  if (accepted.length < meta.min) return;
+  if (!force && accepted.length < game.players.length) return;
+  if (force && accepted.length < game.players.length) {
+    // من لم يقبل يُعلم بالإنهاء وتُمْسح نسخته المحفوظة فلا يبقى معلقًا
+    for (const p of game.players)
+      if (!game.accepted.includes(p.code)) {
+        sendGameTo(p.code, game, 'quit');
+        clearGameTopic(p.code, game.id);
+      }
+    game.players = accepted;
+  }
+  if (game.kind === 'quiz' && !quizBank) {
+    try { quizBank = await (await fetch('quiz-bank.json')).json(); }
+    catch (_) { alert('تعذّر تحميل بنك الأسئلة'); return; }
+  }
+  const prev = game.state;
+  const isRematch = prev && prev.status === 'finished';
+  const round = isRematch ? (prev.round || 1) + 1 : 1;
+  const starterIdx = isRematch
+    ? ((prev.starterIndex || 0) + 1) % game.players.length : 0;
+  const made = G.createGameState(game.kind, game.players, {
+    gameId: game.id,
+    seed: G.randomSeed(), starterIdx,
+    seq: (prev ? prev.seq || 1 : 1) + (prev ? 1 : 0),
+    bank: quizBank, category: game.pendingCategory || 'all',
+    word: game.pendingWord || undefined, round,
+    now: Date.now(),
+  });
+  if (!made) return;
+  game.state = made.state; game.private = made.private;
+  game.myHand = made.private.hands ? made.private.hands[myCode()] : null;
+  game.status = 'playing'; game.updated = Date.now();
+  game.rps = null; game.quizMyAnswer = null;
+  game.pendingRematchBy = ''; game.quizSecret = null;
+  game.diceSecret = null;
+  save(); publishGameState(game); render();
+}
+function acceptGame(game) {
+  if (!game.accepted.includes(myCode())) game.accepted.push(myCode());
+  game.status = 'waiting'; game.updated = Date.now(); save();
+  for (const p of game.players) sendGameTo(p.code, game, 'accept');
+  ui.gameId = game.id; render();
+}
+function declineGame(game) {
+  for (const p of game.players) sendGameTo(p.code, game, 'decline');
+  delete S.games[game.id]; queueGameClear(game.id); save(); render();
+}
+function quitGame(game, silent = false) {
+  for (const p of game.players) {
+    sendGameTo(p.code, game, 'quit');
+    clearGameTopic(p.code, game.id); // مسح النسخ المحفوظة عند الجميع
+  }
+  delete S.games[game.id]; queueGameClear(game.id);
+  if (ui.gameId === game.id) ui.gameId = null;
+  save(); if (!silent) render();
+}
+function rematchGame(game) {
+  // مباراة جديدة باتفاق الطرفين: اقتراح ثم قبول الآخر، والمضيف
+  // يبدأ بالبادئ التالي في الدور.
+  if (game.pendingRematchBy && game.pendingRematchBy !== myCode()) {
+    if (game.host === myCode()) {
+      if (game.kind === 'wordguess') {
+        const w = prompt('كلمة الجولة الجديدة (اتركها فارغة لكلمة '
+          + 'عشوائية من القائمة). الكلمة لا تُرسل للاعبين أبدًا:', '');
+        if (w === null) return;
+        if (w.trim() && !G.isValidGuessWord(w)) {
+          alert('الكلمة عربية من حرفين إلى 10 حروف'); return;
+        }
+        game.pendingWord = w.trim();
+      }
+      hostStartGame(game, true);
+    } else {
+      sendGameTo(game.host, game, 'rematch',
+        { move: { propose:true } });
+      gameBannerMsg = 'قبلت الجولة الجديدة، بانتظار المضيف 🎮';
+      render();
+    }
+    return;
+  }
+  game.pendingRematchBy = myCode(); save();
+  for (const p of game.players)
+    if (p.code !== myCode())
+      sendGameTo(p.code, game, 'rematch', { move: { propose:true } });
+  gameBannerMsg = 'طلبت جولة جديدة، بانتظار قبول الطرف الآخر 🎮';
+  render();
+}
+/** حركة محلية موحدة: حتمية تُطبق وتُبث، ومضيف-حاكم تذهب
+ * للمضيف أو تُطبق عنده. action: move|commit|reveal. */
+function doGameMove(game, move, action = 'move') {
+  const meta = G.GAME_KINDS[game.kind];
+  const canonMove = G.canonicalMove(game.kind, move, game.myHand);
+  if (!meta.hostAuth) {
+    const res = G.applyGameMove(game.kind, game.state, game.players,
+      myCode(), canonMove, null, Date.now(), action);
+    if (!res) return false;
+    game.state = res.state; game.updated = Date.now();
+    game.status = res.state.status === 'finished' ? 'finished' : 'playing';
+    recordGameScore(game); save();
+    publishGameState(game, action, canonMove);
+    render();
+    return true;
+  }
+  if (game.host === myCode())
+    return hostApplyMove(game, myCode(), canonMove, action);
+  sendGameTo(game.host, game, action, { move: canonMove });
+  return true;
+}
+function hostApplyMove(game, actor, move, action = 'move') {
+  const canonMove = G.canonicalMove(game.kind, move,
+    game.private && game.private.hands
+      ? game.private.hands[actor] : null);
+  const res = G.applyGameMove(game.kind, game.state, game.players,
+    actor, canonMove, game.private, Date.now(), action);
+  if (!res) return false;
+  game.state = res.state; game.private = res.private;
+  game.myHand = res.private.hands ? res.private.hands[myCode()] : game.myHand;
+  game.updated = Date.now();
+  game.status = res.state.status === 'finished' ? 'finished' : 'playing';
+  recordGameScore(game); save();
+  publishGameState(game);
+  render();
+  return true;
+}
+const randomSalt = () => [...crypto.getRandomValues(new Uint8Array(12))]
+  .map(b => b.toString(16).padStart(2, '0')).join('');
+/** مسابقات: التزام بالإجابة أولًا، والكشف بعد التزام الجميع/المهلة. */
+function quizChoose(game, choice) {
+  const st = game.state;
+  if (!st || st.phase !== 'question') return;
+  if (game.quizSecret && game.quizSecret.qIndex === st.qIndex) return;
+  const salt = randomSalt();
+  game.quizSecret = { qIndex: st.qIndex, choice, salt };
+  game.quizMyAnswer = { qIndex: st.qIndex, choice };
+  save();
+  doGameMove(game, { hash: G.quizCommitHashSync(choice, salt),
+    qIndex: st.qIndex }, 'commit');
+  renderGameView();
+}
+function quizMaybeReveal(game) {
+  const st = game.state, sec = game.quizSecret;
+  if (!st || !sec || st.phase !== 'question'
+      || sec.qIndex !== st.qIndex) return;
+  if ((st.answered || []).length < game.players.length
+      && Date.now() < st.deadline) return;
+  if ((st.reveals || {})[myCode()] != null) return;
+  doGameMove(game, { answer: sec.choice, salt: sec.salt,
+    qIndex: st.qIndex }, 'reveal');
+}
+/** نرد: التزام بـnonce ثم كشفه، والقيمة مشتقة حتميًا عند الطرفين. */
+function diceRoll(game) {
+  const st = game.state;
+  if (!st || st.turn !== myCode() || st.commit) return;
+  const nonce = randomSalt() + randomSalt();
+  game.diceSecret = { nonce, turnCount: st.turnCount };
+  save();
+  if (!doGameMove(game, { hash: G.diceCommitHashSync(nonce),
+      turnCount: st.turnCount }, 'commit')) return;
+  setTimeout(() => {
+    const g2 = S.games[game.id];
+    if (!g2 || !g2.diceSecret) return;
+    const n = g2.diceSecret.nonce;
+    g2.diceSecret = null; save();
+    doGameMove(g2, { nonce: n, turnCount: g2.state.turnCount },
+      'reveal');
+  }, 800);
+}
+
+async function handleGameMsg(msg, retained) {
+  if (!P.isGameMessage(msg) || !G.isGameKind(msg.kind)) return;
+  const from = P.normalizeCode(msg.from);
+  const players = P.normalizeGamePlayers(msg.players);
+  if (!players.some(p => p.code === myCode())
+      || !players.some(p => p.code === from)) return;
+  if (isBlocked(from)) { // محظور: تجاهل صامت ومسح المحفوظة
+    if (retained) queueGameClear(msg.gameId);
+    return;
+  }
+  let game = S.games[msg.gameId];
+  // «جهاتي فقط»: دعوة غير جهة طلب إضافة صامت، إلا عضو مجموعة معروفة
+  // مقبولة أو مشارك لعبة قائمة عندي أصلًا.
+  const sharedGroup = msg.groupId && S.groups.some(g =>
+    g.groupId === msg.groupId && !g.removed
+    && g.members.some(m => m.code === from));
+  if (S.contactsOnly && !isContact(from) && from !== myCode()
+      && !game && !sharedGroup) {
+    queuePendingAddRequest(from, msg.fromName || 'لاعب',
+      msg.ts || Date.now(), 'game', false);
+    if (retained) queueGameClear(msg.gameId);
+    return;
+  }
+  if (msg.action === 'invite') {
+    if (game || from === myCode()) return;
+    game = { id: msg.gameId, kind: msg.kind, host: P.normalizeCode(msg.host),
+      players, groupId: msg.groupId || '', status:'invited',
+      accepted: msg.accepted && msg.accepted.length ? msg.accepted
+        : [P.normalizeCode(msg.host)],
+      state: msg.state ? G.canonicalizeState(msg.kind, msg.state,
+        players, msg.gameId) : null, private:null,
+      myHand:null, created: msg.ts || Date.now(), updated: Date.now(),
+      matchWins:{}, recordedKey:'' };
+    S.games[game.id] = game; save();
+    notify('🎮 دعوة لعبة', (msg.fromName || 'صديق') + ' يدعوك إلى «'
+      + G.GAME_KINDS[msg.kind].label + '»',
+      { peer: from, kind:'game', tag:'game-' + game.id,
+        group: msg.groupId || '' });
+    render();
+    return;
+  }
+  if (!game) {
+    // حالة محفوظة للعبة لا أعرفها (جهاز جديد/بعد مسح): استئناف منها
+    if (retained && (msg.action === 'state' || msg.action === 'move'
+        || msg.action === 'hand') && msg.state) {
+      game = { id: msg.gameId, kind: msg.kind,
+        host: P.normalizeCode(msg.host), players,
+        groupId: msg.groupId || '', status:'playing',
+        accepted: players.map(p => p.code), state:null, private:null,
+        myHand:null, created: msg.ts || Date.now(), updated: Date.now(),
+        matchWins:{}, recordedKey:'' };
+      S.games[game.id] = game;
+      adoptGameState(game, msg.state, from);
+    }
+    return;
+  }
+  game.players = players.length >= 2 ? players : game.players;
+  if (Array.isArray(msg.accepted) && msg.accepted.length
+      && game.host !== myCode())
+    game.accepted = msg.accepted;
+  switch (msg.action) {
+    case 'accept':
+      if (!game.accepted.includes(from)) game.accepted.push(from);
+      game.updated = Date.now(); save();
+      if (game.host === myCode() && game.status === 'waiting'
+          && game.accepted.length >= game.players.length)
+        hostStartGame(game);
+      else {
+        if (game.host === myCode() && game.state) {
+          game.state = { ...game.state, accepted: game.accepted };
+          publishGameState(game);
+        }
+        render();
+      }
+      break;
+    case 'decline': {
+      if (game.status === 'finished' || from === game.host
+          && game.host !== myCode()) {
+        delete S.games[game.id]; queueGameClear(game.id);
+        if (ui.gameId === game.id) ui.gameId = null;
+        gameBannerMsg = 'أُغلقت لعبة «'
+          + G.GAME_KINDS[game.kind].label + '»';
+        save(); render();
+        break;
+      }
+      if (game.host === myCode()) {
+        game.players = game.players.filter(p => p.code !== from);
+        game.accepted = game.accepted.filter(c => c !== from);
+        gameBannerMsg = 'اعتذر ' + (msg.fromName || 'لاعب') + ' عن اللعبة';
+        if (game.players.length < G.GAME_KINDS[game.kind].min) {
+          quitGame(game, true);
+        } else if (game.status === 'waiting'
+            && game.accepted.length >= game.players.length) {
+          save(); hostStartGame(game); return;
+        } else if (game.state) {
+          game.state = { ...game.state, accepted: game.accepted };
+          publishGameState(game);
+        }
+      } else {
+        game.players = game.players.filter(p => p.code !== from);
+        game.accepted = game.accepted.filter(c => c !== from);
+      }
+      game.updated = Date.now(); save(); render();
+      break;
+    }
+    case 'move':
+    case 'commit':
+    case 'reveal': {
+      if (G.GAME_KINDS[game.kind].hostAuth) {
+        if (game.host === myCode() && msg.move)
+          hostApplyMove(game, from, msg.move, msg.action);
+        else if (msg.state) adoptGameState(game, msg.state, from);
+      } else if (msg.move && game.state) {
+        const res = G.applyGameMove(game.kind, game.state,
+          game.players, from, msg.move, null, Date.now(),
+          msg.action);
+        if (res) adoptGameState(game, res.state, from);
+        else if (msg.state) adoptGameState(game, msg.state, from);
+      } else if (msg.state) adoptGameState(game, msg.state, from);
+      if (game.kind === 'quiz') quizMaybeReveal(game);
+      if (game.kind === 'rps') rpsMaybeReveal(game);
+      battleshipAuto(game);
+      break;
+    }
+    case 'state':
+      if (msg.state) adoptGameState(game, msg.state, from);
+      if (game.kind === 'quiz') quizMaybeReveal(game);
+      if (game.kind === 'rps') rpsMaybeReveal(game);
+      battleshipAuto(game);
+      break;
+    case 'hand': {
+      const hand = (msg.state && (msg.state.hand || msg.state.myHand))
+        || (msg.move && msg.move.handObjects);
+      if (from === game.host && Array.isArray(hand)) {
+        game.myHand = hand; game.updated = Date.now();
+        save(); render();
+      }
+      break;
+    }
+    case 'rematch': {
+      if (game.status !== 'finished') break;
+      if (game.pendingRematchBy
+          && game.pendingRematchBy !== from) {
+        // قبول اقتراحي: المضيف يبدأ الجولة الجديدة
+        if (game.host === myCode()) {
+          game.pendingWord = '';
+          hostStartGame(game, true);
+        }
+      } else {
+        game.pendingRematchBy = from;
+        gameBannerMsg = 'طلب ' + (msg.fromName || 'الطرف الآخر')
+          + ' جولة جديدة في «' + G.GAME_KINDS[game.kind].label
+          + '» — افتح اللعبة للقبول';
+        notify('🎮 جولة جديدة', gameBannerMsg,
+          { peer: from, kind:'game', tag:'game-' + game.id,
+            group: game.groupId || '' });
+        save(); render();
+      }
+      break;
+    }
+    case 'quit':
+      delete S.games[game.id]; queueGameClear(game.id);
+      if (ui.gameId === game.id) ui.gameId = null;
+      gameBannerMsg = 'أنهى ' + (msg.fromName || 'لاعب') + ' لعبة «'
+        + G.GAME_KINDS[game.kind].label + '»';
+      save(); render();
+      break;
+  }
+}
+// حجرة ورقة مقص: التزام sha256(choice+salt) في الحالة الموحدة،
+// ثم كشف بعد وصول التزامي الطرفين، فيحسب المحرك النتيجة عند كليهما.
+function rpsChoose(game, choice) {
+  const st = game.state;
+  if (!st || st.status !== 'playing') return;
+  if (game.rps && game.rps.round === st.rpsRound
+      && game.rps.myChoice) return;
+  const salt = randomSalt();
+  game.rps = { round: st.rpsRound, myChoice: choice, mySalt: salt,
+    revealed: false };
+  save();
+  doGameMove(game, { hash: G.rpsCommitHashSync(choice, salt),
+    round: st.rpsRound }, 'commit');
+  rpsMaybeReveal(game);
+}
+function rpsMaybeReveal(game) {
+  const st = game.state, r = game.rps;
+  if (!st || !r || !r.myChoice || r.revealed) return;
+  if (r.round !== st.rpsRound) return;
+  if (game.players.some(p => !(st.commits || {})[p.code])) return;
+  r.revealed = true; save();
+  doGameMove(game, { choice: r.myChoice, salt: r.mySalt,
+    round: r.round }, 'reveal');
+}
+// مؤقتات: مسابقات (كشف إجابتي/كشف المضيف/التالي)، قلب ذاكرة، عدّاد
+setInterval(() => {
+  const now = Date.now();
+  for (const game of gameList()) {
+    const st = game.state;
+    if (!st || st.status !== 'playing') continue;
+    if (game.kind === 'quiz') {
+      quizMaybeReveal(game);
+      if (game.host === myCode()) {
+        if (st.phase === 'question' && now > st.deadline + 2000)
+          hostApplyMove(game, myCode(), { reveal:true });
+        else if (st.phase === 'reveal' && now >= (st.revealUntil || 0))
+          hostApplyMove(game, myCode(), { next:true });
+      }
+    }
+    if (game.kind === 'rps') rpsMaybeReveal(game);
+    if (game.kind === 'memory' && st.flipped.length === 2
+        && now >= st.revealUntil
+        && (st.turn === myCode() || game.host === myCode()))
+      doGameMove(game, { flipBack:true });
+  }
+  const open = ui.gameId && S.games[ui.gameId];
+  if (open && open.kind === 'quiz' && open.state
+      && open.state.phase === 'question') renderGameView();
+}, 500);
+
+function gameStatusText(game) {
+  const meta = G.GAME_KINDS[game.kind];
+  if (game.status === 'invited')
+    return 'دعوة من ' + gameName(game, game.host) + ' — تقبل؟';
+  if (game.status === 'waiting')
+    return 'بانتظار القبول: ' + game.accepted.length + '/'
+      + game.players.length;
+  const st = game.state;
+  if (!st) return meta.desc;
+  if (st.status === 'finished')
+    return st.winner === 'draw' ? 'انتهت: تعادل 🤝'
+      : st.winner === myCode() ? 'انتهت: فزت 🎉'
+      : 'انتهت: فاز ' + gameName(game, st.winner);
+  if (game.kind === 'quiz')
+    return 'السؤال ' + (st.qIndex + 1) + '/' + st.questionIds.length;
+  if (game.kind === 'rps') return 'الجولة ' + st.rpsRound;
+  return isMyGameTurn(game) ? '🎯 دورك الآن'
+    : 'دور ' + gameName(game, st.turn);
+}
+function renderGames() {
+  const el = $('#gamesList'); if (!el) return;
+  const kinds = G.GAME_KIND_LIST.map(kind => {
+    const m = G.GAME_KINDS[kind], rec = S.gameScores[kind];
+    return `<div class="card"><div class="row"><b>${m.icon} ${m.label}</b>
+      <button class="btn small" data-game-new="${kind}">🎮 لعبة جديدة</button></div>
+      <div class="muted">${m.desc} • ${m.min === m.max ? m.min + ' لاعبين'
+        : m.min + '-' + m.max + ' لاعبين'}</div>
+      ${rec ? `<div class="muted">نقاطي: فوز ${rec.wins} • خسارة ${rec.losses}
+        • تعادل ${rec.draws} • نقاط ${rec.points}</div>` : ''}</div>`;
+  }).join('');
+  const active = gameList().map(game => {
+    const m = G.GAME_KINDS[game.kind];
+    return `<div class="card${game.status === 'invited' ? ' warn' : ''}">
+      <div class="row"><b>${m.icon} ${m.label}</b>
+      <span class="rowbtns">
+      ${game.status === 'invited'
+        ? `<button class="btn small green" data-game-accept="${game.id}">قبول</button>
+           <button class="btn small danger" data-game-decline="${game.id}">رفض</button>`
+        : `<button class="btn small" data-game-open="${game.id}">فتح</button>`}
+      </span></div>
+      <div class="muted">${game.players.map(p => esc(gameName(game, p.code))).join('، ')}</div>
+      <div class="muted">${esc(gameStatusText(game))}</div></div>`;
+  }).join('');
+  el.innerHTML = (active
+      ? '<h3>ألعابي النشطة والدعوات</h3>' + active : '')
+    + '<h3>اختر لعبة وادعُ جهاتك أو مجموعتك</h3>' + kinds
+    + `<div class="card note">${esc(P.GAME_LIMITS_TEXT)}</div>`;
+}
+function renderGameBanner() {
+  const bar = $('#gameBanner'); if (!bar) return;
+  if (call.state !== 'idle' || gcall.state !== 'idle') {
+    bar.hidden = true; return; // شريط المكالمة أولى من شريط اللعبة
+  }
+  const invite = gameList().find(g => g.status === 'invited');
+  const myTurn = gameList().find(g => isMyGameTurn(g) && ui.gameId !== g.id);
+  if (invite && ui.gameId !== invite.id) {
+    bar.hidden = false;
+    bar.innerHTML = `<span>🎮 ${esc(gameName(invite, invite.host))}
+      يدعوك إلى «${G.GAME_KINDS[invite.kind].label}»</span>
+      <button class="btn green" data-game-accept="${invite.id}">قبول واللعب</button>
+      <button class="btn danger" data-game-decline="${invite.id}">رفض</button>`;
+  } else if (myTurn) {
+    bar.hidden = false;
+    bar.innerHTML = `<span>🎯 دورك في «${G.GAME_KINDS[myTurn.kind].label}»</span>
+      <button class="btn green" data-game-open="${myTurn.id}">العب الآن</button>
+      <button class="btn alt" data-game-banner-dismiss="1">لاحقًا</button>`;
+  } else if (gameBannerMsg) {
+    bar.hidden = false;
+    bar.innerHTML = `<span>${esc(gameBannerMsg)}</span>
+      <button class="btn alt" data-game-banner-dismiss="1">حسنًا</button>`;
+  } else bar.hidden = true;
+}
+// إنشاء لعبة: اختيار اللعبة ثم اللاعبين (جهة/دردشة/مجموعة/قسم الألعاب)
+function openGameCreate(opts = {}) {
+  let kind = opts.kind || null;
+  const stepKind = () => openGroupModal('🎮 اختر لعبة',
+    G.GAME_KIND_LIST.map(k => {
+      const m = G.GAME_KINDS[k];
+      return `<button class="btn alt pickrow" data-game-kind="${k}">
+        ${m.icon} ${m.label} — ${m.desc}</button>`;
+    }).join(''), []);
+  const stepPlayers = () => {
+    const m = G.GAME_KINDS[kind];
+    const pool = opts.group
+      ? opts.group.members.filter(x => x.code !== myCode() && !isBlocked(x.code))
+      : S.contacts.filter(c => !isBlocked(c.code));
+    const preselect = opts.peer ? [opts.peer]
+      : pool.slice(0, m.max - 1).map(p => p.code);
+    const extra = kind === 'wordguess'
+      ? `<input type="text" id="gameWord" maxlength="10"
+           placeholder="كلمتك السرية (عربية حرفان-10 حروف، أو اتركها لكلمة من القائمة)">
+         <div class="note">أنت المضيف صاحب الكلمة، والباقون يخمنون.
+         الكلمة لا تُرسل لهم أبدًا.</div>`
+      : kind === 'quiz'
+      ? `<div class="note">قسم الأسئلة:</div>
+         ${Object.entries(G.QUIZ_CATEGORIES).map(([v, label]) =>
+           `<label class="checkrow"><input type="radio" name="gameCat"
+             value="${v}"${v === 'all' ? ' checked' : ''}><span>${label}</span></label>`).join('')}`
+      : '';
+    openGroupModal(m.icon + ' ' + m.label + ' — اختر اللاعبين',
+      `<div class="note">${m.desc}. عدد اللاعبين معك من ${m.min} إلى ${m.max}.
+       المحظورون لا يُدعون.</div>` + extra
+      + (pool.length ? pool.map(p => `<label class="checkrow">
+          <input type="checkbox" name="gamePlayer" value="${p.code}"
+            data-name="${esc(p.name)}"
+            ${preselect.includes(p.code) ? 'checked' : ''}>
+          <span>👤 ${esc(p.name)}</span></label>`).join('')
+        : '<p class="muted">لا جهات متاحة. أضف جهات أولًا.</p>'),
+      [{ label:'إرسال الدعوة 🎮', fn:() => {
+        const chosen = [...document.querySelectorAll(
+          'input[name=gamePlayer]:checked')];
+        const others = chosen.map(el =>
+          ({ code: el.value, name: el.dataset.name }));
+        if (others.length < m.min - 1 || others.length > m.max - 1) {
+          alert('اختر من ' + (m.min - 1) + ' إلى ' + (m.max - 1)
+            + ' لاعبين آخرين'); return;
+        }
+        const word = kind === 'wordguess'
+          ? ($('#gameWord')?.value || '').trim() : '';
+        if (word && !G.isValidGuessWord(word)) {
+          alert('الكلمة عربية من حرفين إلى 10 حروف'); return;
+        }
+        const category = kind === 'quiz'
+          ? document.querySelector('input[name=gameCat]:checked')?.value
+          : 'all';
+        closeGroupModal();
+        createGame(kind, others,
+          { groupId: opts.group?.groupId || '', word, category });
+      } }]);
+  };
+  if (kind) stepPlayers(); else stepKind();
+  // أزرار اختيار اللعبة داخل النافذة (تفويض لمرة واحدة لكل فتح)
+  $('#groupModalBody').onclick = e => {
+    const btn = e.target.closest('[data-game-kind]');
+    if (btn) { kind = btn.dataset.gameKind; stepPlayers(); }
+  };
+}
+function openGame(gameId) {
+  if (!S.games[gameId]) return;
+  ui.gameId = gameId; ui.chatPeer = null; ui.chatGroup = null;
+  gameBannerMsg = '';
+  render();
+}
+function scoreboardHtml(game) {
+  const st = game.state || {};
+  return '<div class="scoreboard">' + game.players.map(p => {
+    const pts = st.scores ? (st.scores[p.code] || 0) : 0;
+    const wins = game.matchWins?.[p.code] || 0;
+    return `<span class="chip${st.turn === p.code
+      && st.status === 'playing' ? ' turn' : ''}">
+      ${esc(gameName(game, p.code))}: ${pts} نقطة${wins ? ' • فوز ' + wins : ''}
+      ${game.accepted.includes(p.code) ? '' : ' • بانتظار القبول'}</span>`;
+  }).join('') + '</div>';
+}
+const OKEY_RULES_HTML = `<details class="rules"><summary>📖 قواعد أوكي التركية</summary>
+106 قطع: 4 ألوان (أحمر/أسود/برتقالي/أخضر مزرق) أرقام 1-13 بنسختين
++ جوكران كاذبان. تُكشف قطعة <b>المؤشر</b>، و<b>الأوكي</b> هو قطعة نفس
+لون المؤشر برقمه +1 (بعد 13 يأتي 1) بنسختيه ويحل محل أي قطعة،
+و<b>الجوكر الكاذب</b> يحل محل وجه الأوكي فقط. البادئ يأخذ 15 قطعة
+ويرمي أولًا دون سحب، والباقون 14. في دورك اسحب من الرزمة أو خذ آخر
+قطعة مرمية، ثم ارمِ قطعة. <b>الإنهاء:</b> رتّب 14 قطعة مجموعات
+(3-4 نفس الرقم بألوان مختلفة) أو سلاسل (3+ نفس اللون متتالية؛
+12-13-1 صحيحة وتنتهي عند 1، و13-1-2 غير صحيحة) أو 7 أزواج
+(çift)، ثم ارمِ القطعة الأخيرة. <b>النقاط:</b> الفائز +100، وكل خاسر يخسر مجموع قيم قطعه
+(الرقم كما هو، والأوكي 25 والجوكر الكاذب بوجه الأوكي)؛ الإنهاء
+بالأزواج يضاعف الكل ×2، والإنهاء برمي الأوكي نفسه يضاعف ×2،
+ويجتمعان ×4. <b>gösterme:</b> قبل أول رمية، من بيده قطعة مطابقة
+للمؤشر يُظهرها فيأخذ +50. إن نفدت الكومة فتعادل. رتّب رفّك بالسحب أو لمس قطعتين للتبديل أو أزرار
+الفرز.</details>`;
+function renderGameView() {
+  const view = $('#gameView'); if (!view) return;
+  const game = ui.gameId && S.games[ui.gameId];
+  if (!game) { view.hidden = true; return; }
+  view.hidden = false; $('#tabs').hidden = true;
+  const m = G.GAME_KINDS[game.kind];
+  $('#gameTitle').textContent = m.icon + ' ' + m.label;
+  $('#gameSub').textContent = gameStatusText(game);
+  const body = $('#gameBody');
+  let html = scoreboardHtml(game);
+  if (game.status === 'invited') {
+    html += `<div class="card center"><p>${esc(gameName(game, game.host))}
+      يدعوك إلى «${m.label}» مع ${game.players.map(p =>
+        esc(gameName(game, p.code))).join('، ')}</p>
+      <button class="btn green" data-game-accept="${game.id}">قبول واللعب</button>
+      <button class="btn danger" data-game-decline="${game.id}">رفض</button></div>`;
+  } else if (game.status === 'waiting') {
+    html += `<div class="card center"><p>⏳ بانتظار قبول اللاعبين
+      (${game.accepted.length}/${game.players.length})…</p>
+      ${game.host === myCode() && game.accepted.length >= m.min
+        && game.accepted.length < game.players.length
+        ? `<button class="btn" data-game-start="${game.id}">
+           بدء بمن قبل الآن</button>` : ''}</div>`;
+  } else {
+    html += gameBoardHtml(game);
+    const st = game.state;
+    if (st && st.status === 'finished') {
+      html += `<div class="card center"><h3>${st.winner === 'draw'
+        ? 'تعادل 🤝' : st.winner === myCode() ? '🎉 فزت!'
+        : 'فاز ' + esc(gameName(game, st.winner))}</h3>
+        ${st.message ? '<p>' + esc(st.message) + '</p>' : ''}
+        ${game.pendingRematchBy && game.pendingRematchBy !== myCode()
+          ? '<p>طلب الطرف الآخر جولة جديدة — تقبل؟</p>' : ''}
+        <button class="btn green" data-game-rematch="${game.id}">
+          🔁 ${game.pendingRematchBy && game.pendingRematchBy !== myCode()
+            ? 'قبول الجولة الجديدة' : 'جولة جديدة'}</button>
+        ${game.pendingRematchBy && game.pendingRematchBy !== myCode()
+          ? `<button class="btn danger" data-game-decline="${game.id}">
+             رفض الجولة</button>` : ''}</div>`;
+    }
+  }
+  if (game.kind === 'okey') html += OKEY_RULES_HTML;
+  body.innerHTML = html;
+  wireOkeyDrag(game);
+  bindDrawCanvas(game);
+}
+function gameBoardHtml(game) {
+  const st = game.state;
+  if (!st) return '';
+  switch (game.kind) {
+    case 'tictactoe': {
+      const myMark = st.marks[myCode()];
+      return `<p class="center">أنت <b>${myMark}</b> — ${esc(gameStatusText(game))}</p>
+        <div class="gamegrid" style="grid-template-columns:repeat(3,1fr)">
+        ${st.board.map((v, i) => `<button data-gmove="cell" data-v="${i}"
+          class="${st.line?.includes(i) ? 'win' : ''}"
+          ${v || !isMyGameTurn(game) ? 'disabled' : ''}>${v === 'X' ? '❌' : v === 'O' ? '⭕' : ''}</button>`).join('')}
+        </div>`;
+    }
+    case 'connect4': {
+      return `<p class="center">أنت ${st.marks[myCode()] === 'R' ? '🔴' : '🟡'}
+        — اضغط أي عمود لإسقاط قرصك</p>
+        <div class="gamegrid c4grid">
+        ${st.board.map((v, i) => `<button data-gmove="col"
+          data-v="${i % G.C4_COLS}" class="${st.line?.includes(i) ? 'win' : ''}"
+          ${!isMyGameTurn(game) ? 'disabled' : ''}>${v === 'R' ? '🔴' : v === 'Y' ? '🟡' : '⚪'}</button>`).join('')}
+        </div>`;
+    }
+    case 'memory': {
+      const board = G.memoryBoard(st.seed);
+      return `<p class="center">${esc(gameStatusText(game))}
+        — المطابقة تمنح دورًا إضافيًا</p>
+        <div class="gamegrid memgrid">
+        ${board.map((sym, i) => {
+          const open = st.matched.includes(i) || st.flipped.includes(i);
+          return `<button data-gmove="mem" data-v="${i}"
+            class="${st.matched.includes(i) ? 'win' : ''}"
+            ${open || !isMyGameTurn(game) ? 'disabled' : ''}>${open ? sym : '❔'}</button>`;
+        }).join('')}</div>`;
+    }
+    case 'rps': {
+      const r = game.rps;
+      const last = st.lastRound
+        ? `<p class="center">الجولة ${st.lastRound.round}:
+           ${game.players.map(p => esc(gameName(game, p.code)) + ' '
+             + G.RPS_LABELS[st.lastRound.choices[p.code]]).join(' × ')}
+           — ${st.lastRound.winner === 'draw' ? 'تعادل'
+             : 'فاز ' + esc(gameName(game, st.lastRound.winner))}</p>` : '';
+      const waiting = r && r.myChoice
+        ? '<p class="center">⏳ اخترت ' + G.RPS_LABELS[r.myChoice]
+          + '، بانتظار الطرف الآخر (الاختياران ملتزم بهما بمشفّر قبل الكشف)</p>' : '';
+      return last + waiting + (st.status === 'playing' && !(r && r.myChoice)
+        ? `<div class="bigbtns">${G.RPS_CHOICES.map(c =>
+            `<button class="btn" data-gmove="rps" data-v="${c}">
+             ${G.RPS_LABELS[c]}</button>`).join('')}</div>
+           <p class="note center">الأفضل من خمس: أول من يفوز بثلاث جولات.
+           يُرسل التزام مشفّر باختيارك أولًا ثم يُكشف، فلا يستطيع أحد
+           تغيير اختياره بعد رؤية اختيارك.</p>` : '');
+    }
+    case 'dice': {
+      return game.players.map(p => {
+        const pos = st.positions[p.code] || 0;
+        return `<div class="dicetrack"><div class="lane">
+          <b style="min-width:90px">${esc(gameName(game, p.code))}</b>
+          <div class="bar"><div class="fill" style="width:${pos / G.DICE_TARGET * 100}%"></div></div>
+          <span>${pos}/${G.DICE_TARGET}</span></div></div>`;
+      }).join('')
+      + (st.lastRoll ? `<p class="center">🎲 رمى ${esc(gameName(game, st.lastRoll.code))}
+          فجاء ${st.lastRoll.value}${st.lastRoll.value === 6 ? ' — دور إضافي!' : ''}</p>` : '')
+      + (isMyGameTurn(game)
+        ? '<div class="bigbtns"><button class="btn" data-gmove="roll">🎲 ارمِ النرد</button></div>'
+        : `<p class="center">دور ${esc(gameName(game, st.turn))}…</p>`);
+    }
+    case 'wordguess': return wordguessHtml(game);
+    case 'quiz': return quizHtml(game);
+    case 'colorcards': return colorcardsHtml(game);
+    case 'okey': return okeyHtml(game);
+    default: return newGameHtml(game);
+  }
+}
+function wordguessHtml(game) {
+  const st = game.state;
+  const isHost = game.host === myCode();
+  const pattern = isHost && game.private?.word
+    ? [...game.private.word].map(ch =>
+        st.guessed.includes(ch) ? ch : 'ـ').join(' ')
+    : Array.from({ length: st.wordLength }, (_, i) => 'ـ').join(' ');
+  // النمط الحقيقي يأتي من الحروف الصحيحة المخمنة ومواضعها عند المضيف؛
+  // عند المخمّن نعرض الحروف الصحيحة المعروفة دون ترتيب الكلمة الكامل
+  // إن لم يبث المضيف المواضع. المضيف يبث pattern في الحالة العامة.
+  const shown = st.pattern || pattern;
+  const letters = 'ابتثجحخدذرزسشصضطظعغفقكلمنهويةؤئءآأإ';
+  const gallows = ['😀','😐','😟','😧','😨','😱','💀'][st.wrong.length] || '💀';
+  return `<p class="center">${gallows} أخطاء: ${st.wrong.length}/${G.WORDGUESS_MAX_WRONG}
+    ${st.wrong.length ? '— حروف خاطئة: ' + st.wrong.join(' ') : ''}</p>
+    <div class="wordpattern">${esc(shown)}</div>
+    ${isHost ? `<p class="center note">كلمتك السرية عندك فقط
+      (${esc(game.private?.word || '')}) ولا تُرسل للاعبين.</p>`
+    : st.status === 'playing' ? (isMyGameTurn(game)
+      ? '<p class="center">🎯 دورك: اختر حرفًا</p>'
+      : `<p class="center">دور ${esc(gameName(game, st.turn))}…</p>`) : ''}
+    ${!isHost && st.status === 'playing'
+      ? `<div class="lettergrid">${[...letters].map(ch =>
+          `<button data-gmove="letter" data-v="${ch}"
+            ${st.guessed.includes(ch) || st.wrong.includes(ch)
+              || !isMyGameTurn(game) ? 'disabled' : ''}>${ch}</button>`).join('')}
+         </div>` : ''}`;
+}
+function quizHtml(game) {
+  const st = game.state;
+  if (!quizBank) return '<p class="center">⏳ جارٍ تحميل بنك الأسئلة…</p>';
+  if (st.bankVersion !== quizBank.bankVersion)
+    return '<p class="center">⚠️ نسخة بنك الأسئلة مختلفة عند المضيف؛ '
+      + 'حدّث التطبيق للعب المسابقات.</p>';
+  const qid = st.questionIds[Math.min(st.qIndex, st.questionIds.length - 1)];
+  const q = quizBank.questions.find(x => x.id === qid);
+  if (!q) return '<p class="center">⚠️ سؤال غير موجود في البنك</p>';
+  const order = G.quizChoiceOrder(st.seed, q);
+  const myAns = game.quizMyAnswer && game.quizMyAnswer.qIndex === st.qIndex
+    ? game.quizMyAnswer.choice : null;
+  const secs = Math.max(0, Math.ceil((st.deadline - Date.now()) / 1000));
+  let head = `<p class="center">السؤال ${st.qIndex + 1}/${st.questionIds.length}
+    • ${esc(G.QUIZ_CATEGORIES[q.cat] || '')}
+    ${st.phase === 'question' ? '• ⏱ ' + secs + ' ثانية' : ''}</p>
+    <div class="card"><b style="font-size:20px">${esc(q.q)}</b></div>
+    <p class="muted center">أجاب: ${st.answered.map(c =>
+      esc(gameName(game, c))).join('، ') || 'لا أحد بعد'}</p>`;
+  const opts = order.map(origIdx => {
+    let cls = 'btn alt quizopt';
+    if (st.phase === 'reveal' || st.status === 'finished') {
+      if (origIdx === q.answer) cls = 'btn quizopt correct';
+      else if (origIdx === myAns) cls = 'btn quizopt wrong';
+    } else if (origIdx === myAns) cls = 'btn quizopt';
+    return `<button class="${cls}" data-gmove="quiz" data-v="${origIdx}"
+      ${myAns != null || st.phase !== 'question' ? 'disabled' : ''}>
+      ${esc(q.choices[origIdx])}${origIdx === myAns ? ' ✓ إجابتك' : ''}</button>`;
+  }).join('');
+  let tail = '';
+  if (st.phase === 'reveal' && st.reveal)
+    tail = `<p class="center">${game.players.map(p =>
+      esc(gameName(game, p.code)) + ': +' + (st.reveal.gained[p.code] || 0))
+      .join(' • ')}</p><p class="note center">السؤال التالي بعد لحظات…</p>`;
+  return head + opts + tail;
+}
+
+function cardLabel(card) {
+  return G.CARD_VALUE_LABELS[card.value] || card.value;
+}
+function colorcardsHtml(game) {
+  const st = game.state;
+  const hand = game.myHand || [];
+  const myTurn = isMyGameTurn(game);
+  const top = st.discardTop;
+  let html = `<div class="discardpile">
+    <div class="center"><div class="muted">البطاقة العليا</div>
+      <button class="playcard ${top.color}" disabled>${cardLabel(top)}<br>
+      <small>${G.CARD_COLOR_LABELS[top.color]}</small></button></div>
+    <div class="center"><div class="muted">اللون الحالي</div>
+      <b style="font-size:20px">${G.CARD_COLOR_LABELS[st.currentColor]}</b>
+      <div class="muted">الاتجاه ${st.direction === 1 ? '➡️' : '⬅️'}
+      • الرزمة ${st.deckCount}</div></div>
+    <div class="center"><div class="muted">بطاقات اللاعبين</div>
+      ${game.players.map(p => `<div>${esc(gameName(game, p.code))}:
+        ${st.counts[p.code]} 🃏</div>`).join('')}</div></div>`;
+  if (st.status === 'playing') {
+    html += myTurn
+      ? `<p class="center">🎯 دورك${st.drawnPending
+          ? ': العب البطاقة التي سحبتها إن أمكن أو مرّر' : ''}</p>`
+      : `<p class="center">دور ${esc(gameName(game, st.turn))}…</p>`;
+    if (game.pendingWild) {
+      html += `<p class="center">اختر لون البطاقة البرية:</p>
+        <div class="bigbtns">${G.CARD_COLORS.map(c =>
+          `<button class="btn" data-gmove="wildcolor" data-v="${c}">
+           ${G.CARD_COLOR_LABELS[c]}</button>`).join('')}</div>`;
+    }
+    html += `<div class="hand">${hand.map(card => {
+      const playable = myTurn && G.cardPlayable(card, top, st.currentColor);
+      return `<button class="playcard ${card.color}" data-gmove="card"
+        data-v="${card.id}" ${playable ? '' : 'disabled'}>
+        ${cardLabel(card)}<br><small>${G.CARD_COLOR_LABELS[card.color]}</small>
+        </button>`;
+    }).join('') || '<p class="muted">لا بطاقات في يدك</p>'}</div>`;
+    if (myTurn && !st.drawnPending)
+      html += `<div class="bigbtns"><button class="btn alt"
+        data-gmove="drawcard">🃏 اسحب بطاقة</button></div>`;
+    if (myTurn && st.drawnPending)
+      html += `<div class="bigbtns"><button class="btn alt"
+        data-gmove="passcard">تمرير الدور</button></div>`;
+    if (hand.length > 0 && hand.length <= 2
+        && !(st.calledLast || []).includes(myCode()))
+      html += `<div class="bigbtns"><button class="btn danger"
+        data-gmove="calllast">🃏 بطاقة أخيرة!</button></div>`;
+    html += `<p class="note center">طابِق اللون أو الرقم/النوع.
+      تخطي يتجاوز التالي، عكس يقلب الاتجاه (بلاعبين كالتخطي)،
+      +٢/+٤ يجعل التالي يسحب ويخسر دوره (لا تكديس).
+      نادِ «بطاقة أخيرة» قبل البقاء بواحدة وإلا سحبت بطاقتين.</p>`;
+  }
+  return html;
+}
+// ---------- أوكي: رف خشبي بصفين ----------
+function okeyTileHtml(tile, game, opts = {}) {
+  const st = game.state;
+  const isOkey = G.isOkeyTile(tile, st.okeyFace);
+  const label = G.isFalseJoker(tile) ? 'جوكر' : tile.num;
+  return `<button class="okeytile ${tile.color}${opts.small ? ' small' : ''}
+    ${isOkey ? ' okeymark' : ''}${game.okeySelected === tile.id ? ' selected' : ''}"
+    ${opts.drag ? `data-okey-tile="${tile.id}"` : 'disabled'}
+    title="${G.OKEY_COLOR_LABELS[tile.color]} ${G.isFalseJoker(tile) ? '' : tile.num}${isOkey ? ' — أوكي' : ''}">
+    ${label}<span class="star">★</span></button>`;
+}
+function okeyOrderedHand(game) {
+  const hand = game.myHand || [];
+  const byId = Object.fromEntries(hand.map(t => [t.id, t]));
+  let order = (game.okeyOrder || []).filter(id => byId[id]);
+  for (const t of hand) if (!order.includes(t.id)) order.push(t.id);
+  game.okeyOrder = order;
+  return order.map(id => byId[id]);
+}
+function okeyHtml(game) {
+  const st = game.state;
+  const hand = okeyOrderedHand(game);
+  const myTurn = isMyGameTurn(game);
+  const half = Math.ceil(hand.length / 2);
+  const rows = [hand.slice(0, half), hand.slice(half)];
+  let html = `<div class="okeytable">
+    <div class="center"><div class="muted">المؤشر</div>
+      ${okeyTileHtml(st.indicator, game, { small:true })}
+      <div class="muted">الأوكي: ${G.OKEY_COLOR_LABELS[st.okeyFace.color]}
+        ${st.okeyFace.num} ★</div></div>
+    <div class="center"><div class="muted">الرزمة (${st.pileCount})</div>
+      <button class="okeypile" data-gmove="okeydraw"
+        ${myTurn && st.phase === 'draw' ? '' : 'disabled'}>اسحب<br>🀄</button></div>
+    <div class="center"><div class="muted">آخر مرمية</div>
+      ${st.discardTop ? okeyTileHtml(st.discardTop, game, { small:true })
+        : '<div class="okeypile">لا شيء</div>'}
+      <div><button class="btn small alt" data-gmove="okeytake"
+        ${myTurn && st.phase === 'draw' && st.discardTop ? '' : 'disabled'}>
+        خذها</button></div></div>
+    <div class="center"><div class="muted">قطع اللاعبين ونقاطهم</div>
+      ${game.players.map(p => `<div>${esc(gameName(game, p.code))}:
+        ${st.counts[p.code]} قطعة • نقاط ${st.scores?.[p.code] || 0}
+        ${st.gosterme === p.code ? '• gösterme ✓' : ''}</div>`).join('')}
+    </div></div>`;
+  if (st.status === 'playing') {
+    html += myTurn
+      ? `<p class="center">🎯 دورك: ${st.phase === 'draw'
+          ? 'اسحب من الرزمة أو خذ آخر مرمية'
+          : 'اختر قطعة لرميها أو أنهِ اللعبة'}</p>`
+      : `<p class="center">دور ${esc(gameName(game, st.turn))}…</p>`;
+    const canGosterme = !st.gostermeCode && !st.discardCount
+      && hand.some(t => t.color === st.indicator.color
+        && t.num === st.indicator.num);
+    html += `<div class="bigbtns">
+      <button class="btn alt" data-gmove="okeysort" data-v="color">فرز بالألوان</button>
+      <button class="btn alt" data-gmove="okeysort" data-v="num">فرز بالأرقام</button>
+      <button class="btn alt" data-gmove="okeyhint">💡 ترتيب مقترح</button>
+      ${canGosterme ? `<button class="btn green" data-gmove="gosterme">
+        gösterme: عندي المؤشر (+50)</button>` : ''}
+      </div>`;
+    if (game.okeyHint)
+      html += `<div class="card"><b>ترتيب مقترح:</b>
+        ${game.okeyHint.map(group =>
+          `<div>${group.map(t => okeyTileHtml(t, game, { small:true })).join('')}</div>`).join('')}
+        </div>`;
+  }
+  html += `<div class="okeyrack">${rows.map(row =>
+    `<div class="okeyrow">${row.map(t =>
+      okeyTileHtml(t, game, { drag: st.status === 'playing' })).join('')}
+     </div>`).join('')}</div>
+    <p class="note center">رتّب رفّك: اسحب قطعة فوق أخرى، أو المس
+    قطعتين للتبديل. القطعة بإطار ذهبي هي الأوكي.</p>`;
+  if (st.status === 'playing' && myTurn && st.phase === 'discard') {
+    html += `<div class="bigbtns">
+      <button class="btn" data-gmove="okeydiscard"
+        ${game.okeySelected ? '' : 'disabled'}>ارمِ القطعة المختارة</button>
+      <button class="btn green" data-gmove="okeyfinish">
+        🏁 إنهاء (تحقق تلقائي من المجموعات)</button></div>`;
+  }
+  if (st.status === 'finished' && st.finishInfo) {
+    const fi = st.finishInfo;
+    html += `<div class="card"><b>مجموعات الإنهاء${fi.pairs
+      ? ' (أزواج çift ×2)' : ''}${fi.okeyDiscard
+      ? ' — رمي الأوكي ×2' : ''}:</b>
+      ${fi.melds.map(group => `<div>${group.map(t =>
+        okeyTileHtml(t, game, { small:true })).join('')}</div>`).join('')}
+      <div>القطعة الأخيرة: ${okeyTileHtml(fi.discard, game, { small:true })}</div>
+      </div>`;
+  }
+  return html;
+}
+/** سحب قطع الأوكي على الرف (لمس/فأرة) للتبديل، واللمس البسيط للاختيار. */
+function wireOkeyDrag(game) {
+  if (!game || game.kind !== 'okey') return;
+  document.querySelectorAll('[data-okey-tile]').forEach(el => {
+    el.onpointerdown = e => {
+      game._dragTile = el.dataset.okeyTile;
+      el.classList.add('dragging');
+      const up = ev => {
+        el.classList.remove('dragging');
+        const target = document.elementFromPoint(ev.clientX, ev.clientY)
+          ?.closest?.('[data-okey-tile]');
+        const fromId = game._dragTile;
+        game._dragTile = null;
+        document.removeEventListener('pointerup', up);
+        if (target && target.dataset.okeyTile !== fromId) {
+          okeySwap(game, fromId, target.dataset.okeyTile);
+          game._justDragged = true;
+          renderGameView();
+        }
+      };
+      document.addEventListener('pointerup', up);
+    };
+  });
+}
+function okeySwap(game, aId, bId) {
+  const order = game.okeyOrder || [];
+  const i = order.indexOf(aId), j = order.indexOf(bId);
+  if (i < 0 || j < 0) return;
+  [order[i], order[j]] = [order[j], order[i]];
+  game.okeyOrder = order; save();
+}
+function okeyTapTile(game, tileId) {
+  if (game._justDragged) { game._justDragged = false; return; }
+  if (game.okeySelected && game.okeySelected !== tileId) {
+    okeySwap(game, game.okeySelected, tileId);
+    game.okeySelected = tileId;
+  } else {
+    game.okeySelected = game.okeySelected === tileId ? null : tileId;
+  }
+  save(); renderGameView();
+}
+function okeyTryFinish(game) {
+  const hand = game.myHand || [];
+  if (hand.length !== 15) { alert('الإنهاء يحتاج 15 قطعة قبل الرمي الأخير'); return; }
+  // جرّب كل قطعة أخيرة: الحلّال يبحث تقسيم الباقي مجموعات/أزواج
+  const candidates = game.okeySelected
+    ? [hand.find(t => t.id === game.okeySelected), ...hand]
+    : hand;
+  for (const discard of candidates) {
+    if (!discard) continue;
+    const rest = hand.filter(t => t.id !== discard.id);
+    const melds = G.solveOkeyHand(rest, game.state.okeyFace);
+    if (melds) {
+      if (!confirm('ترتيب صحيح! الإنهاء برمي '
+        + (G.isFalseJoker(discard) ? 'الجوكر الكاذب'
+          : G.OKEY_COLOR_LABELS[discard.color] + ' ' + discard.num) + '؟'))
+        return;
+      game.okeyHint = melds;
+      doGameMove(game, { finish:{ discard: G.tileFaceStr(discard),
+          discardId: discard.id,
+          melds: melds.map(g => g.map(t => t.id)) },
+        finishTile: G.tileFaceStr(discard) });
+      return;
+    }
+  }
+  alert('لا يوجد ترتيب صحيح كامل بعد. رتّب قطعك مجموعات/سلاسل أو 7 أزواج ثم حاول.');
+}
+// ---------- أحداث الألعاب (تفويض واحد) ----------
+document.addEventListener('click', e => {
+  const tile = e.target.closest('[data-okey-tile]');
+  const open = ui.gameId && S.games[ui.gameId];
+  if (tile && open && open.kind === 'okey') {
+    okeyTapTile(open, tile.dataset.okeyTile); return;
+  }
+  const btn = e.target.closest('[data-game-new],[data-game-peer],'
+    + '[data-game-group],[data-game-open],[data-game-accept],'
+    + '[data-game-decline],[data-game-start],[data-game-rematch],'
+    + '[data-game-banner-dismiss],[data-gmove]');
+  if (!btn) return;
+  const d = btn.dataset;
+  if (d.gameNew) { openGameCreate({ kind: d.gameNew }); return; }
+  if (d.gamePeer) {
+    openGameCreate({ peer: d.gamePeer, peerName: d.name }); return;
+  }
+  if (d.gameGroup) {
+    const g = groupById(d.gameGroup);
+    if (g && !g.removed) openGameCreate({ group: g });
+    return;
+  }
+  if (d.gameBannerDismiss) { gameBannerMsg = ''; renderGameBanner(); return; }
+  const game = S.games[d.gameOpen || d.gameAccept || d.gameDecline
+    || d.gameStart || d.gameRematch] || open;
+  if (d.gameOpen) { openGame(d.gameOpen); return; }
+  if (!game) return;
+  if (d.gameAccept) { acceptGame(game); return; }
+  if (d.gameDecline) { declineGame(game); return; }
+  if (d.gameStart) { hostStartGame(game, true); return; }
+  if (d.gameRematch) { rematchGame(game); return; }
+  if (!d.gmove) return;
+  const v = d.v;
+  switch (d.gmove) {
+    case 'cell': doGameMove(game, { cell: Number(v) }); break;
+    case 'col': doGameMove(game, { col: Number(v) }); break;
+    case 'mem': doGameMove(game, { index: Number(v) }); break;
+    case 'rps': rpsChoose(game, v); break;
+    case 'roll': diceRoll(game); break;
+    case 'letter': doGameMove(game, { letter: v }); break;
+    case 'quiz': quizChoose(game, Number(v)); break;
+    case 'card': {
+      const card = (game.myHand || []).find(c => c.id === v);
+      if (card && card.color === 'wild') {
+        game.pendingWild = v; renderGameView();
+      } else doGameMove(game, { play: G.cardFace(card),
+          playId: card.id });
+      break;
+    }
+    case 'wildcolor': {
+      const cardId = game.pendingWild; game.pendingWild = null;
+      const wild = (game.myHand || []).find(c => c.id === cardId);
+      if (wild) doGameMove(game, { play: G.cardFace(wild),
+        playId: wild.id, color: v });
+      break;
+    }
+    case 'drawcard': doGameMove(game, { draw:true }); break;
+    case 'passcard': doGameMove(game, { pass:true }); break;
+    case 'calllast': doGameMove(game, { callLast:true }); break;
+    case 'okeydraw': doGameMove(game, { draw:'pile', drawPile:true }); break;
+    case 'okeytake': doGameMove(game, { draw:'discard', takeDiscard:true }); break;
+    case 'okeydiscard':
+      if (game.okeySelected) {
+        const tile = (game.myHand || [])
+          .find(t => t.id === game.okeySelected);
+        game.okeySelected = null;
+        game.okeyHint = null;
+        if (tile) doGameMove(game, { discard: G.tileFaceStr(tile),
+          discardId: tile.id });
+      }
+      break;
+    case 'okeyfinish': okeyTryFinish(game); break;
+    case 'gosterme': doGameMove(game, { gosterme:true }); break;
+    case 'selcell': {
+      const cell = Number(v);
+      if (game.selCell != null && game.selCell !== cell) {
+        const from = game.selCell; game.selCell = null;
+        if (!doGameMove(game, { from, to: cell })) {
+          game.selCell = cell; renderGameView();
+        }
+      } else {
+        game.selCell = game.selCell === cell ? null : cell;
+        renderGameView();
+      }
+      break;
+    }
+    case 'token': doGameMove(game, { token: Number(v) }); break;
+    case 'ludopass': doGameMove(game, { pass:true }); break;
+    case 'dir2048': doGameMove(game, { dir: v }); break;
+    case 'finish2048': doGameMove(game, { finish:true }); break;
+    case 'domtile': {
+      const st = game.state;
+      const [a, b] = v.split('-').map(Number);
+      if (!st.ends) doGameMove(game, { play: v, side:'R' });
+      else {
+        const canL = a === st.ends[0] || b === st.ends[0];
+        const canR = a === st.ends[1] || b === st.ends[1];
+        if (canL && canR && st.ends[0] !== st.ends[1]) {
+          game.pendingDomino = v; renderGameView();
+        } else if (canL || canR)
+          doGameMove(game, { play: v, side: canL ? 'L' : 'R' });
+        else alert('هذه القطعة لا تطابق أي طرف');
+      }
+      break;
+    }
+    case 'domino': {
+      const face = game.pendingDomino; game.pendingDomino = null;
+      if (face) doGameMove(game, { play: face, side: v });
+      break;
+    }
+    case 'domdraw': doGameMove(game, { draw:true }); break;
+    case 'dompass': doGameMove(game, { pass:true }); break;
+    case 'sudcell': game.selCell = Number(v); renderGameView(); break;
+    case 'suddigit':
+      if (game.selCell != null)
+        doGameMove(game, { cell: game.selCell, digit: Number(v) });
+      break;
+    case 'crosscell': game.selCell = Number(v); renderGameView(); break;
+    case 'crossletter':
+      if (game.selCell != null)
+        doGameMove(game, { cell: game.selCell, letter: v });
+      break;
+    case 'battleorient':
+      game.battleHoriz = game.battleHoriz === false;
+      renderGameView(); break;
+    case 'battlereset':
+      game.battleDraft = '.'.repeat(64); game.battleShipIdx = 0;
+      save(); renderGameView(); break;
+    case 'battleplace': {
+      const lengths = [3, 3, 2];
+      const idx = game.battleShipIdx || 0;
+      if (idx >= 3) break;
+      const start = Number(v), len = lengths[idx];
+      const horiz = game.battleHoriz !== false;
+      const draft = [...(game.battleDraft || '.'.repeat(64))];
+      const cells = [];
+      for (let i = 0; i < len; i++) {
+        const r = Math.floor(start / 8) + (horiz ? 0 : i);
+        const c = start % 8 + (horiz ? i : 0);
+        if (r > 7 || c > 7) { cells.length = 0; break; }
+        cells.push(r * 8 + c);
+      }
+      // لا تلامس مع سفينة سابقة
+      const touches = cells.some(cell => {
+        const r = Math.floor(cell / 8), c = cell % 8;
+        return [[0,0],[-1,0],[1,0],[0,-1],[0,1]].some(([dr, dc]) => {
+          const r2 = r + dr, c2 = c + dc;
+          return r2 >= 0 && r2 < 8 && c2 >= 0 && c2 < 8
+            && draft[r2 * 8 + c2] === 'S';
+        });
+      });
+      if (!cells.length || touches) {
+        alert('موضع غير صالح: السفينة تخرج عن اللوحة أو تلامس أخرى');
+        break;
+      }
+      for (const cell of cells) draft[cell] = 'S';
+      game.battleDraft = draft.join('');
+      game.battleShipIdx = idx + 1;
+      save(); renderGameView();
+      break;
+    }
+    case 'battlecommit': {
+      game.battleSalt = randomSalt();
+      save();
+      doGameMove(game, { hash: G.sha256HexSync(
+        game.battleDraft + ':' + game.battleSalt) }, 'commit');
+      break;
+    }
+    case 'battleshot': doGameMove(game, { cell: Number(v) }); break;
+    case 'drawclear': doGameMove(game, { clear:true }); break;
+    case 'ask': {
+      const input = document.getElementById('askInput');
+      doGameMove(game, { ask: v,
+        text: input ? input.value.trim() : '' });
+      break;
+    }
+    case 'skipquestions':
+      doGameMove(game, { skipQuestions:true }); break;
+    case 'vote': doGameMove(game, { vote: v }); break;
+    case 'outguess': doGameMove(game, { guess: v }); break;
+    case 'guess': {
+      const input = document.getElementById('guessInput');
+      const text = input ? input.value.trim() : '';
+      if (text) doGameMove(game, { guess: text });
+      break;
+    }
+    case 'okeysort': {
+      const hand = [...(game.myHand || [])];
+      const colorIdx = c => G.OKEY_COLORS.indexOf(c);
+      hand.sort((a, b) => v === 'color'
+        ? colorIdx(a.color) - colorIdx(b.color) || a.num - b.num
+        : a.num - b.num || colorIdx(a.color) - colorIdx(b.color));
+      game.okeyOrder = hand.map(t => t.id); save(); renderGameView();
+      break;
+    }
+    case 'okeyhint': {
+      const hand = game.myHand || [];
+      let hint = null;
+      if (hand.length === 15) {
+        for (const discard of hand) {
+          hint = G.solveOkeyHand(hand.filter(t => t.id !== discard.id),
+            game.state.okeyFace);
+          if (hint) break;
+        }
+      } else if (hand.length === 14) {
+        hint = G.solveOkeyHand(hand, game.state.okeyFace);
+      }
+      game.okeyHint = hint;
+      if (!hint) alert('لا ترتيب كامل صحيح في يدك بعد — جرّب الفرز ورتّب يدويًا.');
+      renderGameView();
+      break;
+    }
+  }
+});
+$('#gameBackBtn').onclick = () => { ui.gameId = null; ui.tab = 'games'; render(); };
+$('#gameQuitBtn').onclick = () => {
+  const game = ui.gameId && S.games[ui.gameId];
+  if (game && confirm('إنهاء لعبة «' + G.GAME_KINDS[game.kind].label
+      + '» عند جميع اللاعبين ومسح حالتها المحفوظة؟')) quitGame(game);
+};
+
+// ---------- واجهات الألعاب الإضافية ----------
+const CHESS_GLYPH = { K:'♔',Q:'♕',R:'♖',B:'♗',N:'♘',P:'♙',
+  k:'♚',q:'♛',r:'♜',b:'♝',n:'♞',p:'♟' };
+function gridHtml(cols, cells, cls = '') {
+  return `<div class="gamegrid smallgrid ${cls}"
+    style="grid-template-columns:repeat(${cols},1fr)">${cells}</div>`;
+}
+function newGameHtml(game) {
+  const st = game.state, me = myCode(), myTurn = isMyGameTurn(game);
+  const turnNote = st.status === 'playing'
+    ? (myTurn ? '<p class="center">🎯 دورك</p>'
+      : `<p class="center">دور ${esc(gameName(game, st.turn))}…</p>`) : '';
+  switch (game.kind) {
+    case 'gomoku':
+      return turnNote + gridHtml(15, [...st.boardText].map((v, i) =>
+        `<button data-gmove="cell" data-v="${i}"
+          class="${i === st.lastCell ? 'win' : ''}"
+          ${v !== '.' || !myTurn ? 'disabled' : ''}>${v === 'X' ? '⚫'
+            : v === 'O' ? '⚪' : ''}</button>`).join(''));
+    case 'snakes':
+      return game.players.map(p => `<div class="dicetrack"><div class="lane">
+        <b style="min-width:90px">${esc(gameName(game, p.code))}</b>
+        <div class="bar"><div class="fill"
+          style="width:${(st.positions[p.code] || 0)}%"></div></div>
+        <span>${st.positions[p.code] || 0}/100</span></div></div>`).join('')
+        + (st.lastRoll ? `<p class="center">🎲 رمى ${esc(gameName(game,
+            st.lastRoll.code))} فجاء ${st.lastRoll.value}</p>` : '')
+        + (myTurn ? '<div class="bigbtns"><button class="btn" data-gmove="roll">🎲 ارمِ النرد</button></div>' : turnNote);
+    case 'checkers':
+    case 'chess': {
+      const isChess = game.kind === 'chess';
+      const legal = myTurn ? (isChess
+        ? G.chessLegalMoves(st.boardText, me === st.whiteCode)
+        : G.checkersMoves(st.boardText, st.marks[me], st.mustFrom)) : [];
+      const dests = legal.filter(m => m.from === game.selCell)
+        .map(m => m.to);
+      const label = v => isChess ? (CHESS_GLYPH[v] || '')
+        : v === 'r' ? '🔴' : v === 'R' ? '👑' : v === 'b' ? '⚫'
+        : v === 'B' ? '♛' : '';
+      return turnNote + (isChess && st.check
+          ? '<p class="center">⚠️ كش!</p>' : '')
+        + gridHtml(8, [...st.boardText].map((v, i) => {
+          const dark = (Math.floor(i / 8) + i % 8) % 2 === 1;
+          return `<button data-gmove="selcell" data-v="${i}"
+            class="${dests.includes(i) ? 'win' : ''}"
+            style="${dark ? 'background:var(--border)' : ''}
+              ${i === game.selCell ? 'outline:3px solid var(--accent)' : ''}"
+            ${myTurn ? '' : 'disabled'}>${label(v)}</button>`;
+        }).join(''))
+        + `<p class="note center">${isChess
+          ? 'شطرنج قانوني عدا التبييت والأسر بالتجاوز، والترقية لوزير تلقائيًا. اضغط قطعتك ثم وجهتها.'
+          : 'الأسر إلزامي، والأسر المتسلسل يكمل بنفس القطعة. اضغط قطعتك ثم وجهتها.'}</p>`;
+    }
+    case 'ludo':
+      return game.players.map(p => `<p class="center">
+        ${esc(gameName(game, p.code))}: ${(st.tokens[p.code] || [])
+          .map(t => t === -1 ? '🏠' : t === 40 ? '🏁' : '📍' + t)
+          .join(' ')}</p>`).join('')
+        + (st.lastRoll ? `<p class="center">🎲 ${st.lastRoll.value}</p>` : '')
+        + (myTurn && !st.pendingRoll
+          ? '<div class="bigbtns"><button class="btn" data-gmove="roll">🎲 ارمِ النرد</button></div>'
+          : myTurn && st.pendingRoll
+          ? `<p class="center">رميت ${st.pendingRoll} — اختر قطعة (الخروج من البيت بـ6):</p>
+             <div class="bigbtns">${[0,1].map(i =>
+               `<button class="btn" data-gmove="token" data-v="${i}">قطعة ${i + 1}</button>`).join('')}
+             <button class="btn alt" data-gmove="ludopass">تمرير</button></div>`
+          : turnNote);
+    case 'race2048': {
+      const secs = Math.max(0, Math.ceil((st.deadline - Date.now()) / 1000));
+      const myGrid = st.grids[me] || Array(16).fill(0);
+      return `<p class="center">⏱ ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}
+        • نقاطك ${st.scores[me] || 0}</p>`
+        + gridHtml(4, myGrid.map(v =>
+          `<button disabled>${v || ''}</button>`).join(''), 'grid2048')
+        + `<div class="bigbtns">
+          <button class="btn" data-gmove="dir2048" data-v="U">⬆️</button></div>
+          <div class="bigbtns">
+          <button class="btn" data-gmove="dir2048" data-v="L">⬅️</button>
+          <button class="btn" data-gmove="dir2048" data-v="D">⬇️</button>
+          <button class="btn" data-gmove="dir2048" data-v="R">➡️</button></div>`
+        + (secs === 0 && st.status === 'playing'
+          ? '<div class="bigbtns"><button class="btn green" data-gmove="finish2048">🏁 إنهاء السباق</button></div>' : '');
+    }
+    case 'dominoes': {
+      const hand = game.myHand || [];
+      return `<p class="center">السلسلة: ${st.chain.join(' | ') || '—'}
+        ${st.ends ? `• الطرفان ${st.ends[0]} و${st.ends[1]}` : ''}
+        • البنك ${st.boneyardCount}</p>`
+        + game.players.map(p => `<p class="center muted">
+          ${esc(gameName(game, p.code))}: ${st.counts[p.code]} قطعة</p>`).join('')
+        + turnNote
+        + (game.pendingDomino
+          ? `<p class="center">العب ${game.pendingDomino} على أي طرف؟</p>
+             <div class="bigbtns">
+             <button class="btn" data-gmove="domino" data-v="L">يسار (${st.ends[0]})</button>
+             <button class="btn" data-gmove="domino" data-v="R">يمين (${st.ends[1]})</button></div>` : '')
+        + `<div class="hand">${hand.map(t =>
+            `<button class="playcard" data-gmove="domtile"
+              data-v="${t.a}-${t.b}" ${myTurn ? '' : 'disabled'}>
+              ${t.a}•${t.b}</button>`).join('')
+            || '<p class="muted">لا قطع في يدك</p>'}</div>`
+        + (myTurn ? `<div class="bigbtns">
+            <button class="btn alt" data-gmove="domdraw">🁢 اسحب من البنك</button>
+            <button class="btn alt" data-gmove="dompass">تمرير</button></div>` : '');
+    }
+    case 'sudoku': {
+      const mine = {};
+      for (const o of game.myHand || []) mine[o.cell] = o.digit;
+      return `<p class="center">حللت ${Object.keys(mine).length}/${st.totalBlanks}
+        • الصحيح +10 والخاطئ -5</p>`
+        + gridHtml(9, [...st.puzzle].map((v, i) =>
+          `<button data-gmove="sudcell" data-v="${i}"
+            class="${i === game.selCell ? 'win' : ''}"
+            style="${(Math.floor(i / 27) + Math.floor(i % 9 / 3)) % 2
+              ? 'background:var(--border)' : ''}">
+            ${v !== '0' ? v : mine[i] || ''}</button>`).join(''))
+        + `<div class="bigbtns">${[1,2,3,4,5,6,7,8,9].map(d =>
+            `<button class="btn alt" data-gmove="suddigit"
+              data-v="${d}">${d}</button>`).join('')}</div>`;
+    }
+    case 'crossword':
+      return `<p class="center">${st.clues.map(esc).join('<br>')}</p>`
+        + gridHtml(5, [...st.grid].map((v, i) =>
+          `<button data-gmove="crosscell" data-v="${i}"
+            class="${i === game.selCell ? 'win' : ''}"
+            ${v === '#' ? 'disabled style="background:var(--border)"' : ''}>
+            ${v === '.' || v === '#' ? '' : v}</button>`).join(''))
+        + `<div class="lettergrid">${[...'ابتثجحخدذرزسشصضطظعغفقكلمنهوية']
+            .map(ch => `<button data-gmove="crossletter"
+              data-v="${ch}">${ch}</button>`).join('')}</div>`;
+    case 'battleship': {
+      const foe = game.players.find(p => p.code !== me);
+      const myShots = st.shots[me] || [], myHits = st.hits[me] || [];
+      const foeShots = foe ? st.shots[foe.code] || [] : [];
+      const foeHits = foe ? st.hits[foe.code] || [] : [];
+      const draft = game.battleDraft || '.'.repeat(64);
+      let html = '';
+      if (st.phase === 'place') {
+        html += `<p class="center">موضّع سفنك (3 ثم 3 ثم 2، لا تتلامس
+          أفقيًا/عموديًا). اضغط خلية لبدء السفينة ${game.battleShipIdx || 0}
+          ${st.commits[me] ? '— تم الالتزام ✅ بانتظار الخصم' : ''}</p>
+          <div class="bigbtns"><button class="btn alt"
+            data-gmove="battleorient">${game.battleHoriz === false
+              ? 'عمودي ↕️' : 'أفقي ↔️'}</button>
+          <button class="btn alt" data-gmove="battlereset">مسح</button>
+          <button class="btn green" data-gmove="battlecommit"
+            ${(game.battleShipIdx || 0) < 3 || st.commits[me]
+              ? 'disabled' : ''}>⚓ تأكيد التموضع</button></div>`
+          + gridHtml(8, [...draft].map((v, i) =>
+            `<button data-gmove="battleplace" data-v="${i}"
+              ${st.commits[me] ? 'disabled' : ''}>${v === 'S'
+                ? '🚢' : ''}</button>`).join(''));
+      } else {
+        html += turnNote
+          + `<p class="center">لوحة الخصم (إصاباتك ${myHits.length}/8):</p>`
+          + gridHtml(8, Array.from({ length:64 }, (_, i) =>
+            `<button data-gmove="battleshot" data-v="${i}"
+              ${myTurn && !st.pendingShot && !myShots.includes(i)
+                ? '' : 'disabled'}>${myHits.includes(i) ? '💥'
+                : myShots.includes(i) ? '•' : ''}</button>`).join(''))
+          + `<p class="center">لوحتك (إصابات الخصم ${foeHits.length}/8):</p>`
+          + gridHtml(8, [...draft].map((v, i) =>
+            `<button disabled>${foeHits.includes(i) ? '💥'
+              : foeShots.includes(i) ? '•'
+              : v === 'S' ? '🚢' : ''}</button>`).join(''));
+        if (st.phase === 'reveal')
+          html += '<p class="center">⏳ كشف التموضع للتحقق…</p>';
+      }
+      return html;
+    }
+    case 'drawguess': {
+      const isDrawer = st.drawerCode === me;
+      const secs = Math.max(0, Math.ceil((st.deadline - Date.now()) / 1000));
+      const svg = `<svg viewBox="0 0 1000 1000" class="drawsvg"
+        style="width:100%;max-width:420px;aspect-ratio:1;background:var(--card);border:2px solid var(--border);border-radius:14px">
+        ${st.strokes.map(s => `<polyline fill="none"
+          stroke="${esc(s.color)}" stroke-width="${s.width * 4}"
+          stroke-linecap="round" points="${s.points.reduce(
+            (acc, n, i) => acc + (i % 2 ? n + ' ' : n + ','), '')}"/>`)
+          .join('')}</svg>`;
+      return `<p class="center">${isDrawer
+          ? '🎨 ارسم: <b>' + esc(game.private?.word || '') + '</b>'
+          : 'خمّن ما يرسمه المضيف (' + st.wordLength + ' حروف)'}
+        • ⏱ ${secs} ثانية</p>`
+        + `<div class="center">${svg}</div>`
+        + (isDrawer && st.status === 'playing'
+          ? `<canvas id="drawCanvas" width="420" height="420"
+               style="width:100%;max-width:420px;aspect-ratio:1;touch-action:none;border:2px dashed var(--accent);border-radius:14px"></canvas>
+             <div class="bigbtns"><button class="btn alt"
+               data-gmove="drawclear">مسح الرسم</button></div>`
+          : st.status === 'playing'
+          ? `<div class="row"><input type="text" id="guessInput"
+               placeholder="تخمينك…" maxlength="20">
+             <button class="btn" data-gmove="guess">تخمين</button></div>` : '')
+        + st.guesses.map(g => `<p class="center muted">
+            ${esc(gameName(game, g.code))}: ${esc(g.text)}
+            ${g.correct ? '✅' : ''}</p>`).join('')
+        + (st.revealedWord
+          ? `<p class="center">الكلمة: <b>${esc(st.revealedWord)}</b></p>` : '');
+    }
+    case 'outsider': {
+      const hand = (game.myHand || [])[0] || {};
+      let html = `<p class="center">القسم: <b>${esc(st.categoryLabel || '')}</b><br>
+        ${hand.outsider ? '🕵️ أنت <b>برا السالفة</b>! تظاهر أنك تعرف الكلمة.'
+          : hand.word ? 'الكلمة السرية: <b>' + esc(hand.word) + '</b>'
+          : '⏳ بانتظار كلمتك السرية…'}</p>`;
+      html += st.questions.map(q => `<p class="center muted">
+        ${esc(gameName(game, q.from))} ← ${esc(gameName(game, q.to))}
+        ${q.text ? ': ' + esc(q.text) : ''}</p>`).join('');
+      if (st.phase === 'question') {
+        html += myTurn
+          ? `<p class="center">🎯 دورك: اسأل لاعبًا (صوتًا/دردشة أيضًا):</p>
+             <input type="text" id="askInput" maxlength="120"
+               placeholder="سؤالك (اختياري)">
+             <div class="bigbtns">${game.players
+               .filter(p => p.code !== me).map(p =>
+                 `<button class="btn alt" data-gmove="ask"
+                   data-v="${p.code}">اسأل ${esc(gameName(game, p.code))}</button>`).join('')}</div>`
+          : turnNote;
+        if (game.host === me)
+          html += `<div class="bigbtns"><button class="btn"
+            data-gmove="skipquestions">⏭️ إلى التصويت</button></div>`;
+      } else if (st.phase === 'vote') {
+        html += `<p class="center">🗳️ صوّت: من برا السالفة؟
+          (صوّت ${(st.voted || []).length}/${game.players.length})</p>`;
+        if (!(st.voted || []).includes(me))
+          html += `<div class="bigbtns">${game.players
+            .filter(p => p.code !== me).map(p =>
+              `<button class="btn alt" data-gmove="vote"
+                data-v="${p.code}">${esc(gameName(game, p.code))}</button>`).join('')}</div>`;
+      } else if (st.phase === 'guess') {
+        html += `<p class="center">كُشف ${esc(gameName(game,
+          st.outsiderCode))}! يخمّن الكلمة الآن…</p>`;
+        if (me === st.outsiderCode)
+          html += `<div class="bigbtns">${(st.options || []).map(w =>
+            `<button class="btn" data-gmove="outguess"
+              data-v="${esc(w)}">${esc(w)}</button>`).join('')}</div>`;
+      }
+      if (st.revealedWord)
+        html += `<p class="center">الكلمة كانت: <b>${esc(st.revealedWord)}</b>
+          • اللي برا: ${esc(gameName(game, st.outsiderCode))}</p>`;
+      return html;
+    }
+    default: return '';
+  }
+}
+function bindDrawCanvas(game) {
+  const canvas = document.getElementById('drawCanvas');
+  if (!canvas || canvas.dataset.bound) return;
+  canvas.dataset.bound = '1';
+  const ctx = canvas.getContext('2d');
+  let drawing = false, points = [];
+  const pos = e => {
+    const r = canvas.getBoundingClientRect();
+    return [Math.round((e.clientX - r.left) / r.width * 1000),
+      Math.round((e.clientY - r.top) / r.height * 1000)];
+  };
+  canvas.addEventListener('pointerdown', e => {
+    drawing = true; points = pos(e);
+    canvas.setPointerCapture(e.pointerId);
+  });
+  canvas.addEventListener('pointermove', e => {
+    if (!drawing) return;
+    const p = pos(e);
+    const last = points.slice(-2);
+    if (Math.abs(p[0] - last[0]) + Math.abs(p[1] - last[1]) < 12)
+      return;
+    points.push(...p);
+    ctx.strokeStyle = '#000'; ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(last[0] / 1000 * 420, last[1] / 1000 * 420);
+    ctx.lineTo(p[0] / 1000 * 420, p[1] / 1000 * 420);
+    ctx.stroke();
+    if (points.length >= 200) {
+      doGameMove(game, { stroke:{ points, color:'#000', width:4 } });
+      points = p;
+    }
+  });
+  const end = () => {
+    if (!drawing) return;
+    drawing = false;
+    if (points.length >= 4)
+      doGameMove(game, { stroke:{ points, color:'#000', width:4 } });
+    points = [];
+  };
+  canvas.addEventListener('pointerup', end);
+  canvas.addEventListener('pointercancel', end);
+}
+/** سفن حربية: رد تلقائي على طلقة الخصم وكشف تلقائي في النهاية. */
+function battleshipAuto(game) {
+  const st = game.state;
+  if (!st || game.kind !== 'battleship') return;
+  if (st.phase === 'battle' && st.pendingShot
+      && st.pendingShot.by !== myCode() && game.battleDraft) {
+    const cell = st.pendingShot.cell;
+    doGameMove(game, { answer:true,
+      hit: game.battleDraft[cell] === 'S' });
+  }
+  if (st.phase === 'reveal' && game.battleDraft && game.battleSalt
+      && !(st.reveals || {})[myCode()]) {
+    doGameMove(game, { placement: game.battleDraft,
+      salt: game.battleSalt });
+  }
+}
 
 // ---------- بدء ----------
 if (!S.name) {

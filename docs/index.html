@@ -166,6 +166,65 @@ button{min-height:44px}
   #callsList .card,#chatList .card,#contactsList .card{margin-bottom:0}
   #contactsList .card:first-child{grid-column:1/-1}
 }
+
+/* الألعاب: أهداف لمس كبيرة ولوحات عربية RTL */
+#gameBanner{position:fixed;top:calc(8px + env(safe-area-inset-top));left:calc(12px + env(safe-area-inset-left));right:calc(12px + env(safe-area-inset-right));z-index:11;background:var(--card);border:2px solid var(--teal2);border-radius:16px;padding:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;box-shadow:0 4px 18px rgba(0,0,0,.18)}
+#gameBanner[hidden]{display:none}
+#gameBanner span{flex:1;min-width:160px;font-size:17px;font-weight:bold}
+#gameView{position:fixed;top:var(--vvtop);left:0;right:0;height:100vh;height:-webkit-fill-available;height:100dvh;height:var(--vvh);background:var(--bg);z-index:7;display:flex;flex-direction:column}
+#gameView[hidden]{display:none}
+#gameBody{flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:14px calc(14px + env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left));max-width:920px;width:100%;margin:0 auto}
+.gamegrid{display:grid;gap:8px;margin:12px auto;max-width:420px}
+.gamegrid button{min-height:64px;font-size:34px;border-radius:14px;border:2px solid var(--border);background:var(--card);color:var(--text);cursor:pointer}
+.gamegrid button:disabled{opacity:.85;cursor:default}
+.gamegrid button.win{border-color:#2e7d32;background:#c8e6c9}
+.smallgrid{gap:2px;max-width:440px}
+.smallgrid button{min-height:0;aspect-ratio:1;font-size:15px;padding:0;border-radius:6px}
+.grid2048 button{font-size:22px;font-weight:bold}
+html[data-theme=dark] .gamegrid button.win{background:#1b5e20}
+.c4grid{grid-template-columns:repeat(7,1fr);max-width:460px;direction:ltr}
+.c4grid button{min-height:52px;font-size:26px;border-radius:50%;padding:0}
+.memgrid{grid-template-columns:repeat(4,1fr)}
+.scoreboard{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+.scoreboard .chip{background:var(--card);border:1px solid var(--border);border-radius:999px;padding:7px 13px;font-size:16px}
+.scoreboard .chip.turn{border-color:var(--teal2);font-weight:bold}
+.bigbtns{display:flex;gap:10px;flex-wrap:wrap;justify-content:center;margin:14px 0}
+.bigbtns .btn{flex:1;min-width:120px;padding:16px;font-size:19px}
+.quizopt{display:block;width:100%;text-align:right;margin:8px 0;padding:16px;font-size:18px}
+.quizopt.correct{background:#2e7d32;color:#fff}
+.quizopt.wrong{background:var(--red);color:#fff}
+.lettergrid{display:flex;flex-wrap:wrap;gap:7px;justify-content:center;margin:12px 0}
+.lettergrid button{min-width:52px;min-height:52px;font-size:21px;border-radius:12px;border:2px solid var(--border);background:var(--card);color:var(--text);cursor:pointer}
+.lettergrid button:disabled{opacity:.4}
+.wordpattern{font-size:38px;letter-spacing:4px;text-align:center;font-weight:bold;margin:14px 0;overflow-wrap:anywhere}
+.dicetrack{margin:10px 0}
+.dicetrack .lane{display:flex;align-items:center;gap:8px;margin:6px 0}
+.dicetrack .bar{flex:1;height:20px;background:var(--border);border-radius:999px;overflow:hidden}
+.dicetrack .fill{height:100%;background:var(--teal2)}
+.hand{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin:12px 0}
+.playcard{min-width:64px;min-height:92px;border-radius:14px;border:3px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,.25);color:#fff;font-size:20px;font-weight:bold;cursor:pointer;padding:6px}
+.playcard:disabled{opacity:.45;cursor:default}
+.playcard.red{background:#c62828}.playcard.yellow{background:#f9a825;color:#212121}
+.playcard.green{background:#2e7d32}.playcard.blue{background:#1565c0}
+.playcard.wild{background:linear-gradient(135deg,#c62828 0 25%,#f9a825 25% 50%,#2e7d32 50% 75%,#1565c0 75%)}
+.discardpile{display:flex;gap:14px;align-items:center;justify-content:center;margin:12px 0;flex-wrap:wrap}
+/* أوكي: رف خشبي بصفين وقطع كريمية بأرقام ملونة ونجمة صغيرة (فن أصلي) */
+.okeyrack{background:linear-gradient(180deg,#8d5a33,#6d4423 55%,#59371c);border-radius:16px;padding:14px 10px 10px;box-shadow:inset 0 2px 0 rgba(255,255,255,.25),inset 0 -10px 18px rgba(0,0,0,.35);margin:12px 0}
+.okeyrow{display:flex;gap:5px;justify-content:flex-start;flex-wrap:nowrap;overflow-x:auto;padding:6px 2px;min-height:76px;border-bottom:6px solid rgba(0,0,0,.28);border-radius:8px;direction:ltr}
+.okeyrow:last-child{border-bottom:0}
+.okeytile{flex:none;width:46px;height:66px;border-radius:8px;border:1px solid #d8c9a3;background:linear-gradient(180deg,#fffbe9,#f3e7c3);box-shadow:0 3px 5px rgba(0,0,0,.35),inset 0 1px 0 #fff;cursor:pointer;position:relative;font-size:24px;font-weight:bold;padding:4px 0 0;color:#212121;touch-action:none;user-select:none;-webkit-user-select:none}
+.okeytile .star{display:block;font-size:13px;line-height:1;margin-top:2px}
+.okeytile.red{color:#c62828}.okeytile.black{color:#212121}
+.okeytile.orange{color:#e65100}.okeytile.teal{color:#00796b}
+.okeytile.false{color:#6a1b9a}
+.okeytile.selected{outline:4px solid var(--teal2);transform:translateY(-8px)}
+.okeytile.okeymark{box-shadow:0 0 0 3px #f9a825,0 3px 5px rgba(0,0,0,.35)}
+.okeytile.dragging{opacity:.55}
+.okeytile.small{width:38px;height:54px;font-size:19px;cursor:default}
+.okeytable{display:flex;gap:16px;align-items:center;justify-content:center;flex-wrap:wrap;margin:12px 0}
+.okeypile{width:52px;height:74px;border-radius:9px;border:2px dashed var(--muted);background:var(--card);color:var(--text);font-size:15px;cursor:pointer;padding:4px}
+details.rules{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:12px;margin:12px 0;line-height:2}
+details.rules summary{font-weight:bold;cursor:pointer;font-size:17px}
 </style>
 </head>
 <body>
@@ -179,6 +238,7 @@ button{min-height:44px}
 
   <section data-view="calls"><h2>سجل المكالمات</h2><div id="callsList"></div></section>
   <section data-view="chat" hidden><h2>الدردشة</h2><div id="chatList"></div></section>
+  <section data-view="games" hidden><h2>🎮 الألعاب</h2><div id="gamesList"></div></section>
   <section data-view="contacts" hidden><h2>جهات الاتصال</h2><div id="contactsList"></div>
     <div class="card note">
       <b>تثبيت التطبيق على آيفون:</b> افتح هذه الصفحة في سفاري، اضغط زر المشاركة
@@ -195,6 +255,7 @@ button{min-height:44px}
 </main>
 
 <div id="callBar" hidden></div>
+<div id="gameBanner" hidden></div>
 <div id="videoStage" hidden>
   <video id="remoteVideo" autoplay playsinline muted hidden></video>
   <video id="localVideo" autoplay playsinline muted hidden></video>
@@ -206,6 +267,7 @@ button{min-height:44px}
     <button class="btn alt" id="backBtn">رجوع</button>
     <div class="who"><b id="chatTitle"></b><div class="muted" id="chatPresence"></div></div>
     <button class="btn alt" id="chatGroupBtn" hidden>👥 الأعضاء</button>
+    <button class="btn alt" id="chatGameBtn" title="دعوة إلى لعبة">🎮 لعبة</button>
     <button class="btn danger" id="chatBlockBtn">🚫 حظر</button>
     <button class="btn" id="chatCallBtn">📞 اتصال</button>
   </div>
@@ -234,9 +296,19 @@ button{min-height:44px}
 <nav id="tabs">
   <button data-tab="calls" class="active">🕐 المكالمات</button>
   <button data-tab="chat">💬 الدردشة</button>
+  <button data-tab="games">🎮 الألعاب</button>
   <button data-tab="contacts">👥 الجهات</button>
 </nav>
 
+
+<div id="gameView" hidden>
+  <div class="chathead">
+    <button class="btn alt" id="gameBackBtn">رجوع</button>
+    <div class="who"><b id="gameTitle">🎮 لعبة</b><div class="muted" id="gameSub"></div></div>
+    <button class="btn danger" id="gameQuitBtn">إنهاء اللعبة</button>
+  </div>
+  <div id="gameBody"></div>
+</div>
 
 <div id="groupStage" hidden>
   <h2 id="groupStageTitle">👥 مكالمة جماعية</h2>

@@ -1,0 +1,2249 @@
+// «اتصالنا» — منطق الألعاب التسع النقي (يعمل في المتصفح وفي Node للاختبار).
+//
+// ===== المخطط الموحّد v2 (canonical، مشترك حرفيًا مع أندرويد) =====
+// المغلف: {type:'game', v:2, gameId, kind, action, state, move?,
+//   players:[{code,name}], host, groupId, accepted:[code], status,
+//   from, fromName, ts}
+// action: invite|accept|decline|move|state|rematch|quit|hand|commit|reveal
+// الحالة العامة state (لا يد خاصة ولا كلمة ولا رزمة فيها):
+//   {v:2, gameId, kind, seq, status:'waiting|playing|finished',
+//    phase, round, starterIndex, starter, turnIndex, turnCode, turn,
+//    winnerCode, winner, draw, scores:{code:int}, message, lastAction,
+//    ...حقول اللعبة}
+//   seq لا يُصفَّر أبدًا (يزداد عبر الجولات)، وround رقم الجولة،
+//   والبادئ يدور (starterIndex+1) كل جولة جديدة باتفاق الطرفين
+//   (rematch اقتراح ثم قبول الطرف الآخر، والمضيف يبدأ).
+//   الحقول المزدوجة التمثيل جزء من المخطط ويجب أن تتطابق دائمًا:
+//   turn=turnCode وturnIndex موضعه؛ board مصفوفة خلايا وboardText
+//   نصها ('.' فارغة)؛ counts خريطة بالرمز وcountsList بالترتيب؛
+//   top/topCard نص بطاقة وdiscardTop كائنها؛ indicatorTile نص قطعة
+//   وindicator كائنها؛ currentColor اسم وcurrentColorCode حرف؛
+//   faceUp=flipped؛ len=wordLength؛ deckCount=drawCount؛
+//   direction=dir؛ message=lastAction؛ winnerCode/winner/draw.
+//   canonicalizeState() يفرض التطابق ويحوّل حالات ما قبل v2.
+// الحركات move (تُثرى بـcanonicalMove قبل الإرسال):
+//   tictactoe {cell} | connect4 {col} | memory {cell,index}|{flipBack:true}
+//   rps commit {hash,commit,round} ثم reveal {choice,salt,round}
+//   quiz commit {hash,commit,qIndex} ثم reveal {answer,salt,qIndex}
+//     (التزام sha256(answer+':'+salt)؛ المضيف يكشف بـ{reveal:true}
+//      بعد كل الكشوف أو المهلة+ثانيتين، ثم {next:true}؛ 100 نقطة
+//      للإجابة الصحيحة بلا مكافأة سرعة)
+//   wordguess {letter} (المضيف حاكم، الكلمة لا تُرسل: len+wordHash فقط)
+//   dice commit {hash,commit,turnCount} ثم reveal {nonce,turnCount}
+//     (التزام sha256(nonce)؛ القيمة أول بايت من
+//      sha256(gameId+turnCount+playerCode+nonce) ‏%6+1؛ 6 دور إضافي؛
+//      سباق إلى 50؛ يتحقق الطرفان، لا مضيف حاكم)
+//   colorcards {play:'R5',playId,color:'red',chosenColor:'R'} |
+//     {draw:true}|{pass:true}|{callLast:true}
+//     (بطاقة: R/G/B/Y+0-9/skip/rev/+2 أو W أو W+4؛ نداء «بطاقة
+//      أخيرة» وإلا سحب بطاقتين عند البقاء بواحدة؛ نقاط الفائز من
+//      بطاقات الباقين: برية 50 وحركة 20 ورقم بقيمته)
+//   okey {draw:'pile'|'discard',drawPile,takeDiscard} |
+//     {discard:'0-5',discardId} |
+//     {finish:{discard:'0-5',discardId,melds?},finishTile:'0-5'} |
+//     {gosterme:true}
+//     (قطعة: '<لون 0-3>-<1-13>' أو FJ؛ نقاط: الفائز +100×المضاعف،
+//      والباقون -مجموع قيم قطعهم×المضاعف (الأوكي 25 والكاذب بوجه
+//      الأوكي)، çift أو رمي الأوكي يضاعف، gösterme ‏+50،
+//      نفاد الكومة تعادل)
+// اليد الخاصة action:'hand' لصاحبها فقط:
+//   move:{hand:['R5',...], handObjects:[{id,color,value}...]} و
+//   state:{hand:[objects], myHand:[objects]}؛ ونسخة الحالة المحفوظة
+//   لصاحب اليد وحدها تحمل state.myHand (كائنات).
+// المواضيع المحفوظة: .../game/<gameId> للحالة و.../game/<gameId>/hand
+// لليد، مشفرة لرمز المستقبِل، وتُمْسح عند quit/رفض الجولة الجديدة.
+// ألعاب المضيف الحاكم: quiz/wordguess/colorcards/okey (الحركات
+// للمضيف، يتحقق ويبث). الباقي يتحقق كل طرف بإعادة الحساب.
+// الخلط الحتمي: بذرة نصية ← FNV-1a ← mulberry32 ← Fisher-Yates من
+// النهاية (ذاكرة/مسابقات). توزيع البطاقات/القطع سرّي عند المضيف.
+
+export const GAME_KINDS = {
+  tictactoe: { label:'إكس أو', icon:'❌', min:2, max:2, hostAuth:false,
+    desc:'ثلاثة في صف واحد على لوحة 3×3' },
+  rps: { label:'حجرة ورقة مقص', icon:'✊', min:2, max:2, hostAuth:false,
+    desc:'الأفضل من خمس جولات (أول من يفوز بثلاث)' },
+  connect4: { label:'أربع في صف', icon:'🔴', min:2, max:2, hostAuth:false,
+    desc:'أسقط قرصك واصنع أربعة متتالية' },
+  memory: { label:'ذاكرة', icon:'🧠', min:2, max:4, hostAuth:false,
+    desc:'طابِق الأزواج على لوحة 4×4، والمطابقة تمنح دورًا إضافيًا' },
+  quiz: { label:'مسابقات', icon:'❓', min:2, max:8, hostAuth:true,
+    desc:'10 أسئلة، 15 ثانية لكل سؤال، إجابات متزامنة' },
+  wordguess: { label:'تخمين الكلمة', icon:'🔤', min:2, max:6, hostAuth:true,
+    desc:'المضيف يختار كلمة والباقون يخمنون حروفها (6 أخطاء)' },
+  dice: { label:'نرد', icon:'🎲', min:2, max:4, hostAuth:false,
+    desc:'سباق إلى 50، ورمية 6 تمنح دورًا إضافيًا' },
+  colorcards: { label:'بطاقات الألوان', icon:'🃏', min:2, max:4, hostAuth:true,
+    desc:'طابِق اللون أو الرقم، وتخلّص من بطاقاتك أولًا' },
+  okey: { label:'أوكي التركية', icon:'🀄', min:2, max:4, hostAuth:true,
+    desc:'رتّب قطعك مجموعات وسلاسل وأنهِ برمي قطعة أخيرة' },
+  gomoku: { label:'خمسة في صف', icon:'⚫', min:2, max:2, hostAuth:false,
+    desc:'لوحة 15×15 — اصنع خمسة متتالية' },
+  snakes: { label:'ثعبان وسلم', icon:'🐍', min:2, max:4, hostAuth:false,
+    desc:'سباق إلى 100 بالسلالم والثعابين' },
+  checkers: { label:'داما', icon:'👑', min:2, max:2, hostAuth:false,
+    desc:'أسر إلزامي وترقية لملك' },
+  chess: { label:'شطرنج', icon:'♟️', min:2, max:2, hostAuth:false,
+    desc:'حركات قانونية (بلا تبييت/أسر بالتجاوز، ترقية لوزير)' },
+  dominoes: { label:'دومينو', icon:'🁢', min:2, max:4, hostAuth:true,
+    desc:'طابِق الطرفين وافرغ يدك' },
+  ludo: { label:'لودو مبسط', icon:'🏠', min:2, max:4, hostAuth:false,
+    desc:'قطعتان لكل لاعب — أخرج بـ6 واصطد الخصوم' },
+  battleship: { label:'سفن حربية', icon:'🚢', min:2, max:2,
+    hostAuth:false, desc:'موضّع سفنك سرًا وأغرق سفن الخصم' },
+  crossword: { label:'كلمات متقاطعة', icon:'✏️', min:2, max:6,
+    hostAuth:true, desc:'سباق ملء الحروف بالأدلة' },
+  sudoku: { label:'سودوكو تنافسي', icon:'🔢', min:2, max:6,
+    hostAuth:true, desc:'نفس اللغز — أول من يكمله' },
+  race2048: { label:'2048 تنافسي', icon:'🧮', min:2, max:4,
+    hostAuth:false, desc:'سباق نقاط 3 دقائق' },
+  drawguess: { label:'رسم وتخمين', icon:'🎨', min:2, max:6,
+    hostAuth:true, desc:'المضيف يرسم والباقون يخمنون' },
+  outsider: { label:'برا السالفة', icon:'🕵️', min:3, max:8,
+    hostAuth:true, desc:'كلمة سرية للجميع عدا واحد — اسأل وصوّت واكشفه' },
+};
+export const GAME_KIND_LIST = Object.keys(GAME_KINDS);
+export const isGameKind = k => Object.prototype.hasOwnProperty.call(GAME_KINDS, k);
+
+const clone = o => JSON.parse(JSON.stringify(o));
+export const playerCodes = players => (players || []).map(p => p.code);
+const nextCode = (players, code, step = 1) => {
+  const codes = playerCodes(players);
+  const i = codes.indexOf(code);
+  return codes[(i + step + codes.length * 10) % codes.length];
+};
+const zeroScores = players =>
+  Object.fromEntries(playerCodes(players).map(c => [c, 0]));
+
+// ---------- sha256 متزامن (لالتزامات rps/quiz/dice في المنطق النقي) ----------
+const SHA_K = [
+  0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+  0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+  0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+export function sha256HexSync(str) {
+  const bytes = new TextEncoder().encode(String(str ?? ''));
+  const bitLen = bytes.length * 8;
+  const padded = new Uint8Array(((bytes.length + 9 + 63) >> 6) << 6);
+  padded.set(bytes); padded[bytes.length] = 0x80;
+  const dv = new DataView(padded.buffer);
+  dv.setUint32(padded.length - 4, bitLen >>> 0);
+  dv.setUint32(padded.length - 8, Math.floor(bitLen / 4294967296));
+  let h = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+           0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+  const w = new Uint32Array(64);
+  const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+  for (let off = 0; off < padded.length; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4);
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i-15],7) ^ rotr(w[i-15],18) ^ (w[i-15] >>> 3);
+      const s1 = rotr(w[i-2],17) ^ rotr(w[i-2],19) ^ (w[i-2] >>> 10);
+      w[i] = (w[i-16] + s0 + w[i-7] + s1) >>> 0;
+    }
+    let [a,b,c,d,e,f,g,hh] = h;
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e,6) ^ rotr(e,11) ^ rotr(e,25);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (hh + S1 + ch + SHA_K[i] + w[i]) >>> 0;
+      const S0 = rotr(a,2) ^ rotr(a,13) ^ rotr(a,22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      hh = g; g = f; f = e; e = (d + t1) >>> 0;
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h = h.map((v, i) => (v + [a,b,c,d,e,f,g,hh][i]) >>> 0);
+  }
+  return h.map(v => v.toString(16).padStart(8, '0')).join('');
+}
+export const rpsCommitHashSync = (choice, salt) =>
+  sha256HexSync(String(choice) + String(salt));
+export const quizCommitHashSync = (answer, salt) =>
+  sha256HexSync(answer + ':' + salt);
+export const diceCommitHashSync = nonce => sha256HexSync(String(nonce));
+export function diceValue(gameId, turnCount, playerCode, nonce) {
+  const h = sha256HexSync(String(gameId) + turnCount + playerCode + nonce);
+  return (parseInt(h.slice(0, 2), 16) % 6) + 1;
+}
+
+// RNG حتمي من بذرة نصية (FNV-1a + mulberry32): نفس الخلط عند الطرفين
+export function seededRng(seed) {
+  let h = 0x811c9dc5;
+  const s = String(seed || 'ittisalna');
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  let a = h || 1;
+  return () => {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+export function shuffled(arr, rng) {
+  const out = [...arr];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+}
+export const randomSeed = () =>
+  Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+
+// ---------- تحويلات البطاقات/القطع (نص ↔ كائن) ----------
+export const CARD_COLORS = ['red', 'yellow', 'green', 'blue'];
+export const CARD_COLOR_LABELS = {
+  red:'أحمر', yellow:'أصفر', green:'أخضر', blue:'أزرق', wild:'برية',
+};
+export const CARD_VALUE_LABELS = {
+  skip:'تخطي ⏭', reverse:'عكس 🔄', '+2':'+٢', wild:'برية 🌈', '+4':'برية +٤',
+};
+const CARD_LETTER = { red:'R', green:'G', blue:'B', yellow:'Y' };
+const CARD_NAME = { R:'red', G:'green', B:'blue', Y:'yellow' };
+export function cardFace(card) {
+  if (!card) return '';
+  if (typeof card === 'string') return card;
+  if (card.color === 'wild') return card.value === '+4' ? 'W+4' : 'W';
+  const v = card.value === 'reverse' ? 'rev' : card.value;
+  return (CARD_LETTER[card.color] || 'W') + v;
+}
+export function cardObject(face, id) {
+  const f = cardFace(face);
+  if (f === 'W') return { id: id || 'f-W', color:'wild', value:'wild' };
+  if (f === 'W+4') return { id: id || 'f-W+4', color:'wild', value:'+4' };
+  const v = f.slice(1);
+  return { id: id || ('f-' + f), color: CARD_NAME[f[0]] || 'wild',
+    value: v === 'rev' ? 'reverse' : v };
+}
+export const isValidCardFace = f =>
+  f === 'W' || f === 'W+4' || /^[RGBY]([0-9]|skip|rev|\+2)$/.test(f || '');
+export function buildColorDeck() {
+  const deck = [];
+  let n = 0;
+  for (const color of CARD_COLORS) {
+    deck.push({ id:'c' + (n++), color, value:'0' });
+    for (let v = 1; v <= 9; v++)
+      for (let k = 0; k < 2; k++) deck.push({ id:'c' + (n++), color, value:String(v) });
+    for (const value of ['skip', 'reverse', '+2'])
+      for (let k = 0; k < 2; k++) deck.push({ id:'c' + (n++), color, value });
+  }
+  for (let k = 0; k < 4; k++) deck.push({ id:'c' + (n++), color:'wild', value:'wild' });
+  for (let k = 0; k < 4; k++) deck.push({ id:'c' + (n++), color:'wild', value:'+4' });
+  return deck;
+}
+export const cardPoints = card => {
+  const f = cardFace(card);
+  if (f === 'W' || f === 'W+4') return 50;
+  const v = f.slice(1);
+  return ['skip', 'rev', '+2'].includes(v) ? 20 : Number(v) || 0;
+};
+export const cardPlayable = (card, top, currentColor) => {
+  const f = cardFace(card), t = cardFace(top);
+  if (!f || !t) return false;
+  if (f === 'W' || f === 'W+4') return true;
+  const cur = CARD_LETTER[currentColor] || currentColor;
+  if (f[0] === cur) return true;
+  return f.slice(1) === t.slice(1) && t !== 'W' && t !== 'W+4';
+};
+
+export const OKEY_COLORS = ['red', 'black', 'orange', 'teal'];
+export const OKEY_COLOR_LABELS = {
+  red:'أحمر', black:'أسود', orange:'برتقالي', teal:'أخضر مزرق', false:'جوكر كاذب',
+};
+export function tileFaceStr(tile) {
+  if (!tile) return '';
+  if (typeof tile === 'string') return tile;
+  if (tile.color === 'false') return 'FJ';
+  const i = OKEY_COLORS.indexOf(tile.color);
+  return i < 0 ? '' : i + '-' + tile.num;
+}
+export function tileObject(face, id) {
+  const f = tileFaceStr(face);
+  if (f === 'FJ') return { id: id || 'f-FJ', color:'false', num:0 };
+  const [c, n] = f.split('-');
+  return { id: id || ('f-' + f), color: OKEY_COLORS[Number(c)] || 'false',
+    num: Number(n) || 0 };
+}
+export const isValidTileFace = f =>
+  f === 'FJ' || /^[0-3]-([1-9]|1[0-3])$/.test(f || '');
+export function buildOkeyTiles() {
+  const tiles = [];
+  let n = 0;
+  for (let copy = 0; copy < 2; copy++)
+    for (const color of OKEY_COLORS)
+      for (let num = 1; num <= 13; num++)
+        tiles.push({ id:'t' + (n++), color, num });
+  tiles.push({ id:'t' + (n++), color:'false', num:0 });
+  tiles.push({ id:'t' + (n++), color:'false', num:0 });
+  return tiles;
+}
+export const okeyFaceFor = indicator => {
+  const t = tileObject(indicator);
+  return { color: t.color, num: t.num === 13 ? 1 : t.num + 1 };
+};
+export const okeyTileStrFor = indicatorFace => {
+  const f = tileFaceStr(indicatorFace);
+  if (!isValidTileFace(f) || f === 'FJ') return '';
+  const [c, n] = f.split('-').map(Number);
+  return c + '-' + (n % 13 + 1);
+};
+export const isOkeyTile = (tile, okeyFace) =>
+  !!tile && tileFaceStr(tile) === tileFaceStr(okeyFace);
+export const isFalseJoker = tile => tileFaceStr(tile) === 'FJ';
+/** قيمة القطعة في النقاط الموحدة: الأوكي 25، الكاذب بوجه الأوكي. */
+export const okeyTilePoints = (tile, okeyFace) => {
+  const f = tileFaceStr(tile);
+  if (f === tileFaceStr(okeyFace)) return 25;
+  if (f === 'FJ') return okeyFace.num;
+  return Number(f.split('-')[1]) || 0;
+};
+const okeyHandPoints = (hand, okeyFace) =>
+  hand.reduce((s, t) => s + okeyTilePoints(t, okeyFace), 0);
+
+/** يد خاصة: نصوص وكائنات معًا (المخطط الموحد). */
+export function handStrings(kind, hand) {
+  return (hand || []).map(x => kind === 'okey' ? tileFaceStr(x)
+    : kind === 'dominoes' ? (typeof x === 'object' ? x.a + '-' + x.b : x)
+    : kind === 'sudoku' ? (typeof x === 'object'
+        ? x.cell + ':' + x.digit : x)
+    : kind === 'outsider' ? (typeof x === 'object'
+        ? (x.outsider ? 'OUT' : x.word) : x)
+    : cardFace(x));
+}
+export function handObjects(kind, hand) {
+  return (hand || []).map((x, i) => {
+    if (x && typeof x === 'object' && x.id) return x;
+    if (kind === 'dominoes' || kind === 'sudoku' || kind === 'outsider') return x;
+    const f = kind === 'okey' ? tileFaceStr(x) : cardFace(x);
+    return kind === 'okey' ? tileObject(f, 'h' + i + '-' + f)
+      : cardObject(f, 'h' + i + '-' + f);
+  });
+}
+
+// ---------- إكس أو / أربع في صف ----------
+const TTT_LINES = [[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]];
+export function tictactoeWinner(board) {
+  const b = Array.isArray(board) ? board
+    : [...String(board || '')].map(c => c === '.' ? '' : c);
+  for (const line of TTT_LINES) {
+    const [a, bb, c] = line;
+    if (b[a] && b[a] === b[bb] && b[a] === b[c])
+      return { mark: b[a], line };
+  }
+  return b.length === 9 && b.every(Boolean) ? { mark:'draw', line:[] } : null;
+}
+export const C4_COLS = 7, C4_ROWS = 6;
+export function connect4DropRow(board, col) {
+  const b = Array.isArray(board) ? board
+    : [...String(board || '')].map(c => c === '.' ? '' : c);
+  if (col < 0 || col >= C4_COLS) return -1;
+  for (let r = C4_ROWS - 1; r >= 0; r--)
+    if (!b[r * C4_COLS + col]) return r;
+  return -1;
+}
+export function connect4Winner(board) {
+  const b = Array.isArray(board) ? board
+    : [...String(board || '')].map(c => c === '.' ? '' : c);
+  const dirs = [[0,1],[1,0],[1,1],[1,-1]];
+  for (let r = 0; r < C4_ROWS; r++) for (let c = 0; c < C4_COLS; c++) {
+    const mark = b[r * C4_COLS + c];
+    if (!mark) continue;
+    for (const [dr, dc] of dirs) {
+      const cells = [[r, c]];
+      for (let k = 1; k < 4; k++) {
+        const rr = r + dr * k, cc = c + dc * k;
+        if (rr < 0 || rr >= C4_ROWS || cc < 0 || cc >= C4_COLS
+            || b[rr * C4_COLS + cc] !== mark) break;
+        cells.push([rr, cc]);
+      }
+      if (cells.length === 4)
+        return { mark, line: cells.map(([rr, cc]) => rr * C4_COLS + cc) };
+    }
+  }
+  return b.length === 42 && b.every(Boolean) ? { mark:'draw', line:[] } : null;
+}
+
+// ---------- حجرة ورقة مقص ----------
+export const RPS_CHOICES = ['rock', 'paper', 'scissors'];
+export const RPS_LABELS = { rock:'✊ حجرة', paper:'✋ ورقة', scissors:'✌️ مقص' };
+export const RPS_TARGET_WINS = 3;
+export function rpsRoundWinner(a, b) {
+  if (a === b) return 0;
+  const beats = { rock:'scissors', scissors:'paper', paper:'rock' };
+  return beats[a] === b ? 1 : 2;
+}
+
+// ---------- ذاكرة ----------
+export const MEMORY_SYMBOLS = ['🍎','🍌','🍇','🍓','🍊','🍋','🍉','🍒'];
+export function memoryLayout(seed) {
+  return shuffled([0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7], seededRng(seed));
+}
+export function memoryBoard(seed) {
+  return memoryLayout(seed).map(i => MEMORY_SYMBOLS[i]);
+}
+
+// ---------- مسابقات ----------
+export const QUIZ_QUESTIONS = 10;
+export const QUIZ_SECONDS = 15;
+export const QUIZ_BANK_VERSION = 1;
+export const QUIZ_POINTS = 100;
+export const QUIZ_CATEGORIES = {
+  all:'كل الأقسام', general:'معلومات عامة', islamic:'إسلامية', family:'عائلية',
+};
+export function quizPickQuestions(bank, seed, category = 'all') {
+  const all = (bank && Array.isArray(bank.questions)) ? bank.questions : [];
+  const pool = category && category !== 'all'
+    ? all.filter(q => q.cat === category) : all;
+  return shuffled(pool, seededRng(seed)).slice(0, QUIZ_QUESTIONS);
+}
+export function quizChoiceOrder(seed, question) {
+  const id = typeof question === 'string' ? question : question.id;
+  return shuffled([0, 1, 2, 3], seededRng(seed + ':' + id));
+}
+export const quizPoints = correct => correct ? QUIZ_POINTS : 0;
+
+// ---------- تخمين الكلمة ----------
+export const WORDGUESS_MAX_WRONG = 6;
+export const WORDGUESS_WORDS = [
+  'مدرسة','حديقة','بحر','قمر','شمس','كتاب','سيارة','طائرة','تفاح','برتقال',
+  'مسجد','عائلة','صديق','قهوة','شاي','خبز','حليب','وردة','شجرة','نهر',
+  'جبل','صحراء','مطر','ثلج','ريح','نجمة','باب','نافذة','كرسي','طاولة',
+  'قلم','دفتر','ساعة','هاتف','كمبيوتر','دراجة','سفينة','قطار','حصان','جمل',
+  'أسد','فيل','طائر','سمكة','فراشة','نحلة','عسل','سكر','ملح','زيت',
+  'أرز','تمر','عنب','ليمون','بطيخ','خيار','طماطم','بطاطس','جزر','بصل',
+];
+const ARABIC_LETTER = /^[ء-ي]$/;
+/** التطبيع الموحد: حذف التشكيل والتطويل، وتوحيد الهمزات والألف المقصورة. */
+export function normalizeArabicWord(word) {
+  return String(word || '').trim()
+    .replace(/[ً-ٰٟـ]/g, '')
+    .replace(/[إأآ]/g, 'ا').replace(/ى/g, 'ي')
+    .replace(/ؤ/g, 'و').replace(/ئ/g, 'ي');
+}
+export function isValidGuessWord(word) {
+  const w = normalizeArabicWord(word);
+  return w.length >= 2 && w.length <= 10
+    && [...w].every(ch => ARABIC_LETTER.test(ch));
+}
+export const wordPattern = (word, guessed) =>
+  [...word].map(ch => guessed.includes(ch) ? ch : 'ـ').join(' ');
+
+// ---------- نرد ----------
+export const DICE_TARGET = 50;
+
+// ---------- أوكي: مجموعات/حلّال (كائنات) ----------
+function okeyEffective(tile, okeyFace) {
+  if (isOkeyTile(tile, okeyFace)) return null;
+  if (isFalseJoker(tile)) return { color: okeyFace.color, num: okeyFace.num };
+  const t = tileObject(tile);
+  return { color: t.color, num: t.num };
+}
+export function isValidOkeyMeld(tiles, okeyFace) {
+  if (!Array.isArray(tiles) || tiles.length < 3 || tiles.length > 13) return false;
+  const eff = tiles.map(t => okeyEffective(t, okeyFace));
+  const fixed = eff.filter(Boolean);
+  const wilds = eff.length - fixed.length;
+  if (tiles.length <= 4 && fixed.length
+      && fixed.every(f => f.num === fixed[0].num)
+      && new Set(fixed.map(f => f.color)).size === fixed.length)
+    return true;
+  if (tiles.length <= 4 && !fixed.length && wilds >= 3) return true;
+  for (const color of OKEY_COLORS) {
+    if (!fixed.every(f => f.color === color)) continue;
+    for (let start = 1; start + tiles.length - 1 <= 14; start++) {
+      const positions = new Set();
+      let okRun = true;
+      for (const f of fixed) {
+        const pos = (f.num === 1 && start + tiles.length - 1 === 14
+          && start > 1) ? 14 : f.num;
+        if (pos < start || pos >= start + tiles.length || positions.has(pos)) {
+          okRun = false; break;
+        }
+        positions.add(pos);
+      }
+      if (okRun) return true;
+    }
+  }
+  return false;
+}
+export function isValidOkeyPair(a, b, okeyFace) {
+  const ea = okeyEffective(a, okeyFace), eb = okeyEffective(b, okeyFace);
+  if (!ea || !eb) return true;
+  return ea.color === eb.color && ea.num === eb.num;
+}
+export function solveOkeyHand(tiles, okeyFace) {
+  if (!Array.isArray(tiles) || tiles.length !== 14) return null;
+  const pairSolve = rest => {
+    if (!rest.length) return [];
+    for (let i = 1; i < rest.length; i++) {
+      if (!isValidOkeyPair(rest[0], rest[i], okeyFace)) continue;
+      const sub = pairSolve(rest.filter((_, k) => k !== 0 && k !== i));
+      if (sub) return [[rest[0], rest[i]], ...sub];
+    }
+    return null;
+  };
+  const pairs = pairSolve(tiles);
+  if (pairs) return pairs;
+  const memo = new Map();
+  const solve = rest => {
+    if (!rest.length) return [];
+    const key = rest.map(t => t.id).sort().join(',');
+    if (memo.has(key)) return memo.get(key);
+    let result = null;
+    const first = rest[0], others = rest.slice(1);
+    const maxSize = Math.min(rest.length, 14);
+    const subsets = [];
+    const pick = (start, chosen, size) => {
+      if (chosen.length === size) { subsets.push([...chosen]); return; }
+      for (let i = start; i < others.length; i++) {
+        chosen.push(others[i]); pick(i + 1, chosen, size); chosen.pop();
+      }
+    };
+    for (let size = 2; size < maxSize && !result; size++) {
+      subsets.length = 0;
+      pick(0, [], size);
+      for (const sub of subsets) {
+        const meld = [first, ...sub];
+        if (!isValidOkeyMeld(meld, okeyFace)) continue;
+        const ids = new Set(meld.map(t => t.id));
+        const restAfter = rest.filter(t => !ids.has(t.id));
+        if (restAfter.length && restAfter.length < 3) continue;
+        const solved = solve(restAfter);
+        if (solved) { result = [meld, ...solved]; break; }
+      }
+    }
+    if (!result && isValidOkeyMeld(rest, okeyFace)) result = [rest];
+    memo.set(key, result);
+    return result;
+  };
+  return solve(tiles);
+}
+export function validateOkeyFinish(hand, discardId, meldIdGroups, okeyFace) {
+  const discard = hand.find(t => t.id === discardId);
+  if (!discard || hand.length !== 15) return false;
+  const rest = hand.filter(t => t.id !== discardId);
+  if (!Array.isArray(meldIdGroups) || !meldIdGroups.length) return false;
+  const used = meldIdGroups.flat();
+  if (used.length !== 14 || new Set(used).size !== 14) return false;
+  const byId = Object.fromEntries(rest.map(t => [t.id, t]));
+  if (!used.every(id => byId[id])) return false;
+  if (meldIdGroups.length === 7
+      && meldIdGroups.every(g => g.length === 2
+        && isValidOkeyPair(byId[g[0]], byId[g[1]], okeyFace)))
+    return true;
+  return meldIdGroups.every(g => isValidOkeyMeld(g.map(id => byId[id]), okeyFace));
+}
+
+// ---------- توحيد الحالة (canonicalize) ----------
+export function canonicalizeState(kind, stateIn, players, gameId) {
+  if (!stateIn || typeof stateIn !== 'object') return stateIn;
+  const codes = playerCodes(players);
+  const s = clone(stateIn);
+  s.v = 2;
+  if (gameId) s.gameId = gameId;
+  s.kind = kind;
+  s.seq = Number.isInteger(s.seq) ? s.seq : 1;
+  if (kind === 'rps' && s.rpsRound == null && s.commits)
+    s.rpsRound = s.round || 1;
+  s.round = s.matchRound || (kind === 'rps' ? (s.round && s.rpsRound && s.round !== s.rpsRound ? s.round : 1) : (s.round || 1));
+  s.starterIndex = Number.isInteger(s.starterIndex) ? s.starterIndex
+    : Number.isInteger(s.starter) ? s.starter : 0;
+  if (codes.length) s.starterIndex =
+    ((s.starterIndex % codes.length) + codes.length) % codes.length;
+  s.starter = s.starterIndex;
+  let turnIndex = Number.isInteger(s.turnIndex) ? s.turnIndex
+    : Number.isInteger(s.turn) ? s.turn
+    : codes.indexOf(s.turnCode || s.turn);
+  if (turnIndex < 0) turnIndex = s.starterIndex;
+  if (codes.length) turnIndex =
+    ((turnIndex % codes.length) + codes.length) % codes.length;
+  s.turnIndex = turnIndex;
+  s.turnCode = codes[turnIndex] || null;
+  s.turn = s.turnCode;
+  if (s.phase === 'answer') s.phase = 'question';
+  s.status = s.status || (s.phase === 'finished' ? 'finished'
+    : s.phase === 'waiting' ? 'waiting' : 'playing');
+  if (s.phase === 'finished') s.status = 'finished';
+  if (!s.phase) s.phase = s.status === 'waiting' ? 'waiting'
+    : s.status === 'finished' ? 'finished' : 'playing';
+  if (s.status === 'finished' && kind !== 'quiz') s.phase = 'finished';
+  if (s.status === 'finished' && kind === 'quiz') s.phase = 'finished';
+  s.draw = !!s.draw || s.winner === 'draw';
+  s.winnerCode = s.winnerCode
+    || (s.winner && s.winner !== 'draw' ? s.winner : null);
+  if (s.status === 'finished' && !s.winnerCode) s.draw = true;
+  if (s.winnerCode) s.draw = false;
+  s.winner = s.draw ? 'draw' : s.winnerCode;
+  s.scores = { ...zeroScores(players), ...(s.scores || {}) };
+  s.message = s.message || s.lastAction || '';
+  s.lastAction = s.message;
+
+  if (kind === 'tictactoe' || kind === 'connect4') {
+    const size = kind === 'tictactoe' ? 9 : 42;
+    let cells = Array.isArray(s.board) ? [...s.board]
+      : [...String(s.boardText || s.board || '')]
+          .map(c => c === '.' ? '' : c);
+    while (cells.length < size) cells.push('');
+    s.board = cells.slice(0, size);
+    s.boardText = s.board.map(c => c || '.').join('');
+    const marks = kind === 'tictactoe' ? ['X', 'O'] : ['R', 'Y'];
+    s.marks = {};
+    codes.forEach((c, i) => {
+      s.marks[c] = i === s.starterIndex ? marks[0] : marks[1];
+    });
+    if (!Array.isArray(s.line)) s.line = [];
+  }
+  if (kind === 'memory') {
+    s.matched = s.matched || [];
+    s.flipped = s.flipped || s.faceUp || [];
+    s.faceUp = s.flipped;
+    s.pairs = { ...zeroScores(players), ...(s.pairs || s.scores || {}) };
+    s.scores = { ...s.pairs };
+    s.revealUntil = s.revealUntil || 0;
+  }
+  if (kind === 'rps') {
+    s.rpsRound = s.rpsRound || 1;
+    s.roundWins = { ...zeroScores(players),
+      ...(s.roundWins || s.scores || {}) };
+    s.scores = { ...s.roundWins };
+    s.commits = s.commits || {};
+    s.reveals = s.reveals || {};
+    s.committed = Object.keys(s.commits);
+    s.revealed = Object.keys(s.reveals);
+    if (s.lastRound) {
+      const lr = s.lastRound;
+      lr.choices = lr.choices || Object.fromEntries(
+        codes.filter(c => lr[c]).map(c => [c, lr[c]]));
+      for (const c of codes) if (lr.choices[c]) lr[c] = lr.choices[c];
+      lr.winnerCode = lr.winnerCode
+        || (lr.winner && lr.winner !== 'draw' ? lr.winner : null);
+      lr.winner = lr.winnerCode || 'draw';
+      lr.round = lr.round || Math.max(1, s.rpsRound - 1);
+    } else s.lastRound = null;
+  }
+  if (kind === 'quiz') {
+    s.seed = s.seed || '';
+    s.bankVersion = s.bankVersion || QUIZ_BANK_VERSION;
+    s.category = s.category || 'all';
+    s.questionIds = s.questionIds || [];
+    s.qIndex = s.qIndex || 0;
+    s.deadline = s.deadline || 0;
+    s.commits = s.commits || {};
+    s.reveals = s.reveals || {};
+    s.answered = Object.keys(s.commits).length
+      ? Object.keys(s.commits) : (s.answered || []);
+    const cc = s.reveal && s.reveal.correctChoice != null
+      ? s.reveal.correctChoice
+      : (s.correct != null && s.correct >= 0 ? s.correct : null);
+    s.correct = cc == null ? -1 : cc;
+    if (s.reveal) {
+      s.reveal.correctChoice = cc;
+      s.reveal.choices = s.reveal.choices || {};
+      s.reveal.gained = s.reveal.gained || {};
+    } else s.reveal = null;
+    s.revealAt = s.revealAt || 0;
+    s.revealUntil = s.revealUntil || (s.revealAt ? s.revealAt + 5000 : 0);
+  }
+  if (kind === 'wordguess') {
+    s.host = s.host || codes[0] || '';
+    s.hostCode = s.host;
+    s.wordLength = s.wordLength || s.len || 0;
+    s.len = s.wordLength;
+    s.guessed = s.guessed || [];
+    s.wrong = s.wrong || [];
+    if (!s.revealed && s.pattern)
+      s.revealed = s.pattern.split(' ')
+        .map(c => c === 'ـ' ? '_' : c).join('');
+    s.revealed = s.revealed || '_'.repeat(s.wordLength);
+    s.pattern = [...s.revealed].map(c => c === '_' ? 'ـ' : c).join(' ');
+    if (s.status === 'finished' && s.word) s.revealedWord = s.word;
+    if (s.revealedWord) s.word = s.revealedWord;
+    else delete s.word;
+  }
+  if (kind === 'dice') {
+    s.positions = { ...zeroScores(players),
+      ...(s.positions || s.scores || {}) };
+    s.scores = { ...s.positions };
+    s.turnCount = s.turnCount || 0;
+    s.commit = s.commit || null;
+    s.lastRoll = s.lastRoll || null;
+  }
+  if (kind === 'colorcards' || kind === 'okey') {
+    let counts = {};
+    if (s.counts && !Array.isArray(s.counts)) counts = { ...s.counts };
+    else if (Array.isArray(s.countsList))
+      codes.forEach((c, i) => counts[c] = s.countsList[i] || 0);
+    else if (Array.isArray(s.counts))
+      codes.forEach((c, i) => counts[c] = s.counts[i] || 0);
+    s.counts = Object.fromEntries(codes.map(c => [c, counts[c] || 0]));
+    s.countsList = codes.map(c => s.counts[c]);
+  }
+  if (kind === 'colorcards') {
+    s.topCard = cardFace(s.topCard || s.top || s.discardTop);
+    s.top = s.topCard;
+    s.discardTop = cardObject(s.topCard,
+      s.discardTop && s.discardTop.id);
+    const cur = CARD_LETTER[s.currentColor] ? s.currentColor
+      : (s.currentColorCode || s.currentColor || '');
+    s.currentColorCode = CARD_LETTER[cur] || cur
+      || cardFace(s.topCard)[0];
+    s.currentColor = CARD_NAME[s.currentColorCode] || 'red';
+    s.direction = s.direction || s.dir || 1;
+    s.dir = s.direction;
+    s.deckCount = s.deckCount != null ? s.deckCount : (s.drawCount || 0);
+    s.drawCount = s.deckCount;
+    s.drawnByCode = s.drawnByCode || s.drewBy || null;
+    if (s.drawnPending === false) s.drawnByCode = null;
+    else if (s.drawnByCode) s.drawnPending = true;
+    s.drewBy = s.drawnByCode || '';
+    s.calledLast = s.calledLast || [];
+    s.gained = s.gained || 0;
+  }
+  if (['gomoku','checkers','chess'].includes(kind)) {
+    const size = kind === 'gomoku' ? 225 : 64;
+    s.boardText = String(s.boardText || '.'.repeat(size))
+      .padEnd(size, '.').slice(0, size);
+    s.board = [...s.boardText].map(c => c === '.' ? '' : c);
+  }
+  if (kind === 'snakes' || kind === 'ludo') {
+    s.turnCount = s.turnCount || 0;
+    s.commit = s.commit || null;
+    s.lastRoll = s.lastRoll || null;
+  }
+  if (kind === 'snakes')
+    s.positions = { ...zeroScores(players), ...(s.positions || {}) };
+  if (kind === 'okey') {
+    s.indicatorTile = tileFaceStr(s.indicatorTile || s.indicator);
+    s.indicator = tileObject(s.indicatorTile,
+      s.indicator && s.indicator.id);
+    s.okeyTile = okeyTileStrFor(s.indicatorTile);
+    s.okeyFace = tileObject(s.okeyTile);
+    delete s.okeyFace.id;
+    s.discards = codes.map((c, i) =>
+      ((s.discards || [])[i] || []).map(tileFaceStr));
+    s.discardTopTile = tileFaceStr(s.discardTopTile || s.discardTop)
+      || null;
+    s.discardTop = s.discardTopTile
+      ? tileObject(s.discardTopTile, s.discardTop && s.discardTop.id)
+      : null;
+    s.pileCount = s.pileCount || 0;
+    s.gostermeCode = s.gostermeCode || s.gosterme || null;
+    s.gosterme = s.gostermeCode || '';
+    s.discardCount = s.discardCount != null ? s.discardCount
+      : s.discards.reduce((a, p) => a + p.length, 0);
+    s.penalties = { ...zeroScores(players), ...(s.penalties || {}) };
+    if (s.status === 'finished')
+      for (const c of codes) s.penalties[c] = -(s.scores[c] || 0);
+    s.gained = s.gained || 0;
+    s.finishKind = s.finishKind
+      || (s.finishInfo ? (s.finishInfo.pairs ? 'pairs' : 'melds') : '');
+    s.okeyDiscard = !!s.okeyDiscard
+      || !!(s.finishInfo && s.finishInfo.okeyDiscard);
+  }
+  return s;
+}
+
+/** حالة انتظار موحدة للدعوة/القبولات. */
+export function waitingState(players, host, accepted, extra = {}) {
+  const codes = playerCodes(players);
+  return canonicalizeState(extra.kind || 'tictactoe', {
+    v:2, seq: extra.seq || 1, status:'waiting', phase:'waiting',
+    round: extra.round || 1, starterIndex:0, turnIndex:0,
+    winnerCode:null, draw:false, scores: zeroScores(players),
+    accepted: accepted && accepted.length ? accepted : [host || codes[0]],
+    ...(extra.wordLength ? { wordLength: extra.wordLength,
+      len: extra.wordLength, wordHash: extra.wordHash || '' } : {}),
+  }, players, extra.gameId || '');
+}
+
+/** إثراء حركة بالأشكال المزدوجة قبل إرسالها على السلك. */
+export function canonicalMove(kind, moveIn, myHand) {
+  const move = { ...(moveIn || {}) };
+  if (kind === 'memory') {
+    if (move.cell == null && move.index != null) move.cell = move.index;
+    if (move.index == null && move.cell != null) move.index = move.cell;
+  }
+  if (move.hash && !move.commit) move.commit = move.hash;
+  if (move.commit && !move.hash) move.hash = move.commit;
+  if (kind === 'colorcards' && move.play) {
+    const card = (myHand || []).find(c =>
+      c.id === move.play || cardFace(c) === move.play);
+    if (card) { move.playId = card.id; move.play = cardFace(card); }
+    else if (isValidCardFace(move.play)) move.playId = move.playId || '';
+    const cur = move.chosenColor || move.color || '';
+    if (cur) {
+      move.chosenColor = CARD_LETTER[cur] || cur;
+      move.color = CARD_NAME[move.chosenColor] || cur;
+    }
+  }
+  if (kind === 'okey') {
+    if (move.drawPile) move.draw = 'pile';
+    if (move.takeDiscard) move.draw = 'discard';
+    if (move.draw === 'pile') move.drawPile = true;
+    if (move.draw === 'discard') move.takeDiscard = true;
+    const findTile = v => (myHand || []).find(t =>
+      t.id === v || tileFaceStr(t) === v);
+    if (move.discard && typeof move.discard === 'string') {
+      const t = findTile(move.discard);
+      if (t) { move.discardId = t.id; move.discard = tileFaceStr(t); }
+    }
+    if (move.finish) {
+      const f = typeof move.finish === 'string'
+        ? { discard: move.finish } : { ...move.finish };
+      const t = findTile(f.discardId || f.discard);
+      if (t) { f.discardId = t.id; f.discard = tileFaceStr(t); }
+      move.finish = f;
+      move.finishTile = f.discard;
+    }
+  }
+  return move;
+}
+
+// ---------- إنشاء حالة لعبة (المضيف) ----------
+export function createGameState(kind, players, opts = {}) {
+  const codes = playerCodes(players);
+  const seed = opts.seed || randomSeed();
+  const starterIndex = ((opts.starterIdx || 0) % codes.length
+    + codes.length) % codes.length;
+  const state = {
+    v:2, gameId: opts.gameId || '', kind,
+    seq: opts.seq || 1, status:'playing', phase:'playing',
+    round: opts.round || 1, starterIndex, turnIndex: starterIndex,
+    winnerCode:null, draw:false, scores: zeroScores(players),
+    message:'', accepted: [...codes],
+  };
+  const priv = {};
+  const rng = seededRng(seed + ':' + kind);
+  const deckObjects = (order, build) => order
+    ? order.map((x, i) => (x && typeof x === 'object')
+        ? x : (kind === 'okey'
+            ? tileObject(x, 'd' + i + '-' + x)
+            : cardObject(x, 'd' + i + '-' + x)))
+    : shuffled(build(), rng);
+  switch (kind) {
+    case 'tictactoe':
+      state.board = Array(9).fill('');
+      break;
+    case 'connect4':
+      state.board = Array(C4_COLS * C4_ROWS).fill('');
+      break;
+    case 'rps':
+      state.rpsRound = 1;
+      state.commits = {}; state.reveals = {}; state.lastRound = null;
+      break;
+    case 'memory':
+      state.seed = seed;
+      state.matched = []; state.flipped = [];
+      state.pairs = zeroScores(players);
+      state.revealUntil = 0;
+      break;
+    case 'quiz': {
+      const questions = opts.questionIds && opts.bank
+        ? opts.questionIds.map(id =>
+            opts.bank.questions.find(q => q.id === id)).filter(Boolean)
+        : quizPickQuestions(opts.bank, seed, opts.category);
+      state.bankVersion = (opts.bank && opts.bank.bankVersion)
+        || QUIZ_BANK_VERSION;
+      state.category = opts.category || 'all';
+      state.seed = seed;
+      state.questionIds = opts.questionIds
+        || questions.map(q => q.id);
+      state.qIndex = 0;
+      state.phase = 'question';
+      state.deadline = opts.deadline
+        || (opts.now || Date.now()) + QUIZ_SECONDS * 1000;
+      state.commits = {}; state.reveals = {}; state.answered = [];
+      priv.questions = questions;
+      break;
+    }
+    case 'wordguess': {
+      let word = normalizeArabicWord(opts.word || '');
+      if (!isValidGuessWord(word))
+        word = normalizeArabicWord(
+          WORDGUESS_WORDS[Math.floor(rng() * WORDGUESS_WORDS.length)]);
+      priv.word = word;
+      state.host = codes[0];
+      state.wordLength = [...word].length;
+      state.wordHash = sha256HexSync(word);
+      state.guessed = []; state.wrong = [];
+      state.revealed = '_'.repeat(state.wordLength);
+      state.turnIndex = codes.length > 1 ? 1 : 0;
+      break;
+    }
+    case 'dice':
+      state.positions = zeroScores(players);
+      state.turnCount = 0;
+      state.commit = null;
+      state.lastRoll = null;
+      break;
+    case 'colorcards': {
+      const deck = deckObjects(opts.deckOrder, buildColorDeck);
+      priv.hands = {}; priv.deck = deck; priv.discard = [];
+      for (const c of codes) priv.hands[c] = priv.deck.splice(0, 7);
+      let top = priv.deck.shift();
+      while (top && top.color === 'wild') {
+        priv.deck.push(top); top = priv.deck.shift();
+      }
+      priv.discard.push(top);
+      state.topCard = cardFace(top);
+      state.discardTop = top;
+      state.currentColor = top.color;
+      state.direction = 1;
+      state.counts = Object.fromEntries(codes.map(c => [c, 7]));
+      state.drawnPending = false;
+      state.deckCount = priv.deck.length;
+      state.calledLast = [];
+      break;
+    }
+    case 'okey': {
+      const tiles = deckObjects(opts.deckOrder, buildOkeyTiles);
+      let indicator = tiles.shift();
+      while (indicator && isFalseJoker(indicator)) {
+        tiles.push(indicator); indicator = tiles.shift();
+      }
+      priv.hands = {}; priv.deck = tiles; priv.discardPile = [];
+      const starter = codes[starterIndex];
+      for (const c of codes)
+        priv.hands[c] = priv.deck.splice(0, c === starter ? 15 : 14);
+      state.indicatorTile = tileFaceStr(indicator);
+      state.indicator = indicator;
+      state.phase = 'discard';
+      state.discardTopTile = null;
+      state.discards = codes.map(() => []);
+      state.counts = Object.fromEntries(
+        codes.map(c => [c, priv.hands[c].length]));
+      state.pileCount = priv.deck.length;
+      state.penalties = zeroScores(players);
+      state.gostermeCode = null;
+      state.discardCount = 0;
+      state.finishInfo = null;
+      break;
+    }
+    default:
+      if (!createNewGame(kind, state, priv, codes, opts, rng, seed))
+        return null;
+  }
+  return { state: canonicalizeState(kind, state, players, opts.gameId),
+    private: priv };
+}
+
+const finish = (state, winner, message) => {
+  state.status = 'finished';
+  state.winnerCode = winner === 'draw' ? null : winner;
+  state.draw = winner === 'draw';
+  if (message) state.message = message;
+  return state;
+};
+
+// ---------- تطبيق حركة (تحقق كامل؛ يعيد null إن غير صحيحة) ----------
+export function applyGameMove(kind, stateIn, players, actor, moveIn,
+    privIn, now = Date.now(), action = 'move') {
+  if (!stateIn || !moveIn) return null;
+  const codes = playerCodes(players);
+  if (!codes.includes(actor)) return null;
+  const state = canonicalizeState(kind, stateIn, players,
+    stateIn.gameId);
+  if (state.status !== 'playing') return null;
+  const move = canonicalMove(kind, moveIn,
+    privIn && privIn.hands ? privIn.hands[actor] : null);
+  const priv = privIn ? clone(privIn) : {};
+  const done = () => {
+    state.seq = (state.seq || 1) + 1;
+    return { state: canonicalizeState(kind, state, players,
+      state.gameId), private: priv };
+  };
+  const setTurn = code => { state.turnIndex = codes.indexOf(code); };
+
+  if (kind === 'tictactoe' || kind === 'connect4') {
+    if (state.turnCode !== actor) return null;
+    const mark = state.marks[actor];
+    if (kind === 'tictactoe') {
+      const cell = move.cell;
+      if (!Number.isInteger(cell) || cell < 0 || cell > 8
+          || state.board[cell]) return null;
+      state.board[cell] = mark;
+      const w = tictactoeWinner(state.board);
+      if (w) {
+        state.line = w.line;
+        return done(finish(state,
+          w.mark === 'draw' ? 'draw' : actor,
+          w.mark === 'draw' ? 'تعادل 🤝' : 'فاز صاحب ' + mark));
+      }
+    } else {
+      const row = connect4DropRow(state.board, move.col);
+      if (row < 0) return null;
+      state.board[row * C4_COLS + move.col] = mark;
+      state.lastCell = row * C4_COLS + move.col;
+      const w = connect4Winner(state.board);
+      if (w) {
+        state.line = w.line;
+        return done(finish(state,
+          w.mark === 'draw' ? 'draw' : actor,
+          w.mark === 'draw' ? 'تعادل 🤝' : 'أربع في صف 🎉'));
+      }
+    }
+    setTurn(nextCode(players, actor));
+    return done();
+  }
+
+  if (kind === 'memory') {
+    const layout = memoryLayout(state.seed);
+    if (move.flipBack || move.hide) {
+      if (state.flipped.length !== 2 || now < state.revealUntil)
+        return null;
+      if (layout[state.flipped[0]] === layout[state.flipped[1]])
+        return null;
+      state.flipped = []; state.revealUntil = 0;
+      setTurn(nextCode(players, state.turnCode));
+      return done();
+    }
+    if (state.turnCode !== actor || state.flipped.length >= 2)
+      return null;
+    const i = move.index;
+    if (!Number.isInteger(i) || i < 0 || i > 15
+        || state.matched.includes(i) || state.flipped.includes(i))
+      return null;
+    state.flipped.push(i);
+    if (state.flipped.length === 2) {
+      const [a, b] = state.flipped;
+      if (layout[a] === layout[b]) {
+        state.matched.push(a, b);
+        state.pairs[actor] = (state.pairs[actor] || 0) + 1;
+        state.flipped = [];
+        if (state.matched.length === 16) {
+          const best = Math.max(...codes.map(c => state.pairs[c] || 0));
+          const winners = codes.filter(c => (state.pairs[c] || 0) === best);
+          return done(finish(state,
+            winners.length === 1 ? winners[0] : 'draw',
+            'انتهت اللوحة 🧠'));
+        }
+      } else {
+        state.revealUntil = now + 1200;
+      }
+    }
+    return done();
+  }
+
+  if (kind === 'rps') {
+    if (action === 'commit' || (move.hash && action !== 'reveal')) {
+      const hash = move.hash || '';
+      if (!/^[0-9a-f]{64}$/.test(hash) || state.commits[actor])
+        return null;
+      if (move.round != null && move.round !== state.rpsRound)
+        return null;
+      state.commits[actor] = hash;
+      return done();
+    }
+    if (action === 'reveal' || move.choice) {
+      if (!RPS_CHOICES.includes(move.choice)
+          || state.reveals[actor]
+          || state.commits[actor] !== rpsCommitHashSync(
+              move.choice, move.salt || '')) return null;
+      state.reveals[actor] = move.choice;
+      if (Object.keys(state.reveals).length >= 2) {
+        const [a, b] = codes;
+        const w = rpsRoundWinner(state.reveals[a], state.reveals[b]);
+        const winner = w === 0 ? 'draw' : w === 1 ? a : b;
+        state.lastRound = { round: state.rpsRound,
+          choices: { ...state.reveals }, winner };
+        if (winner !== 'draw')
+          state.roundWins[winner] = (state.roundWins[winner] || 0) + 1;
+        state.commits = {}; state.reveals = {};
+        if (winner !== 'draw'
+            && state.roundWins[winner] >= RPS_TARGET_WINS)
+          return done(finish(state, winner, 'فاز بالأفضل من خمس ✊'));
+        state.rpsRound++;
+      }
+      return done();
+    }
+    return null;
+  }
+
+  if (kind === 'quiz') {
+    const host = codes[0];
+    if (action === 'commit' || (move.hash && action !== 'reveal'
+        && !move.reveal && !move.next)) {
+      if (state.phase !== 'question' || state.commits[actor]
+          || !/^[0-9a-f]{64}$/.test(move.hash || '')) return null;
+      if (move.qIndex != null && move.qIndex !== state.qIndex)
+        return null;
+      state.commits[actor] = move.hash;
+      return done();
+    }
+    if (action === 'reveal' && move.answer != null) {
+      if (state.phase !== 'question' || state.reveals[actor] != null
+          || ![0,1,2,3].includes(move.answer)) return null;
+      if (Object.keys(state.commits).length < codes.length
+          && now < state.deadline) return null;
+      if (state.commits[actor] !== quizCommitHashSync(
+          move.answer, move.salt || '')) return null;
+      state.reveals[actor] = move.answer;
+      return done();
+    }
+    if (actor !== host) return null;
+    if (move.reveal) {
+      if (state.phase !== 'question') return null;
+      if (Object.keys(state.reveals).length < codes.length
+          && now <= state.deadline + 2000) return null;
+      const q = (priv.questions || [])[state.qIndex];
+      if (!q) return null;
+      const choices = {}, gained = {};
+      for (const c of codes) {
+        const a = state.reveals[c];
+        choices[c] = a != null ? a : null;
+        gained[c] = a === q.answer ? QUIZ_POINTS : 0;
+        state.scores[c] = (state.scores[c] || 0) + gained[c];
+      }
+      state.phase = 'reveal';
+      state.reveal = { correctChoice: q.answer, choices, gained };
+      state.revealAt = now;
+      state.revealUntil = now + 5000;
+      return done();
+    }
+    if (move.next) {
+      if (state.phase !== 'reveal') return null;
+      state.qIndex++;
+      state.commits = {}; state.reveals = {}; state.answered = [];
+      state.reveal = null; state.correct = -1;
+      if (state.qIndex >= state.questionIds.length) {
+        const best = Math.max(...codes.map(c => state.scores[c] || 0));
+        const winners = codes.filter(c => (state.scores[c] || 0) === best);
+        return done(finish(state,
+          winners.length === 1 ? winners[0] : 'draw',
+          'انتهت المسابقة ❓'));
+      }
+      state.phase = 'question';
+      state.deadline = now + QUIZ_SECONDS * 1000;
+      return done();
+    }
+    return null;
+  }
+
+  if (kind === 'wordguess') {
+    const host = state.hostCode || codes[0];
+    if (actor === host || state.turnCode !== actor) return null;
+    const letter = normalizeArabicWord(move.letter);
+    if (!ARABIC_LETTER.test(letter) || state.guessed.includes(letter)
+        || state.wrong.includes(letter)) return null;
+    const word = priv.word || '';
+    if (!word) return null;
+    state.guessed.push(letter);
+    if (word.includes(letter)) {
+      state.revealed = [...word].map((ch, i) =>
+        ch === letter ? ch : state.revealed[i]).join('');
+      state.scores[actor] = (state.scores[actor] || 0) + 10;
+      state.message = 'أحسنت! حرف «' + letter + '» موجود';
+      if (!state.revealed.includes('_')) {
+        state.scores[actor] += 50;
+        state.revealedWord = word;
+        return done(finish(state, actor, 'خُمّنت الكلمة 🎉'));
+      }
+    } else {
+      state.wrong.push(letter);
+      state.message = 'لا يوجد حرف «' + letter + '»';
+      if (state.wrong.length >= WORDGUESS_MAX_WRONG) {
+        state.revealedWord = word;
+        return done(finish(state, host, 'انتهت المحاولات الست'));
+      }
+    }
+    let turn = nextCode(players, actor);
+    if (turn === host) turn = nextCode(players, turn);
+    setTurn(codes.length > 2 ? turn : actor);
+    return done();
+  }
+
+  if (kind === 'dice') {
+    if (state.turnCode !== actor) return null;
+    if (action === 'commit' || (move.hash && action !== 'reveal')) {
+      if (state.commit || !/^[0-9a-f]{64}$/.test(move.hash || ''))
+        return null;
+      state.commit = { code: actor, hash: move.hash };
+      return done();
+    }
+    if (action === 'reveal' || move.nonce) {
+      if (!state.commit || state.commit.code !== actor
+          || state.commit.hash !== diceCommitHashSync(move.nonce || ''))
+        return null;
+      const value = diceValue(state.gameId, state.turnCount, actor,
+        move.nonce);
+      state.lastRoll = { code: actor, value };
+      state.positions[actor] = Math.min(DICE_TARGET,
+        (state.positions[actor] || 0) + value);
+      state.commit = null;
+      state.turnCount++;
+      if (state.positions[actor] >= DICE_TARGET)
+        return done(finish(state, actor, 'وصل إلى 50 🎲'));
+      if (value !== 6) setTurn(nextCode(players, actor));
+      return done();
+    }
+    return null;
+  }
+
+  if (kind === 'colorcards') {
+    if (!priv.hands) return null;
+    const hand = priv.hands[actor] || [];
+    if (move.callLast) {
+      if (hand.length > 2) return null;
+      if (!state.calledLast.includes(actor))
+        state.calledLast.push(actor);
+      state.message = 'بطاقة أخيرة! 🃏';
+      return done();
+    }
+    if (state.turnCode !== actor) return null;
+    const advance = (step = 1) =>
+      setTurn(nextCode(players, actor, step * state.direction));
+    const syncCounts = () => {
+      state.counts = Object.fromEntries(codes.map(c =>
+        [c, (priv.hands[c] || []).length]));
+      state.deckCount = priv.deck.length;
+    };
+    const drawCards = (code, n) => {
+      for (let i = 0; i < n; i++) {
+        if (!priv.deck.length) {
+          const top = priv.discard.pop();
+          priv.deck = shuffled(priv.discard, seededRng(randomSeed()));
+          priv.discard = [top];
+        }
+        if (priv.deck.length) priv.hands[code].push(priv.deck.shift());
+      }
+    };
+    if (move.draw) {
+      if (state.drawnPending) return null;
+      drawCards(actor, 1);
+      state.drawnPending = true;
+      state.drawnByCode = actor;
+      priv.drawnCardId = hand.at(-1)?.id || null;
+      priv.drawnCard = cardFace(hand.at(-1));
+      state.message = 'سحب بطاقة';
+      syncCounts();
+      return done();
+    }
+    if (move.pass) {
+      if (!state.drawnPending || state.drawnByCode !== actor)
+        return null;
+      state.drawnPending = false; state.drawnByCode = null;
+      priv.drawnCardId = null; priv.drawnCard = null;
+      state.message = 'مرّر الدور';
+      advance(1); syncCounts();
+      return done();
+    }
+    if (move.play) {
+      let idx = hand.findIndex(c => c.id === move.playId
+        && cardFace(c) === move.play);
+      if (idx < 0) idx = hand.findIndex(c => cardFace(c) === move.play);
+      if (idx < 0) return null;
+      const card = hand[idx];
+      if (state.drawnPending && priv.drawnCardId
+          && priv.drawnCardId !== card.id
+          && priv.drawnCard !== cardFace(card)) return null;
+      if (state.drawnPending && !priv.drawnCardId && priv.drawnCard
+          && priv.drawnCard !== cardFace(card)) return null;
+      if (!cardPlayable(card, state.topCard, state.currentColor))
+        return null;
+      const chosen = move.color;
+      if (card.color === 'wild' && !CARD_COLORS.includes(chosen))
+        return null;
+      hand.splice(idx, 1);
+      priv.discard.push(card);
+      state.topCard = cardFace(card);
+      state.discardTop = card;
+      state.currentColor = card.color === 'wild' ? chosen : card.color;
+      state.drawnPending = false; state.drawnByCode = null;
+      priv.drawnCardId = null; priv.drawnCard = null;
+      state.message = 'لعب ' + cardFace(card);
+      if (!hand.length) {
+        const gained = codes.filter(c => c !== actor)
+          .reduce((s, c) => s + (priv.hands[c] || [])
+            .reduce((t, c2) => t + cardPoints(c2), 0), 0);
+        state.scores[actor] = (state.scores[actor] || 0) + gained;
+        state.gained = gained;
+        syncCounts();
+        return done(finish(state, actor, 'تخلّص من بطاقاته 🃏'));
+      }
+      if (hand.length === 1 && !state.calledLast.includes(actor)) {
+        drawCards(actor, 2);
+        state.message += ' — لم ينادِ «بطاقة أخيرة» فسحب بطاقتين';
+      }
+      if (hand.length > 1)
+        state.calledLast = state.calledLast.filter(c => c !== actor);
+      if (card.value === 'skip') advance(2);
+      else if (card.value === 'reverse') {
+        state.direction *= -1;
+        advance(codes.length === 2 ? 2 : 1);
+      } else if (card.value === '+2' || card.value === '+4') {
+        const victim = nextCode(players, actor, state.direction);
+        drawCards(victim, card.value === '+2' ? 2 : 4);
+        advance(2);
+      } else advance(1);
+      syncCounts();
+      return done();
+    }
+    return null;
+  }
+
+  if (kind === 'okey') {
+    if (!priv.hands) return null;
+    const hand = priv.hands[actor] || [];
+    const actorIdx = codes.indexOf(actor);
+    const syncCounts = () => {
+      state.counts = Object.fromEntries(codes.map(c =>
+        [c, (priv.hands[c] || []).length]));
+      state.pileCount = priv.deck.length;
+    };
+    if (move.gosterme) {
+      if (state.gostermeCode || state.discardCount > 0) return null;
+      if (!hand.some(t => tileFaceStr(t) === state.indicatorTile))
+        return null;
+      state.gostermeCode = actor;
+      state.message = 'gösterme: أظهر قطعة المؤشر (+50)';
+      return done();
+    }
+    if (state.turnCode !== actor) return null;
+    if (move.drawPile || move.takeDiscard) {
+      if (state.phase !== 'draw') return null;
+      if (move.takeDiscard) {
+        const prevIdx = (actorIdx - 1 + codes.length) % codes.length;
+        const pile = state.discards[prevIdx];
+        if (!pile.length) return null;
+        const face = pile.pop();
+        const tile = (priv.discardPile || []).length
+          && tileFaceStr(priv.discardPile.at(-1)) === face
+          ? priv.discardPile.pop()
+          : tileObject(face, 'd' + state.seq + '-' + face);
+        hand.push(tile);
+        state.message = 'أخذ المرمية';
+      } else {
+        if (!priv.deck.length) {
+          const scores = zeroScores(players);
+          if (state.gostermeCode) scores[state.gostermeCode] = 50;
+          state.scores = scores;
+          syncCounts();
+          return done(finish(state, 'draw',
+            'انتهت كومة السحب — تعادل'));
+        }
+        hand.push(priv.deck.shift());
+        state.message = 'سحب من الكومة';
+      }
+      const piles = state.discards.filter(p => p.length);
+      state.discardTopTile = null;
+      // آخر مرمية عمومًا هي مرمية اللاعب السابق لدور السحب الحالي
+      const prevIdx = (actorIdx - 1 + codes.length) % codes.length;
+      const prevPile = state.discards[prevIdx];
+      state.discardTopTile = prevPile.length
+        ? prevPile[prevPile.length - 1] : null;
+      state.phase = 'discard';
+      syncCounts();
+      return done();
+    }
+    if (move.finish) {
+      if (state.phase !== 'discard') return null;
+      const f = move.finish;
+      let idx = hand.findIndex(t => t.id === f.discardId
+        && tileFaceStr(t) === f.discard);
+      if (idx < 0) idx = hand.findIndex(t =>
+        tileFaceStr(t) === f.discard);
+      if (idx < 0 || hand.length !== 15) return null;
+      const discardTile = hand[idx];
+      const rest = hand.filter((_, i) => i !== idx);
+      let melds = null;
+      if (Array.isArray(f.melds) && f.melds.length) {
+        if (!validateOkeyFinish(hand, discardTile.id, f.melds,
+            state.okeyFace)) return null;
+        const byId = Object.fromEntries(rest.map(t => [t.id, t]));
+        melds = f.melds.map(g => g.map(id => byId[id]));
+      } else {
+        melds = solveOkeyHand(rest, state.okeyFace);
+        if (!melds) return null;
+      }
+      const pairs = melds.length === 7
+        && melds.every(g => g.length === 2);
+      const okeyDiscard = isOkeyTile(discardTile, state.okeyFace);
+      const multiplier = (pairs ? 2 : 1) * (okeyDiscard ? 2 : 1);
+      priv.hands[actor] = rest;
+      state.discards[actorIdx].push(tileFaceStr(discardTile));
+      state.discardTopTile = tileFaceStr(discardTile);
+      state.discardCount++;
+      const scores = {};
+      const handSums = {};
+      for (const c of codes) {
+        if (c === actor) scores[c] = 100 * multiplier;
+        else {
+          handSums[c] = okeyHandPoints(priv.hands[c], state.okeyFace);
+          scores[c] = -handSums[c] * multiplier;
+        }
+        if (c === state.gostermeCode) scores[c] += 50;
+      }
+      state.scores = scores;
+      state.handSums = handSums;
+      state.gained = scores[actor];
+      state.finishInfo = { melds,
+        meldTiles: melds.map(g => g.map(tileFaceStr)),
+        discard: discardTile, discardTile: tileFaceStr(discardTile),
+        pairs, okeyDiscard, multiplier };
+      state.finishKind = pairs ? 'pairs' : 'melds';
+      state.okeyDiscard = okeyDiscard;
+      syncCounts();
+      return done(finish(state, actor,
+        pairs ? 'إنهاء بالأزواج çift 🎉' : 'إنهاء صحيح 🀄'));
+    }
+    if (move.discard) {
+      if (state.phase !== 'discard' || hand.length !== 15) return null;
+      let idx = hand.findIndex(t => t.id === move.discardId
+        && tileFaceStr(t) === move.discard);
+      if (idx < 0) idx = hand.findIndex(t =>
+        tileFaceStr(t) === move.discard);
+      if (idx < 0) return null;
+      const [tile] = hand.splice(idx, 1);
+      priv.discardPile = priv.discardPile || [];
+      priv.discardPile.push(tile);
+      state.discards[actorIdx].push(tileFaceStr(tile));
+      state.discardTopTile = tileFaceStr(tile);
+      state.discardCount++;
+      state.message = 'رمى بلاطة';
+      setTurn(nextCode(players, actor));
+      state.phase = 'draw';
+      syncCounts();
+      return done();
+    }
+    return null;
+  }
+
+  return applyNewGame(kind, { state, priv, codes, actor, move, now,
+    action, done, setTurn, players });
+}
+
+// ---------- ألعاب إضافية (نفس المخطط الموحد v2) ----------
+// gomoku/snakes/checkers/chess/ludo/race2048/battleship: يتحقق كل
+// طرف. dominoes/sudoku/crossword/drawguess: مضيف حاكم (أيدٍ/حلول
+// خاصة عنده). الشطرنج: حركات قانونية كاملة عدا التبييت والأسر
+// بالتجاوز، والترقية تلقائيًا لوزير (موثق). لودو مبسط: قطعتان.
+export const SNAKES_LADDERS = { 2:38,4:14,9:31,21:42,28:84,36:44,
+  51:67,71:91,80:100 };
+export const SNAKES_SNAKES = { 16:6,47:26,49:11,56:53,62:19,64:60,
+  87:24,93:73,95:75,98:78 };
+export const OUTSIDER_BANK_VERSION = 1;
+export const OUTSIDER_BANK = {
+  food: { label:'طعام', words:["تفاحة", "موز", "برتقال", "عنب", "بطيخ", "خبز", "جبن", "بيض", "حليب", "عسل", "تمر", "زيتون", "بطاطس", "طماطم", "خيار", "جزر", "بصل", "ثوم", "ليمون", "فراولة"] },
+  animals: { label:'حيوانات', words:["أسد", "نمر", "فيل", "زرافة", "حصان", "جمل", "قطة", "كلب", "أرنب", "ثعلب", "ذئب", "دب", "قرد", "غزال", "صقر", "بطة", "دجاجة", "سمكة", "فراشة", "نحلة"] },
+  places: { label:'أماكن', words:["مدرسة", "مستشفى", "سوق", "حديقة", "مكتبة", "مسجد", "مطار", "محطة", "مزرعة", "شاطئ", "جبل", "صحراء", "مدينة", "قرية", "متحف", "ملعب", "مطعم", "فندق", "جامعة", "ميناء"] },
+  jobs: { label:'مهن', words:["طبيب", "معلم", "مهندس", "طباخ", "نجار", "حداد", "مزارع", "صياد", "رسام", "كاتب", "سائق", "ممرض", "شرطي", "خباز", "حلاق", "كهربائي", "سباك", "مصور", "ممثل", "قاضي"] },
+  things: { label:'أشياء', words:["كرسي", "طاولة", "باب", "نافذة", "ساعة", "هاتف", "كتاب", "قلم", "حقيبة", "مفتاح", "مرآة", "سرير", "مصباح", "مظلة", "نظارة", "حذاء", "قبعة", "سيارة", "دراجة", "طائرة"] },
+  nature: { label:'طبيعة', words:["شمس", "قمر", "نجمة", "سحابة", "مطر", "ثلج", "نهر", "بحر", "شجرة", "زهرة", "وردة", "عشب", "رمل", "حجر", "نار", "هواء", "برق", "رعد", "ضباب", "جزيرة"] },
+};
+export const DRAW_WORDS = ['شمس','قمر','بيت','شجرة','سيارة','سمكة',
+  'طائرة','كتاب','زهرة','جمل','سفينة','نجمة','تفاحة','باب','كرسي',
+  'حصان','فراشة','مظلة','ساعة','جسر'];
+const CROSS_TEMPLATES = [
+  { rows:['سلام#','م####','ا#قمر','ء####','##نور'],
+    clues:['أفقي: تحية (سلام)','أفقي: يضيء الليل (قمر)',
+      'أفقي: عكس الظلام (نور)','عمودي: فوقنا أزرق (سماء)'] },
+  { rows:['شمس##','ج####','ر#بحر','ة####','#####'],
+    clues:['أفقي: تشرق صباحًا (شمس)','أفقي: ماء واسع (بحر)',
+      'عمودي: لها أغصان وأوراق (شجرة)'] },
+];
+const SUDOKU_PUZZLE =
+  '530070000600195000098000060800060003400803001700020006060000280000419005000080079';
+const SUDOKU_SOLUTION =
+  '534678912672195348198342567859761423426853791713924856961537284287419635345286179';
+
+function createNewGame(kind, state, priv, codes, opts, rng, seed) {
+  const starter = codes[state.starterIndex];
+  switch (kind) {
+    case 'gomoku':
+      state.boardText = '.'.repeat(225); state.lastCell = -1; break;
+    case 'snakes':
+      state.positions = Object.fromEntries(codes.map(c => [c, 0]));
+      state.turnCount = 0; state.commit = null; state.lastRoll = null;
+      break;
+    case 'checkers': {
+      const b = Array(64).fill('.');
+      for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
+        if ((r + c) % 2 === 0) continue;
+        if (r < 3) b[r * 8 + c] = 'b';
+        if (r > 4) b[r * 8 + c] = 'r';
+      }
+      state.boardText = b.join(''); state.mustFrom = -1;
+      state.marks = { [starter]:'r',
+        [codes.find(c => c !== starter)]:'b' };
+      break;
+    }
+    case 'chess':
+      state.boardText = 'rnbqkbnrpppppppp' + '.'.repeat(32)
+        + 'PPPPPPPPRNBQKBNR';
+      state.whiteCode = starter; state.check = false; break;
+    case 'ludo':
+      state.tokens = Object.fromEntries(codes.map(c => [c, [-1, -1]]));
+      state.turnCount = 0; state.commit = null;
+      state.pendingRoll = 0; state.lastRoll = null; break;
+    case 'race2048': {
+      state.seed = seed;
+      state.deadline = (opts.now || Date.now()) + 180000;
+      state.grids = {}; state.moveCounts = {};
+      for (const c of codes) {
+        state.grids[c] = Array(16).fill(0);
+        state.moveCounts[c] = 0;
+        spawn2048(state, c); spawn2048(state, c);
+      }
+      break;
+    }
+    case 'dominoes': {
+      let tiles = [];
+      for (let a = 0; a <= 6; a++) for (let b = a; b <= 6; b++)
+        tiles.push({ id:'d' + a + '-' + b, a, b });
+      if (opts.deckOrder) {
+        const byFace = Object.fromEntries(tiles.map(t =>
+          [t.a + '-' + t.b, t]));
+        tiles = opts.deckOrder.map((x, i) =>
+          typeof x === 'object' ? x
+            : { ...byFace[x], id:'d' + i + '-' + x });
+      } else tiles = shuffled(tiles, rng);
+      const per = codes.length === 2 ? 7 : 5;
+      priv.hands = {}; priv.deck = tiles;
+      for (const c of codes) priv.hands[c] = priv.deck.splice(0, per);
+      state.chain = []; state.ends = null; state.passes = 0;
+      state.counts = Object.fromEntries(
+        codes.map(c => [c, priv.hands[c].length]));
+      state.boneyardCount = priv.deck.length;
+      break;
+    }
+    case 'sudoku': {
+      const perm = shuffled([1,2,3,4,5,6,7,8,9], rng);
+      const map = d => d === '0' ? '0' : String(perm[Number(d) - 1]);
+      state.puzzle = [...SUDOKU_PUZZLE].map(map).join('');
+      priv.solution = [...SUDOKU_SOLUTION].map(map).join('');
+      state.solvedCells = Object.fromEntries(codes.map(c => [c, []]));
+      state.totalBlanks = [...state.puzzle].filter(d => d === '0').length;
+      priv.hands = Object.fromEntries(codes.map(c => [c, []]));
+      break;
+    }
+    case 'crossword': {
+      const t = CROSS_TEMPLATES[
+        Math.floor(rng() * CROSS_TEMPLATES.length)];
+      priv.solution = t.rows.join('');
+      state.size = 5;
+      state.grid = [...priv.solution]
+        .map(ch => ch === '#' ? '#' : '.').join('');
+      state.clues = t.clues;
+      state.solvedBy = {};
+      state.totalLetters = [...priv.solution]
+        .filter(ch => ch !== '#').length;
+      break;
+    }
+    case 'battleship':
+      state.phase = 'place'; state.commits = {};
+      state.shots = Object.fromEntries(codes.map(c => [c, []]));
+      state.hits = Object.fromEntries(codes.map(c => [c, []]));
+      state.pendingShot = null; state.reveals = {};
+      state.shipCells = 8; break;
+    case 'drawguess': {
+      let word = normalizeArabicWord(opts.word || '');
+      if (!word) word = DRAW_WORDS[
+        Math.floor(rng() * DRAW_WORDS.length)];
+      priv.word = word;
+      state.drawerCode = codes[0];
+      state.wordLength = [...word].length;
+      state.wordHash = sha256HexSync(word);
+      state.strokes = []; state.guesses = [];
+      state.deadline = (opts.now || Date.now()) + 120000;
+      state.revealedWord = '';
+      break;
+    }
+    case 'outsider': {
+      const cats = Object.keys(OUTSIDER_BANK);
+      const category = OUTSIDER_BANK[opts.category]
+        ? opts.category
+        : cats[Math.floor(rng() * cats.length)];
+      const words = OUTSIDER_BANK[category].words;
+      const word = opts.word && words.includes(opts.word)
+        ? opts.word
+        : words[Math.floor(rng() * words.length)];
+      const outsiderIndex = Number.isInteger(opts.outsiderIndex)
+        ? ((opts.outsiderIndex % codes.length) + codes.length)
+            % codes.length
+        : Math.floor(rng() * codes.length);
+      const outsider = codes[outsiderIndex];
+      priv.word = word;
+      priv.outsiderCode = outsider;
+      priv.votes = {};
+      priv.hands = {};
+      for (const c of codes) {
+        priv.hands[c] = [{ id:'w', word: c === outsider ? '' : word,
+          category, outsider: c === outsider }];
+      }
+      state.category = category;
+      state.categoryLabel = OUTSIDER_BANK[category].label;
+      state.bankVersion = OUTSIDER_BANK_VERSION;
+      state.phase = 'question';
+      state.questions = [];
+      state.voted = [];
+      state.outsiderCode = null;
+      state.options = [];
+      state.revealedWord = '';
+      priv.seed = seed;
+      break;
+    }
+    default: return false;
+  }
+  return true;
+}
+function spawn2048(state, code) {
+  const grid = state.grids[code];
+  const empty = grid.map((v, i) => v ? -1 : i).filter(i => i >= 0);
+  if (!empty.length) return;
+  const rng = seededRng(state.seed + ':2048:' + code + ':'
+    + state.moveCounts[code] + ':' + grid.join(','));
+  grid[empty[Math.floor(rng() * empty.length)]] =
+    rng() < 0.9 ? 2 : 4;
+}
+export function checkersMoves(boardText, mark, mustFrom = -1) {
+  const b = [...boardText], moves = [], caps = [];
+  const own = ch => mark === 'r' ? 'rR'.includes(ch) : 'bB'.includes(ch);
+  const foe = ch => mark === 'r' ? 'bB'.includes(ch) : 'rR'.includes(ch);
+  for (let i = 0; i < 64; i++) {
+    if (!own(b[i])) continue;
+    if (mustFrom >= 0 && i !== mustFrom) continue;
+    const r = Math.floor(i / 8), c = i % 8;
+    const dirs = b[i] === 'R' || b[i] === 'B'
+      ? [[-1,-1],[-1,1],[1,-1],[1,1]]
+      : mark === 'r' ? [[-1,-1],[-1,1]] : [[1,-1],[1,1]];
+    for (const [dr, dc] of dirs) {
+      const r1 = r + dr, c1 = c + dc;
+      if (r1 < 0 || r1 > 7 || c1 < 0 || c1 > 7) continue;
+      const j = r1 * 8 + c1;
+      if (b[j] === '.') moves.push({ from:i, to:j, capture:-1 });
+      const r2 = r + 2 * dr, c2 = c + 2 * dc;
+      if (r2 < 0 || r2 > 7 || c2 < 0 || c2 > 7) continue;
+      const k = r2 * 8 + c2;
+      // الأسر مسموح للخلف أيضًا للقطعة العادية (قاعدة شائعة)
+      if (foe(b[j]) && b[k] === '.')
+        caps.push({ from:i, to:k, capture:j });
+    }
+    if (b[i] === 'r' || b[i] === 'b') {
+      const back = mark === 'r' ? 1 : -1;
+      for (const dc of [-1, 1]) {
+        const r1 = r + back, c1 = c + dc;
+        const r2 = r + 2 * back, c2 = c + 2 * dc;
+        if (r2 < 0 || r2 > 7 || c2 < 0 || c2 > 7) continue;
+        const j = r1 * 8 + c1, k = r2 * 8 + c2;
+        if (foe(b[j]) && b[k] === '.'
+            && !caps.some(m => m.from === i && m.to === k))
+          caps.push({ from:i, to:k, capture:j });
+      }
+    }
+  }
+  return caps.length ? caps : (mustFrom >= 0 ? [] : moves);
+}
+export function chessLegalMoves(boardText, white) {
+  const b = [...boardText];
+  const own = ch => white ? /[PNBRQK]/.test(ch) : /[pnbrqk]/.test(ch);
+  const foe = ch => white ? /[pnbrqk]/.test(ch) : /[PNBRQK]/.test(ch);
+  const pseudo = [];
+  const inside = (r, c) => r >= 0 && r < 8 && c >= 0 && c < 8;
+  for (let i = 0; i < 64; i++) {
+    if (!own(b[i])) continue;
+    const r = Math.floor(i / 8), c = i % 8, t = b[i].toLowerCase();
+    const add = (r2, c2) => {
+      if (!inside(r2, c2)) return false;
+      const j = r2 * 8 + c2;
+      if (own(b[j])) return false;
+      pseudo.push({ from:i, to:j });
+      return b[j] === '.';
+    };
+    if (t === 'p') {
+      const dir = white ? -1 : 1, start = white ? 6 : 1;
+      if (inside(r + dir, c) && b[(r + dir) * 8 + c] === '.') {
+        pseudo.push({ from:i, to:(r + dir) * 8 + c });
+        if (r === start && b[(r + 2 * dir) * 8 + c] === '.')
+          pseudo.push({ from:i, to:(r + 2 * dir) * 8 + c });
+      }
+      for (const dc of [-1, 1]) {
+        const r2 = r + dir, c2 = c + dc;
+        if (inside(r2, c2) && foe(b[r2 * 8 + c2]))
+          pseudo.push({ from:i, to:r2 * 8 + c2 });
+      }
+    } else if (t === 'n') {
+      for (const [dr, dc] of [[-2,-1],[-2,1],[-1,-2],[-1,2],
+          [1,-2],[1,2],[2,-1],[2,1]]) add(r + dr, c + dc);
+    } else if (t === 'k') {
+      for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++)
+        if (dr || dc) add(r + dr, c + dc);
+    } else {
+      const dirs = t === 'r' ? [[-1,0],[1,0],[0,-1],[0,1]]
+        : t === 'b' ? [[-1,-1],[-1,1],[1,-1],[1,1]]
+        : [[-1,0],[1,0],[0,-1],[0,1],[-1,-1],[-1,1],[1,-1],[1,1]];
+      for (const [dr, dc] of dirs) {
+        let r2 = r + dr, c2 = c + dc;
+        while (add(r2, c2)) { r2 += dr; c2 += dc; }
+      }
+    }
+  }
+  return pseudo.filter(m => {
+    const nb = [...b];
+    let piece = nb[m.from];
+    nb[m.from] = '.';
+    if (piece === 'P' && m.to < 8) piece = 'Q';
+    if (piece === 'p' && m.to >= 56) piece = 'q';
+    nb[m.to] = piece;
+    return !chessInCheck(nb.join(''), white);
+  });
+}
+export function chessInCheck(boardText, white) {
+  const b = [...boardText];
+  const king = b.indexOf(white ? 'K' : 'k');
+  if (king < 0) return true;
+  const kr = Math.floor(king / 8), kc = king % 8;
+  const foe = ch => white ? /[pnbrqk]/.test(ch) : /[PNBRQK]/.test(ch);
+  // بيادق وفرسان وملك
+  const pdir = white ? -1 : 1;
+  for (const dc of [-1, 1]) {
+    const r = kr + pdir, c = kc + dc;
+    if (r >= 0 && r < 8 && c >= 0 && c < 8
+        && b[r * 8 + c] === (white ? 'p' : 'P')) return true;
+  }
+  for (const [dr, dc] of [[-2,-1],[-2,1],[-1,-2],[-1,2],
+      [1,-2],[1,2],[2,-1],[2,1]]) {
+    const r = kr + dr, c = kc + dc;
+    if (r >= 0 && r < 8 && c >= 0 && c < 8
+        && b[r * 8 + c] === (white ? 'n' : 'N')) return true;
+  }
+  for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) {
+    const r = kr + dr, c = kc + dc;
+    if ((dr || dc) && r >= 0 && r < 8 && c >= 0 && c < 8
+        && b[r * 8 + c] === (white ? 'k' : 'K')) return true;
+  }
+  const ray = (dirs, types) => {
+    for (const [dr, dc] of dirs) {
+      let r = kr + dr, c = kc + dc;
+      while (r >= 0 && r < 8 && c >= 0 && c < 8) {
+        const ch = b[r * 8 + c];
+        if (ch !== '.') {
+          if (foe(ch) && types.includes(ch.toLowerCase())) return true;
+          break;
+        }
+        r += dr; c += dc;
+      }
+    }
+    return false;
+  };
+  return ray([[-1,0],[1,0],[0,-1],[0,1]], 'rq')
+    || ray([[-1,-1],[-1,1],[1,-1],[1,1]], 'bq');
+}
+function validPlacement(p) {
+  if (!p || p.length !== 64 || /[^S.]/.test(p)) return false;
+  const seen = new Set(), sizes = [];
+  for (let i = 0; i < 64; i++) {
+    if (p[i] !== 'S' || seen.has(i)) continue;
+    const stack = [i]; seen.add(i); let size = 0;
+    while (stack.length) {
+      const j = stack.pop(); size++;
+      const r = Math.floor(j / 8), c = j % 8;
+      for (const [dr, dc] of [[-1,0],[1,0],[0,-1],[0,1]]) {
+        const r2 = r + dr, c2 = c + dc, k = r2 * 8 + c2;
+        if (r2 >= 0 && r2 < 8 && c2 >= 0 && c2 < 8
+            && p[k] === 'S' && !seen.has(k)) {
+          seen.add(k); stack.push(k);
+        }
+      }
+    }
+    sizes.push(size);
+  }
+  return sizes.sort().join() === '2,3,3';
+}
+
+function applyNewGame(kind, ctx) {
+  const { state, priv, codes, actor, move, now, action, done, setTurn,
+    players } = ctx;
+  const host = codes[0];
+  const next = c => nextCode(players, c);
+  // رمية ملتزم بها مشتركة (ثعبان/لودو)
+  const diceStep = () => {
+    if (state.turnCode !== actor) return null;
+    if (action === 'commit') {
+      if (state.commit || !move.hash) return null;
+      state.commit = { code:actor, hash:move.hash,
+        turnCount:state.turnCount };
+      return done();
+    }
+    if (action === 'reveal') {
+      if (!state.commit || state.commit.code !== actor
+          || state.commit.hash !== diceCommitHashSync(move.nonce || ''))
+        return null;
+      const value = diceValue(state.gameId, state.turnCount, actor,
+        move.nonce);
+      state.commit = null; state.turnCount++;
+      state.lastRoll = { code:actor, value };
+      return value;
+    }
+    return null;
+  };
+
+  if (kind === 'gomoku') {
+    if (state.turnCode !== actor) return null;
+    const cell = move.cell, b = [...state.boardText];
+    if (!Number.isInteger(cell) || cell < 0 || cell >= 225
+        || b[cell] !== '.') return null;
+    const mark = actor === codes[state.starterIndex] ? 'X' : 'O';
+    b[cell] = mark; state.boardText = b.join('');
+    state.lastCell = cell;
+    const r = Math.floor(cell / 15), c = cell % 15;
+    let won = false;
+    for (const [dr, dc] of [[0,1],[1,0],[1,1],[1,-1]]) {
+      let n = 1;
+      for (const s of [1, -1]) {
+        let r2 = r + dr * s, c2 = c + dc * s;
+        while (r2 >= 0 && r2 < 15 && c2 >= 0 && c2 < 15
+            && b[r2 * 15 + c2] === mark) {
+          n++; r2 += dr * s; c2 += dc * s;
+        }
+      }
+      if (n >= 5) won = true;
+    }
+    if (won) return done(finish(state, actor, 'خمسة في صف 🎉'));
+    if (!state.boardText.includes('.'))
+      return done(finish(state, 'draw', 'تعادل 🤝'));
+    setTurn(next(actor)); return done();
+  }
+  if (kind === 'snakes') {
+    const v = diceStep();
+    if (v == null || typeof v !== 'number') return v;
+    let pos = (state.positions[actor] || 0) + v;
+    if (pos > 100) pos = 200 - pos;
+    if (SNAKES_LADDERS[pos]) pos = SNAKES_LADDERS[pos];
+    if (SNAKES_SNAKES[pos]) pos = SNAKES_SNAKES[pos];
+    state.positions[actor] = pos;
+    state.scores[actor] = pos;
+    if (pos === 100) return done(finish(state, actor, 'وصل 100 🐍'));
+    if (v !== 6) setTurn(next(actor));
+    return done();
+  }
+  if (kind === 'checkers') {
+    if (state.turnCode !== actor) return null;
+    const mark = state.marks[actor];
+    const legal = checkersMoves(state.boardText, mark, state.mustFrom);
+    const m = legal.find(x => x.from === move.from && x.to === move.to);
+    if (!m) return null;
+    const b = [...state.boardText];
+    let piece = b[m.from]; b[m.from] = '.';
+    if (m.capture >= 0) b[m.capture] = '.';
+    const row = Math.floor(m.to / 8);
+    let promoted = false;
+    if (piece === 'r' && row === 0) { piece = 'R'; promoted = true; }
+    if (piece === 'b' && row === 7) { piece = 'B'; promoted = true; }
+    b[m.to] = piece; state.boardText = b.join('');
+    const foeCode = codes.find(c => c !== actor);
+    const foeMark = state.marks[foeCode];
+    if (!b.some(ch => foeMark === 'r' ? 'rR'.includes(ch)
+        : 'bB'.includes(ch)))
+      return done(finish(state, actor, 'أسرت كل القطع 👑'));
+    if (m.capture >= 0 && !promoted) {
+      const more = checkersMoves(state.boardText, mark, m.to)
+        .filter(x => x.capture >= 0);
+      if (more.length) { state.mustFrom = m.to; return done(); }
+    }
+    state.mustFrom = -1;
+    if (!checkersMoves(state.boardText, foeMark).length)
+      return done(finish(state, actor, 'لا حركات للخصم 👑'));
+    setTurn(foeCode); return done();
+  }
+  if (kind === 'chess') {
+    if (state.turnCode !== actor) return null;
+    const white = actor === state.whiteCode;
+    const legal = chessLegalMoves(state.boardText, white);
+    const m = legal.find(x => x.from === move.from && x.to === move.to);
+    if (!m) return null;
+    const b = [...state.boardText];
+    let piece = b[m.from]; b[m.from] = '.';
+    if (piece === 'P' && m.to < 8) piece = 'Q';
+    if (piece === 'p' && m.to >= 56) piece = 'q';
+    b[m.to] = piece; state.boardText = b.join('');
+    state.lastFrom = m.from; state.lastTo = m.to;
+    const foeCode = codes.find(c => c !== actor);
+    const foeMoves = chessLegalMoves(state.boardText, !white);
+    state.check = chessInCheck(state.boardText, !white);
+    if (!foeMoves.length) {
+      if (state.check)
+        return done(finish(state, actor, 'كش مات ♟️'));
+      return done(finish(state, 'draw', 'جمود — تعادل 🤝'));
+    }
+    setTurn(foeCode); return done();
+  }
+  if (kind === 'ludo') {
+    if (state.pendingRoll) {
+      if (state.turnCode !== actor) return null;
+      const roll = state.pendingRoll;
+      const idx = codes.indexOf(actor);
+      const offset = idx * 10;
+      const tokens = state.tokens[actor];
+      const canMove = tokens.map(t =>
+        t === -1 ? roll === 6 : t < 40 && t + roll <= 40);
+      if (move.pass) {
+        if (canMove.some(Boolean)) return null;
+        state.pendingRoll = 0;
+        if (roll !== 6) setTurn(next(actor));
+        return done();
+      }
+      const ti = move.token;
+      if (!Number.isInteger(ti) || ti < 0 || ti > 1
+          || !canMove[ti]) return null;
+      let captured = false;
+      tokens[ti] = tokens[ti] === -1 ? 0 : tokens[ti] + roll;
+      if (tokens[ti] < 40) {
+        const abs = (tokens[ti] + offset) % 40;
+        for (const c of codes) {
+          if (c === actor) continue;
+          const oOff = codes.indexOf(c) * 10;
+          state.tokens[c] = state.tokens[c].map(t =>
+            t >= 0 && t < 40 && (t + oOff) % 40 === abs
+              ? (captured = true, -1) : t);
+        }
+      }
+      state.pendingRoll = 0;
+      state.scores[actor] = tokens.reduce((s, t) =>
+        s + Math.max(0, t), 0);
+      if (tokens.every(t => t === 40))
+        return done(finish(state, actor, 'أوصل القطعتين 🏠'));
+      if (roll !== 6 && !captured && tokens[ti] !== 40)
+        setTurn(next(actor));
+      return done();
+    }
+    const v = diceStep();
+    if (v == null || typeof v !== 'number') return v;
+    state.pendingRoll = v;
+    return done();
+  }
+  if (kind === 'race2048') {
+    if (move.finish) {
+      if (now < state.deadline
+          && !codes.every(c => !grid2048Moves(state.grids[c])))
+        return null;
+      const best = Math.max(...codes.map(c => state.scores[c] || 0));
+      const winners = codes.filter(c =>
+        (state.scores[c] || 0) === best);
+      return done(finish(state,
+        winners.length === 1 ? winners[0] : 'draw',
+        'انتهى سباق 2048 🔢'));
+    }
+    if (now >= state.deadline) return null;
+    const dir = move.dir;
+    if (!['L','R','U','D'].includes(dir)) return null;
+    const res = slide2048(state.grids[actor], dir);
+    if (!res.changed) return null;
+    state.grids[actor] = res.grid;
+    state.scores[actor] = (state.scores[actor] || 0) + res.gained;
+    state.moveCounts[actor]++;
+    spawn2048(state, actor);
+    return done();
+  }
+  if (kind === 'dominoes') {
+    if (state.turnCode !== actor || !priv.hands) return null;
+    const hand = priv.hands[actor] || [];
+    const sync = () => {
+      state.counts = Object.fromEntries(
+        codes.map(c => [c, (priv.hands[c] || []).length]));
+      state.boneyardCount = (priv.deck || []).length;
+    };
+    const endGame = () => {
+      const pips = Object.fromEntries(codes.map(c => [c,
+        (priv.hands[c] || []).reduce((s, t) => s + t.a + t.b, 0)]));
+      const best = Math.min(...codes.map(c => pips[c]));
+      const winners = codes.filter(c => pips[c] === best);
+      if (winners.length === 1)
+        state.scores[winners[0]] = codes
+          .filter(c => c !== winners[0])
+          .reduce((s, c) => s + pips[c], 0);
+      state.finalPips = pips;
+      return done(finish(state,
+        winners.length === 1 ? winners[0] : 'draw',
+        'انتهت الدومينو 🁢'));
+    };
+    if (move.draw) {
+      if (!priv.deck || !priv.deck.length) return null;
+      hand.push(priv.deck.shift()); sync(); return done();
+    }
+    if (move.pass) {
+      if (priv.deck && priv.deck.length) return null;
+      const playable = hand.some(t => !state.ends
+        || t.a === state.ends[0] || t.b === state.ends[0]
+        || t.a === state.ends[1] || t.b === state.ends[1]);
+      if (playable) return null;
+      state.passes++;
+      if (state.passes >= codes.length) { sync(); return endGame(); }
+      setTurn(next(actor)); sync(); return done();
+    }
+    const face = String(move.play || '');
+    const idx = hand.findIndex(t =>
+      (t.a + '-' + t.b) === face || (t.b + '-' + t.a) === face
+      || t.id === move.playId);
+    if (idx < 0) return null;
+    const tile = hand[idx];
+    const side = move.side === 'L' ? 'L' : 'R';
+    if (!state.ends) {
+      hand.splice(idx, 1);
+      state.chain = [tile.a + '-' + tile.b];
+      state.ends = [tile.a, tile.b];
+    } else {
+      const end = side === 'L' ? state.ends[0] : state.ends[1];
+      if (tile.a !== end && tile.b !== end) return null;
+      hand.splice(idx, 1);
+      const other = tile.a === end ? tile.b : tile.a;
+      const oriented = side === 'L'
+        ? other + '-' + end : end + '-' + other;
+      if (side === 'L') {
+        state.chain.unshift(oriented); state.ends[0] = other;
+      } else {
+        state.chain.push(oriented); state.ends[1] = other;
+      }
+    }
+    state.passes = 0; sync();
+    if (!hand.length) return endGame();
+    setTurn(next(actor)); return done();
+  }
+  if (kind === 'sudoku') {
+    if (!priv.solution) return null;
+    const cell = move.cell, digit = move.digit;
+    if (!Number.isInteger(cell) || cell < 0 || cell > 80
+        || state.puzzle[cell] !== '0'
+        || state.solvedCells[actor].includes(cell)) return null;
+    if (String(digit) !== priv.solution[cell]) {
+      state.scores[actor] = (state.scores[actor] || 0) - 5;
+      state.message = 'رقم خاطئ (-5)';
+      return done();
+    }
+    state.solvedCells[actor].push(cell);
+    state.scores[actor] = (state.scores[actor] || 0) + 10;
+    priv.hands = priv.hands || {};
+    priv.hands[actor] = state.solvedCells[actor]
+      .map(c => ({ id:'c' + c, cell:c,
+        digit:Number(priv.solution[c]) }));
+    if (state.solvedCells[actor].length >= state.totalBlanks)
+      return done(finish(state, actor, 'أكمل السودوكو 🔢'));
+    return done();
+  }
+  if (kind === 'crossword') {
+    if (!priv.solution) return null;
+    const cell = move.cell;
+    const letter = normalizeArabicWord(move.letter || '');
+    if (!Number.isInteger(cell) || cell < 0 || cell >= 25
+        || state.grid[cell] !== '.' || [...letter].length !== 1)
+      return null;
+    if (letter !== priv.solution[cell]) {
+      state.scores[actor] = (state.scores[actor] || 0) - 2;
+      state.message = 'حرف خاطئ (-2)';
+      return done();
+    }
+    const g = [...state.grid]; g[cell] = letter;
+    state.grid = g.join('');
+    state.solvedBy[cell] = actor;
+    state.scores[actor] = (state.scores[actor] || 0) + 10;
+    if (!state.grid.includes('.')) {
+      const best = Math.max(...codes.map(c => state.scores[c] || 0));
+      const winners = codes.filter(c =>
+        (state.scores[c] || 0) === best);
+      return done(finish(state,
+        winners.length === 1 ? winners[0] : 'draw',
+        'اكتملت الكلمات المتقاطعة ✏️'));
+    }
+    return done();
+  }
+  if (kind === 'battleship') {
+    const foe = codes.find(c => c !== actor);
+    if (state.phase === 'place') {
+      if (action !== 'commit' || !move.hash
+          || state.commits[actor]) return null;
+      state.commits[actor] = move.hash;
+      if (codes.every(c => state.commits[c])) {
+        state.phase = 'battle';
+        setTurn(codes[state.starterIndex]);
+      }
+      return done();
+    }
+    if (state.phase === 'battle') {
+      if (move.answer) {
+        if (!state.pendingShot || state.pendingShot.by === actor)
+          return null;
+        const cell = state.pendingShot.cell;
+        const shooter = state.pendingShot.by;
+        state.pendingShot = null;
+        if (move.hit) {
+          state.hits[shooter].push(cell);
+          if (state.hits[shooter].length >= state.shipCells) {
+            state.phase = 'reveal';
+            state.shooterCode = shooter;
+            return done();
+          }
+          setTurn(shooter);
+        } else setTurn(actor);
+        return done();
+      }
+      if (state.turnCode !== actor || state.pendingShot) return null;
+      const cell = move.cell;
+      if (!Number.isInteger(cell) || cell < 0 || cell > 63
+          || state.shots[actor].includes(cell)) return null;
+      state.shots[actor].push(cell);
+      state.pendingShot = { by:actor, cell };
+      return done();
+    }
+    if (state.phase === 'reveal') {
+      const placement = String(move.placement || '');
+      if (!placement || state.reveals[actor]) return null;
+      if (sha256HexSync(placement + ':' + (move.salt || ''))
+          !== state.commits[actor]) {
+        return done(finish(state, foe,
+          'تموضع لا يطابق الالتزام — خسارة 🚢'));
+      }
+      state.reveals[actor] = placement;
+      if (!codes.every(c => state.reveals[c])) return done();
+      const shooter = state.shooterCode;
+      const defender = codes.find(c => c !== shooter);
+      const defPlace = state.reveals[defender];
+      const honest = state.shots[shooter].every(cell =>
+        state.hits[shooter].includes(cell)
+          === (defPlace[cell] === 'S'));
+      if (!validPlacement(state.reveals[shooter]))
+        return done(finish(state, defender, 'تموضع غير صالح 🚢'));
+      if (!validPlacement(defPlace) || !honest)
+        return done(finish(state, shooter,
+          'أغرق كل السفن (أو كذب المدافع) 🚢'));
+      return done(finish(state, shooter, 'أغرق كل السفن 🚢'));
+    }
+    return null;
+  }
+  if (kind === 'drawguess') {
+    if (move.stroke || move.clear) {
+      if (actor !== state.drawerCode) return null;
+      if (move.clear) { state.strokes = []; return done(); }
+      const pts = move.stroke.points || [];
+      if (!Array.isArray(pts) || pts.length < 2 || pts.length > 400
+          || pts.length % 2
+          || pts.some(n => !Number.isInteger(n) || n < 0 || n > 1000)
+          || state.strokes.length >= 200) return null;
+      state.strokes.push({ points:pts,
+        color:String(move.stroke.color || '#000').slice(0, 16),
+        width:Math.min(30, Math.max(1, move.stroke.width || 4)) });
+      return done();
+    }
+    if (move.timeout) {
+      if (actor !== host || now < state.deadline) return null;
+      state.revealedWord = priv.word || '';
+      return done(finish(state, 'draw', 'انتهى الوقت 🎨'));
+    }
+    const guess = normalizeArabicWord(move.guess || '');
+    if (actor === state.drawerCode || !guess || !priv.word)
+      return null;
+    const correct = guess === priv.word;
+    state.guesses.push({ code:actor, text:guess, correct });
+    if (state.guesses.length > 50) state.guesses.shift();
+    if (correct) {
+      state.scores[actor] = (state.scores[actor] || 0) + 100;
+      state.scores[state.drawerCode] =
+        (state.scores[state.drawerCode] || 0) + 50;
+      state.revealedWord = priv.word;
+      return done(finish(state, actor, 'خمّن الكلمة 🎨'));
+    }
+    return done();
+  }
+  if (kind === 'outsider') {
+    if (!priv.word || !priv.outsiderCode) return null;
+    if (state.phase === 'question') {
+      if (move.skipQuestions) {
+        if (actor !== host) return null;
+        state.phase = 'vote';
+        return done();
+      }
+      if (state.turnCode !== actor) return null;
+      const target = move.ask;
+      if (!codes.includes(target) || target === actor) return null;
+      state.questions.push({ from:actor, to:target,
+        text:String(move.text || '').slice(0, 120) });
+      if (state.questions.length >= codes.length) {
+        state.phase = 'vote';
+      } else setTurn(next(actor));
+      return done();
+    }
+    if (state.phase === 'vote') {
+      const target = move.vote;
+      if (!codes.includes(target) || target === actor
+          || state.voted.includes(actor)) return null;
+      priv.votes = priv.votes || {};
+      priv.votes[actor] = target;
+      state.voted.push(actor);
+      if (state.voted.length < codes.length) return done();
+      const tally = {};
+      for (const c of codes) tally[c] = 0;
+      for (const v of Object.values(priv.votes)) tally[v]++;
+      state.tally = tally;
+      state.outsiderCode = priv.outsiderCode;
+      const max = Math.max(...codes.map(c => tally[c]));
+      const caught = tally[priv.outsiderCode] === max
+        && codes.filter(c => tally[c] === max).length === 1;
+      state.caught = caught;
+      if (!caught) {
+        state.scores[priv.outsiderCode] =
+          (state.scores[priv.outsiderCode] || 0) + 100;
+        state.revealedWord = priv.word;
+        return done(finish(state, priv.outsiderCode,
+          'لم يُكشف اللي برا السالفة 🕵️'));
+      }
+      const words = OUTSIDER_BANK[state.category].words
+        .filter(w => w !== priv.word);
+      const optsRng = seededRng((priv.seed || '') + ':outsider-options');
+      const decoys = shuffled(words, optsRng).slice(0, 3);
+      state.options = shuffled([priv.word, ...decoys], optsRng);
+      state.phase = 'guess';
+      setTurn(priv.outsiderCode);
+      return done();
+    }
+    if (state.phase === 'guess') {
+      if (actor !== priv.outsiderCode) return null;
+      const guess = normalizeArabicWord(move.guess || '');
+      if (!guess) return null;
+      state.revealedWord = priv.word;
+      if (guess === normalizeArabicWord(priv.word)) {
+        state.scores[actor] = (state.scores[actor] || 0) + 100;
+        return done(finish(state, actor,
+          'كُشف لكنه خمّن الكلمة 🕵️'));
+      }
+      for (const c of codes) {
+        if (c !== actor)
+          state.scores[c] = (state.scores[c] || 0) + 50;
+      }
+      const winners = codes.filter(c => c !== actor);
+      return done(finish(state,
+        winners.length === 1 ? winners[0] : 'draw',
+        'كُشف اللي برا السالفة ولم يخمّن 🎉'));
+    }
+    return null;
+  }
+  return null;
+}
+function slide2048(grid, dir) {
+  const out = Array(16).fill(0);
+  let gained = 0, changed = false;
+  for (let line = 0; line < 4; line++) {
+    const idx = [];
+    for (let i = 0; i < 4; i++) {
+      const r = dir === 'U' ? i : dir === 'D' ? 3 - i : line;
+      const c = dir === 'L' ? i : dir === 'R' ? 3 - i : line;
+      idx.push(r * 4 + c);
+    }
+    const vals = idx.map(i => grid[i]).filter(v => v);
+    const merged = [];
+    for (let i = 0; i < vals.length; i++) {
+      if (vals[i] === vals[i + 1]) {
+        merged.push(vals[i] * 2); gained += vals[i] * 2; i++;
+      } else merged.push(vals[i]);
+    }
+    while (merged.length < 4) merged.push(0);
+    idx.forEach((cell, i) => { out[cell] = merged[i]; });
+  }
+  changed = out.some((v, i) => v !== grid[i]);
+  return { grid:out, gained:changed ? gained : 0, changed };
+}
+function grid2048Moves(grid) {
+  return ['L','R','U','D'].some(d => slide2048(grid, d).changed);
+}
