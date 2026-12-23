@@ -3554,7 +3554,7 @@ function refreshContactsSettings() {
   if (ui.tab === 'settings') renderSettings();
 }
 // صفحة الإعدادات ⚙️: كل ما ليس جهاتٍ بذاتها، بتحذيراته كما هي.
-const WEB_VERSION = 'v31'; // يوافق كاش sw.js ittisalna-v31
+const WEB_VERSION = 'v32'; // يوافق كاش sw.js ittisalna-v32
 function renderSettings() {
   const el = $('#settingsList'); if (!el) return;
   el.innerHTML = `<div class="card">
@@ -5947,29 +5947,57 @@ function okeyHtml(game) {
   const canDraw = myTurn && st.phase === 'draw' && st.status === 'playing';
   const half = Math.ceil(hand.length / 2);
   const rows = [hand.slice(0, half), hand.slice(half)];
-  let html = `<div class="okeytable">
-    <div class="center"><div class="muted">المؤشر</div>
-      ${okeyTileHtml(st.indicator, game, { small:true })}
-      <div class="muted">الأوكي: ${G.OKEY_COLOR_LABELS[st.okeyFace.color]}
-        ${st.okeyFace.num} ★</div></div>
-    <div class="center"><div class="muted">الرزمة (${st.pileCount})</div>
-      <button class="okeypile${canDraw ? ' drawready' : ''}" data-gmove="okeydraw"
-        ${canDraw ? '' : 'disabled'}>اسحب<br>🀄</button></div>
-    <div class="center"><div class="muted">آخر مرمية</div>
-      ${st.discardTop
-        ? `<button class="okeytake${canDraw ? ' drawready' : ''}"
-            data-gmove="okeytake" ${canDraw ? '' : 'disabled'}
-            title="المسها لأخذها">${okeyTileHtml(st.discardTop, game,
+  // مقاعد حول طاولة خضراء: أنا أسفل، والخصوم يمين/أعلى/يسار بترتيب الدور
+  const meIdx = Math.max(0, game.players.findIndex(p => p.code === myCode()));
+  const others = game.players.map((p, i) => ({ p, i }))
+    .filter(x => x.i !== meIdx)
+    .sort((a, b) => ((a.i - meIdx + game.players.length) % game.players.length)
+      - ((b.i - meIdx + game.players.length) % game.players.length));
+  const seatPos = others.length === 1 ? ['top']
+    : others.length === 2 ? ['right', 'left'] : ['right', 'top', 'left'];
+  const posOf = {};
+  others.forEach((x, k) => { posOf[x.p.code] = seatPos[k]; });
+  posOf[myCode()] = 'bottom';
+  const prevCode = game.players[(meIdx - 1 + game.players.length)
+    % game.players.length]?.code;
+  const seatHtml = (player, idx, pos) => {
+    const pile = (st.discards || [])[idx] || [];
+    const last = pile.length ? G.tileObject(pile[pile.length - 1],
+      'seat-' + player.code) : null;
+    const takeable = canDraw && player.code === prevCode && st.discardTop;
+    const discard = last
+      ? (takeable
+        ? `<button class="okeytake seatdiscard" data-gmove="okeytake"
+            title="المسها لأخذها">${okeyTileHtml(last, game,
               { small:true, plain:true })}</button>`
-        : '<div class="okeypile">لا شيء</div>'}
-      <div><button class="btn small alt" data-gmove="okeytake"
-        ${canDraw && st.discardTop ? '' : 'disabled'}>
-        خذها 👆</button></div></div>
-    <div class="center"><div class="muted">قطع اللاعبين ونقاطهم</div>
-      ${game.players.map(p => `<div>${esc(gameName(game, p.code))}:
-        ${st.counts[p.code]} قطعة • نقاط ${st.scores?.[p.code] || 0}
-        ${st.gosterme === p.code ? '• gösterme ✓' : ''}</div>`).join('')}
-    </div></div>`;
+        : `<span class="seatdiscard">${okeyTileHtml(last, game,
+            { small:true, plain:true })}</span>`)
+      : '<span class="seatdiscard empty"></span>';
+    return `<div class="okeyseat seat-${pos}${st.turn === player.code
+        && st.status === 'playing' ? ' turn' : ''}">
+      <div class="okeyplate"><b>${esc(gameName(game, player.code))}</b>
+        <span>${st.counts[player.code]} 🀄 • ${st.scores?.[player.code] || 0} نقطة${st.gosterme === player.code ? ' • gösterme ✓' : ''}</span></div>
+      ${discard}</div>`;
+  };
+  const arrow = { top:'⬆️', left:'⬅️', right:'➡️', bottom:'⬇️' }[posOf[st.turn]] || '⬇️';
+  let html = `<div class="okeyfelt">
+    <div class="okeyarena">
+      ${others.map((x, k) => seatHtml(x.p, x.i, seatPos[k])).join('')}
+      <div class="okeycenter">
+        <div class="okeyturnarrow" title="صاحب الدور">${st.status === 'playing' ? arrow : '🏁'}</div>
+        <div class="okeycenterrow">
+          <div class="center"><div class="okeyfeltlabel">المؤشر</div>
+            ${okeyTileHtml(st.indicator, game, { small:true })}
+            <div class="okeyfeltlabel">الأوكي ${G.OKEY_COLOR_LABELS[st.okeyFace.color]} ${st.okeyFace.num} ★</div></div>
+          <div class="center"><div class="okeyfeltlabel">الرزمة</div>
+            <button class="okeypileback${canDraw ? ' drawready' : ''}"
+              data-gmove="okeydraw" ${canDraw ? '' : 'disabled'}
+              title="المس للسحب">${st.pileCount}</button>
+            <div class="okeyfeltlabel">${canDraw ? 'المس للسحب 👆' : 'بلاطة'}</div></div>
+        </div>
+      </div>
+    </div>
+    ${seatHtml(game.players[meIdx], meIdx, 'bottom')}`;
   if (st.status === 'playing') {
     html += myTurn
       ? `<p class="center">🎯 دورك: ${st.phase === 'draw'
@@ -6043,7 +6071,7 @@ function okeyHtml(game) {
       <div>القطعة الأخيرة: ${okeyTileHtml(fi.discard, game, { small:true })}</div>
       </div>`;
   }
-  return html;
+  return html + '</div>';
 }
 /** سحب قطع الأوكي على الرف (لمس/فأرة) للتبديل، واللمس البسيط للاختيار. */
 function wireOkeyDrag(game) {
