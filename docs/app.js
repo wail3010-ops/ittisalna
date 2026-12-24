@@ -3711,7 +3711,7 @@ function refreshContactsSettings() {
   if (ui.tab === 'settings') renderSettings();
 }
 // صفحة الإعدادات ⚙️: كل ما ليس جهاتٍ بذاتها، بتحذيراته كما هي.
-const WEB_VERSION = 'v37'; // يوافق كاش sw.js ittisalna-v37
+const WEB_VERSION = 'v38'; // يوافق كاش sw.js ittisalna-v38
 // ===== تحديثات الويب (v36): شريط «يوجد تحديث جديد» =====
 // Service Worker الجديد يبقى waiting (لا skipWaiting تلقائي في sw.js)
 // فنعرض شريطًا عربيًا؛ «تحديث الآن» يرسل skip-waiting ثم controllerchange
@@ -6435,7 +6435,13 @@ function okeyAutoArrange(game, force) {
   game.okeySuggested = a.suggestedDiscard?.id || null;
   game.okeyWinning = a.winning;
   game.okeyWinningDiscard = a.winningDiscard?.id || null;
-  game.okeyOrder = [...a.groups.flat(), ...a.leftovers].map(t => t.id); game.okeyUserGaps = [];
+  const arranged = [...a.groups.flat(), ...a.leftovers].map(t => t.id);
+  // v1.49: apply only an exact permutation of the hand.
+  if (arranged.length === hand.length
+      && [...arranged].sort().join(',')
+        === hand.map(t => t.id).sort().join(',')) {
+    game.okeyOrder = arranged; game.okeyUserGaps = [];
+  } else repairOkeyHand(game);
   // المقترحة محددة سلفًا: لمسة واحدة عليها ترميها
   if (isMyGameTurn(game) && game.state.phase === 'discard'
       && game.okeySuggested && !game.okeyWinningDiscard)
@@ -6448,7 +6454,35 @@ function okeyDiscardTile(game, tile) {
   game.okeyHint = null;
   doGameMove(game, { discard: G.tileFaceStr(tile), discardId: tile.id });
 }
+// v1.49: arrangement (okeyOrder) is display-only, derived from
+// the hand; it never mutates/loses tiles. A lost myHand is
+// restored from the host secret; an invalid/empty arrangement
+// is rebuilt from the hand (corrupted game recovers).
+function repairOkeyHand(game) {
+  if (!game || game.kind !== 'okey') return;
+  const secret = game.private && game.private.hands
+    ? game.private.hands[myCode()] : null;
+  if (Array.isArray(secret) && secret.length) {
+    if (!Array.isArray(game.myHand)
+        || game.myHand.length !== secret.length
+        || game.myHand.some((t, i) => !t || t.id !== secret[i].id))
+      game.myHand = secret;
+  }
+  const hand = game.myHand || [];
+  const ids = hand.map(t => t.id);
+  const order = game.okeyOrder || [];
+  const valid = order.length === ids.length
+    && [...order].sort().join(',') === [...ids].sort().join(',');
+  if (hand.length && !valid) {
+    const byId = Object.fromEntries(hand.map(t => [t.id, t]));
+    const kept = order.filter(id => byId[id]);
+    for (const id of ids) if (!kept.includes(id)) kept.push(id);
+    game.okeyOrder = kept;
+    game.okeyUserGaps = [];
+  }
+}
 function okeyOrderedHand(game) {
+  repairOkeyHand(game);
   const hand = game.myHand || [];
   const byId = Object.fromEntries(hand.map(t => [t.id, t]));
   let order = (game.okeyOrder || []).filter(id => byId[id]);
@@ -6800,7 +6834,11 @@ function wireOkeyDrag(game) {
         const effDrop = makeGap ? order.length - 1 : drop;
         const next = okeyDragMove(order, from, effDrop);
         cleanup();
-        if (next && next.length === order.length) {
+        const handIds = (game.myHand || []).map(t => t.id);
+        if (next && next.length === order.length
+            && next.length === handIds.length
+            && [...next].sort().join(',')
+              === [...handIds].sort().join(',')) {
           game.okeyOrder = next;
           game.okeyGroups = null;
           const gaps = new Set(game.okeyUserGaps || []);
@@ -6825,7 +6863,8 @@ function wireOkeyDrag(game) {
   });
 }
 function okeySwap(game, aId, bId) {
-  const order = game.okeyOrder || [];
+  repairOkeyHand(game);
+  const order = [...(game.okeyOrder || [])];
   const i = order.indexOf(aId), j = order.indexOf(bId);
   if (i < 0 || j < 0) return;
   [order[i], order[j]] = [order[j], order[i]];
