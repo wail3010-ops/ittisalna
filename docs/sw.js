@@ -5,9 +5,16 @@
 // endpoint خدمة الدفع، فيصل حدث push هنا حتى و«اتصالنا» مغلق، ونعرض
 // إشعارًا عامًا باسم «اتصالنا» (لا اسم مرسل ولا محتوى). إن حجب CORS
 // الإرسال المباشر من متصفح المُرسِل يبقى ntfy احتياطيًا من الصفحة.
-const CACHE = 'ittisalna-v35';
+const CACHE = 'ittisalna-v36';
 const FILES = ['./','index.html','app.js','protocol.js','games.js','quiz-bank.json','mqtt.js','qrcode.js','jsqr.js','manifest.webmanifest','icon-192.png','icon-512.png','apple-touch-icon.png'];
-self.addEventListener('install', e => e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting())));
+// v36 تحديثات: لا skipWaiting تلقائيًا — النسخة الجديدة تنتظر (waiting)
+// والصفحة تعرض شريط «يوجد تحديث جديد»؛ ضغط «تحديث الآن» يرسل
+// {type:'skip-waiting'} فتتفعّل ثم تعيد الصفحة تحميل نفسها. أول تثبيت
+// (بلا نسخة سابقة) يتفعّل مباشرة كالمعتاد.
+self.addEventListener('install', e => e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES))));
+self.addEventListener('message', e => {
+  if (e.data && e.data.type === 'skip-waiting') self.skipWaiting();
+});
 self.addEventListener('activate', e => e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())));
 self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET') return;

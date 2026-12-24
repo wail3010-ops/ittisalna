@@ -3711,7 +3711,104 @@ function refreshContactsSettings() {
   if (ui.tab === 'settings') renderSettings();
 }
 // صفحة الإعدادات ⚙️: كل ما ليس جهاتٍ بذاتها، بتحذيراته كما هي.
-const WEB_VERSION = 'v35'; // يوافق كاش sw.js ittisalna-v35
+const WEB_VERSION = 'v36'; // يوافق كاش sw.js ittisalna-v36
+// ===== تحديثات الويب (v36): شريط «يوجد تحديث جديد» =====
+// Service Worker الجديد يبقى waiting (لا skipWaiting تلقائي في sw.js)
+// فنعرض شريطًا عربيًا؛ «تحديث الآن» يرسل skip-waiting ثم controllerchange
+// يعيد التحميل بالنسخة الجديدة، و«لاحقًا» يخفي الشريط لهذه الجلسة.
+// فحص يدوي من الإعدادات ⚙️ عبر reg.update()، وفحص تلقائي عند الفتح وكل
+// ساعة. لا إعادة تحميل أثناء مكالمة/رنين أبدًا.
+let updateWaitingWorker = null;
+let updateReloading = false;
+let updateBannerDismissed = false;
+function webCallBusy() {
+  return call.state !== 'idle' || !!waiting || gcall.state !== 'idle';
+}
+function showUpdateBanner(worker) {
+  if (worker) updateWaitingWorker = worker;
+  const el = $('#updateBanner');
+  if (el && !updateBannerDismissed) el.hidden = false;
+}
+function applyWebUpdate() {
+  if (webCallBusy()) {
+    feedbackToast('أنهِ المكالمة أولًا ثم اضغط «تحديث الآن»');
+    return;
+  }
+  const w = updateWaitingWorker || (swReg && swReg.waiting);
+  if (w) {
+    updateReloading = true;
+    w.postMessage({ type:'skip-waiting' });
+    // احتياط إن لم يصل controllerchange: إعادة تحميل بعد 3 ثوانٍ
+    // (ما لم تبدأ مكالمة في الأثناء).
+    setTimeout(() => {
+      if (!updateReloading) return;
+      if (webCallBusy()) {
+        updateReloading = false;
+        feedbackToast('أنهِ المكالمة أولًا ثم اضغط «تحديث الآن»');
+        return;
+      }
+      updateReloading = false;
+      location.reload();
+    }, 3000);
+  } else location.reload();
+}
+function watchSwUpdates(reg) {
+  if (reg.waiting && navigator.serviceWorker.controller)
+    showUpdateBanner(reg.waiting);
+  reg.addEventListener('updatefound', () => {
+    const nw = reg.installing;
+    if (!nw) return;
+    nw.addEventListener('statechange', () => {
+      if (nw.state === 'installed' && navigator.serviceWorker.controller)
+        showUpdateBanner(nw);
+    });
+  });
+}
+function updateCardHtml() {
+  return `<div class="card" id="updateCard">
+    <div><b>🔄 التحديثات</b></div>
+    <div class="note">نسخة الويب الحالية: <b>${WEB_VERSION}</b>.
+    عند صدور نسخة جديدة يظهر شريط «يوجد تحديث جديد» أسفل الشاشة،
+    واضغط «تحديث الآن» لتفعيلها — دون فقدان اسمك أو جهاتك أو محادثاتك.</div>
+    <button class="btn small" id="checkUpdateBtn">🔄 التحقق من التحديثات</button>
+    <div class="note" id="updateCheckNote"></div>
+  </div>`;
+}
+function wireUpdateCard() {
+  const btn = $('#checkUpdateBtn');
+  if (btn) btn.onclick = checkWebUpdateManual;
+}
+async function checkWebUpdateManual() {
+  const note = $('#updateCheckNote');
+  if (!('serviceWorker' in navigator)) {
+    if (note) note.textContent =
+      'متصفحك لا يدعم التحديث التلقائي؛ أعد تحميل الصفحة للحصول على أحدث نسخة.';
+    return;
+  }
+  feedbackToast('جارٍ التحقق من التحديثات…');
+  try {
+    const reg = swReg || await navigator.serviceWorker.ready;
+    swReg = reg;
+    await reg.update();
+    if (reg.waiting) {
+      updateBannerDismissed = false;
+      showUpdateBanner(reg.waiting);
+      if (note) note.textContent =
+        'يوجد تحديث جديد 🎉 — اضغط «تحديث الآن» في الشريط أسفل الشاشة.';
+    } else if (reg.installing) {
+      if (note) note.textContent =
+        'جارٍ تنزيل تحديث جديد… سيظهر شريط التحديث عند جاهزيته.';
+    } else {
+      if (note) note.textContent =
+        'أنت تستخدم أحدث نسخة ✅ (' + WEB_VERSION + ')';
+      feedbackToast('أنت تستخدم أحدث نسخة ✅');
+    }
+  } catch (_) {
+    if (note) note.textContent =
+      'تعذّر التحقق من التحديثات — تحقق من اتصالك بالإنترنت وحاول مرة أخرى.';
+    feedbackToast('تعذّر التحقق من التحديثات، تحقق من الإنترنت');
+  }
+}
 function renderSettings() {
   const el = $('#settingsList'); if (!el) return;
   // لا تُعد بناء الإعدادات أثناء الكتابة في «تواصل معنا» (تضيع الكتابة/التركيز)
@@ -3734,6 +3831,7 @@ function renderSettings() {
     + familyCardHtml()
     + directoryCardHtml()
     + blockedListHtml()
+    + updateCardHtml()
     + feedbackCardHtml()
     + `<div class="card"><div class="row">
         <b>🔊 أصوات الألعاب</b>${gameSoundBtnHtml()}</div>
@@ -3765,6 +3863,7 @@ function renderSettings() {
   wireNotificationsCard();
   wireFamilyCard();
   wireDirectoryCard();
+  wireUpdateCard();
   wireFeedbackCard();
 }
 function contactCardHtml(m) {
@@ -7238,7 +7337,24 @@ window.addEventListener('resize', setVvh);
 window.addEventListener('orientationchange', () => setTimeout(setVvh, 250));
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('sw.js')
-    .then(reg => { swReg = reg; refreshPushSubscription(); }).catch(()=>{});
+    .then(reg => {
+      swReg = reg;
+      watchSwUpdates(reg); // v36: شريط «يوجد تحديث جديد»
+      refreshPushSubscription();
+      reg.update().catch(()=>{});
+      setInterval(() => reg.update().catch(()=>{}), 60 * 60 * 1000);
+    }).catch(()=>{});
+  // بعد skip-waiting من زر «تحديث الآن» فقط نعيد التحميل بالنسخة الجديدة
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (updateReloading) { updateReloading = false; location.reload(); }
+  });
+  const updateNowBtn = $('#updateNowBtn');
+  if (updateNowBtn) updateNowBtn.onclick = applyWebUpdate;
+  const updateLaterBtn = $('#updateLaterBtn');
+  if (updateLaterBtn) updateLaterBtn.onclick = () => {
+    updateBannerDismissed = true;
+    $('#updateBanner').hidden = true;
+  };
   // ضغط إشعار النظام: Service Worker يركّز النافذة ويرسل هنا لفتح المحادثة
   navigator.serviceWorker.addEventListener('message', e => {
     const d = e.data || {};
