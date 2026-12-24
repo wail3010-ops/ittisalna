@@ -4,7 +4,7 @@
 // دردشة نصية/صوتية محفوظة retained، حضور/يكتب، وضع داكن.
 import * as P from './protocol.js';
 import * as G from './games.js';
-import { MqttWsClient } from './mqtt.js';
+import { MqttWsClient, FEEDBACK_WSS_URL, FEEDBACK_TOPIC_PREFIX } from './mqtt.js';
 import qrcode from './qrcode.js'; // مولّد QR محلي (MIT) — بلا أي CDN خارجي
 import jsQR from './jsqr.js'; // قارئ QR محلي (Apache-2.0) لمسح سفاري/آيفون
 
@@ -23,7 +23,8 @@ let S = JSON.parse(localStorage.getItem(LS) || 'null') || {
   directoryDismissed:[], directoryKnown:{ codes:[], initialDone:false },
   directoryAlerts:[], directoryPendingClear:false, contactsOnly:false,
   groups:[], groupChats:{}, groupInvites:[], groupHandled:{}, groupOutbox:[],
-  pendingRejects:[], games:{}, gameScores:{}, gameSound:true
+  pendingRejects:[], games:{}, gameScores:{}, gameSound:true,
+  feedbackQueue:[], feedbackLast:0, feedbackDayStart:0, feedbackDayCount:0
 };
 const save = () => localStorage.setItem(LS, JSON.stringify(S));
 if (!S.code) { S.code = P.generateCode(); save(); }
@@ -33,6 +34,13 @@ if (!P.isValidNtfyTopic(S.ntfyTopic)) { S.ntfyTopic = P.generateNtfyTopic(); sav
 // اشتراك Web Push الخاص بي (إن فعّلته) — يُشارك مع الجهات داخل الحضور المشفر
 S.pushSub = P.normalizePushSub(S.pushSub);
 if (typeof S.gameSound !== 'boolean') S.gameSound = true; // أصوات الألعاب التعبيرية
+// «تواصل معنا»: قائمة انتظار محلية + حد معدل (30 ثانية، 5/يوم)
+if (!Array.isArray(S.feedbackQueue)) S.feedbackQueue = [];
+S.feedbackQueue = S.feedbackQueue.filter(o => o && typeof o.id === 'string'
+  && typeof o.message === 'string');
+if (typeof S.feedbackLast !== 'number') S.feedbackLast = 0;
+if (typeof S.feedbackDayStart !== 'number') S.feedbackDayStart = 0;
+if (typeof S.feedbackDayCount !== 'number') S.feedbackDayCount = 0;
 const myCode = () => P.normalizeCode(S.code);
 // الحظر محلي فقط (localStorage): قائمة [{code,name,ts}] لا تُرسل لأحد
 S.blocked = P.normalizeBlockedList(S.blocked, myCode());
@@ -3556,15 +3564,160 @@ function renderContacts() {
   };
   $('#sendMyCard').onclick = () => pickRecipient(S.name || 'بطاقتي', myCode());
 }
+// ===== «تواصل معنا» (ويب): ملاحظات عبر MQTT retained QoS 1 =====
+// نفس موضوع/وسيط أندرويد v1.46: ahlalbayt/feedback/v1/<id> على
+// broker.mqttdashboard.com (retained محقّق؛ EMQX يُسقط retained).
+// من المتصفح عبر wss://mqtt-dashboard.com:8884/mqtt (نفس الوسيط،
+// تحقّق حيًا). لا بيانات شخصية ولا رمز دعوة؛ الاسم اختياري ويُعبَّأ
+// باسم العرض. دون اتصال تُحفظ في قائمة انتظار محلية وتُعاد عند
+// الفتح/عودة الاتصال، والنجاح لا يظهر إلا بعد PUBACK.
+// حد محلي: رسالة كل 30 ثانية، و5 رسائل في اليوم.
+const FEEDBACK_TYPES = ['قناة لا تعمل', 'اقتراح قناة', 'ملاحظة'];
+let fbDraft = { name:null, type:'ملاحظة', channel:'', message:'' };
+let feedbackSending = false;
+let fbToastTimer = null;
+function feedbackToast(msg) {
+  let el = $('#fbToast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'fbToast';
+    el.setAttribute('role', 'status');
+    document.body.appendChild(el);
+  }
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(fbToastTimer);
+  fbToastTimer = setTimeout(() => el.classList.remove('show'), 4000);
+}
+function feedbackCardHtml() {
+  if (fbDraft.name === null) fbDraft.name = S.name || '';
+  return `<div class="card" id="feedbackCard">
+    <div><b>✉️ تواصل معنا</b></div>
+    <div class="note">أخبرنا عن قناة لا تعمل، أو اقترح قناة جديدة،
+    أو أرسل أي ملاحظة، وستصلنا رسالتك.</div>
+    <input type="text" id="fbName" class="fbinput" maxlength="60"
+      placeholder="اسمك (اختياري)" value="${esc(fbDraft.name)}">
+    <div class="note" style="margin-top:8px"><b>نوع الرسالة</b></div>
+    <div class="row" id="fbTypes">
+      ${FEEDBACK_TYPES.map(t => `<button class="btn small${t === fbDraft.type ? '' : ' alt'}"
+        data-fbtype="${esc(t)}">${esc(t)}</button>`).join('')}
+    </div>
+    <input type="text" id="fbChannel" class="fbinput" maxlength="80"
+      placeholder="اسم القناة (اختياري)" value="${esc(fbDraft.channel)}">
+    <textarea id="fbMessage" class="fbinput" rows="3" maxlength="1000"
+      placeholder="رسالتك…">${esc(fbDraft.message)}</textarea>
+    <button class="btn" id="fbSend" style="width:100%;margin-top:8px">إرسال</button>
+    <div class="note" style="margin-top:8px">الخصوصية: لا نطلب أي بيانات
+    شخصية، والاسم اختياري. لا تكتب في رسالتك رمز دعوتك أو رقم هاتفك
+    أو أي معلومة خاصة.</div>
+  </div>`;
+}
+function wireFeedbackCard() {
+  const name = $('#fbName'), channel = $('#fbChannel'),
+        message = $('#fbMessage'), send = $('#fbSend');
+  if (!send) return;
+  if (name) name.oninput = () => { fbDraft.name = name.value; };
+  if (channel) channel.oninput = () => { fbDraft.channel = channel.value; };
+  if (message) message.oninput = () => { fbDraft.message = message.value; };
+  document.querySelectorAll('[data-fbtype]').forEach(b => {
+    b.onclick = () => { fbDraft.type = b.dataset.fbtype; renderSettings(); };
+  });
+  send.onclick = submitFeedback;
+}
+function submitFeedback() {
+  const message = (fbDraft.message || '').trim();
+  if (!message) { feedbackToast('اكتب رسالتك أولًا'); return; }
+  const now = Date.now();
+  if (now - S.feedbackLast < 30000) {
+    feedbackToast('انتظر قليلًا قبل إرسال رسالة أخرى'); return;
+  }
+  const dayStart = now - (now % 86400000);
+  const todayCount = S.feedbackDayStart === dayStart ? S.feedbackDayCount : 0;
+  if (todayCount >= 5) {
+    feedbackToast('وصلت لحد الرسائل اليوم، جرّب غدًا'); return;
+  }
+  const rand = new Uint8Array(8);
+  crypto.getRandomValues(rand);
+  const id = [...rand].map(b => b.toString(16).padStart(2, '0')).join('')
+    + now.toString(16);
+  S.feedbackQueue.push({
+    id, ts:now,
+    name:(fbDraft.name || '').trim().slice(0, 60),
+    type:FEEDBACK_TYPES.includes(fbDraft.type) ? fbDraft.type : 'ملاحظة',
+    channel:(fbDraft.channel || '').trim().slice(0, 80),
+    message:message.slice(0, 1000),
+    app:'اتصالنا', appVersion:'web',
+  });
+  S.feedbackLast = now;
+  S.feedbackDayStart = dayStart;
+  S.feedbackDayCount = todayCount + 1;
+  save();
+  fbDraft.message = ''; fbDraft.channel = '';
+  renderSettings();
+  flushFeedbackQueue(true);
+}
+/** نشر واحد retained QoS1 لوسيط الملاحظات؛ true فقط بعد PUBACK. */
+function publishFeedbackOnce(item) {
+  return new Promise(resolve => {
+    let settled = false;
+    const done = ok => { if (!settled) { settled = true; resolve(ok); } };
+    const client = new MqttWsClient(FEEDBACK_WSS_URL, {
+      onConnected: async () => {
+        const ok = await client.publishWithAck(
+          FEEDBACK_TOPIC_PREFIX + item.id,
+          new TextEncoder().encode(JSON.stringify(item)), true, 10000);
+        client.close();
+        done(ok);
+      },
+      onDisconnected: () => done(false),
+      onMessage: () => {},
+    });
+    setTimeout(() => { try { client.close(); } catch (_) {} done(false); }, 15000);
+    client.connectAndSubscribe([]);
+  });
+}
+async function flushFeedbackQueue(notifyUser) {
+  if (feedbackSending || !S.feedbackQueue.length) return;
+  feedbackSending = true;
+  const queue = [...S.feedbackQueue];
+  let sent = 0;
+  const remaining = [];
+  for (const item of queue) {
+    let ok = false;
+    for (let attempt = 0; attempt < 3 && !ok; attempt++) {
+      if (attempt > 0)
+        await new Promise(r => setTimeout(r, attempt * 4000));
+      ok = await publishFeedbackOnce(item);
+    }
+    if (ok) sent++; else remaining.push(item);
+  }
+  // ادمج ما أُضيف أثناء الإرسال
+  const handled = new Set(queue.map(o => o.id));
+  const mergedNew = S.feedbackQueue.filter(o => !handled.has(o.id));
+  S.feedbackQueue = [...remaining, ...mergedNew];
+  save();
+  feedbackSending = false;
+  if (notifyUser) {
+    feedbackToast(remaining.length === 0 && sent > 0
+      ? 'وصلت رسالتك، شكرًا لك 🌹'
+      : 'حُفظت رسالتك وستُرسل عند عودة الاتصال');
+  }
+  if (mergedNew.length) flushFeedbackQueue(false);
+}
+window.addEventListener('online', () => flushFeedbackQueue(false));
 // تحديث الجهات، والإعدادات إن كانت ظاهرة (مفاتيحها تُبدَّل منها).
 function refreshContactsSettings() {
   renderContacts();
   if (ui.tab === 'settings') renderSettings();
 }
 // صفحة الإعدادات ⚙️: كل ما ليس جهاتٍ بذاتها، بتحذيراته كما هي.
-const WEB_VERSION = 'v34'; // يوافق كاش sw.js ittisalna-v34
+const WEB_VERSION = 'v35'; // يوافق كاش sw.js ittisalna-v35
 function renderSettings() {
   const el = $('#settingsList'); if (!el) return;
+  // لا تُعد بناء الإعدادات أثناء الكتابة في «تواصل معنا» (تضيع الكتابة/التركيز)
+  const ae = document.activeElement;
+  if (ae && ['fbName','fbChannel','fbMessage'].includes(ae.id)
+      && el.contains(ae)) return;
   el.innerHTML = `<div class="card">
       <div><b>👤 حسابي والمظهر</b></div>
       <div class="muted">اسمك: <b>${esc(S.name)}</b>
@@ -3581,6 +3734,7 @@ function renderSettings() {
     + familyCardHtml()
     + directoryCardHtml()
     + blockedListHtml()
+    + feedbackCardHtml()
     + `<div class="card"><div class="row">
         <b>🔊 أصوات الألعاب</b>${gameSoundBtnHtml()}</div>
         <div class="muted">أصوات تعبيرية عند الحركة والإجابة والفوز
@@ -3611,6 +3765,7 @@ function renderSettings() {
   wireNotificationsCard();
   wireFamilyCard();
   wireDirectoryCard();
+  wireFeedbackCard();
 }
 function contactCardHtml(m) {
   const code = P.normalizeCode(m.cardCode);
@@ -7068,6 +7223,7 @@ if (!S.name) {
   };
 } else connectMqtt();
 applyTheme(); render();
+flushFeedbackQueue(false); // «تواصل معنا»: إعادة محاولة المنتظر
 maybeShowInviteLanding(); // دعوة على أندرويد: بطاقة التوجيه قبل أي طلب
 processPendingAdd();
 processPendingFamily();

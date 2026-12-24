@@ -102,6 +102,10 @@ background:var(--bg);color:var(--text)}
 #setup input{width:100%;font-size:18px;padding:12px;border-radius:12px;border:1px solid var(--border);margin:12px 0;
 background:var(--bg);color:var(--text)}
 .note{font-size:14px;color:var(--muted);line-height:1.9}
+.fbinput{width:100%;font-size:16px;padding:11px;border-radius:12px;border:1px solid var(--border);background:var(--bg);color:var(--text);margin-top:8px;font-family:inherit}
+#fbTypes{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+#fbToast{position:fixed;bottom:calc(96px + env(safe-area-inset-bottom));left:50%;transform:translateX(-50%) translateY(20px);background:#263238;color:#fff;padding:12px 20px;border-radius:999px;font-size:16px;z-index:40;opacity:0;pointer-events:none;transition:opacity .25s,transform .25s;max-width:92vw;text-align:center}
+#fbToast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 .btn:disabled{opacity:.55;cursor:default}
 .contactcard .ccname{font-size:19px;font-weight:bold;margin-bottom:2px}
 .contactcard .btn{margin-top:8px}
