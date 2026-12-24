@@ -603,7 +603,7 @@ inset 0 -14px 20px rgba(0,0,0,.4),0 0 22px rgba(118,255,3,.55)}
 #gameView.okey-mode .okeyrow{height:50%;min-height:0;gap:2px;justify-content:flex-start;padding:.6vh 0;
 align-items:flex-start;overflow:visible;border-bottom:5px solid rgba(0,0,0,.3)}
 #gameView.okey-mode .okeyrow:last-child{justify-content:flex-start;border-bottom:0}
-.okeygap{flex:none;width:20px}
+.okeygap{flex:none;width:clamp(10px,2.5vw,20px)} /* v1.52 gaps counted in tile fit, never overlap */
 #gameView.okey-mode .okeyactions{right:calc(10px + env(safe-area-inset-right));
 inset-inline-end:auto;bottom:calc(31dvh + env(safe-area-inset-bottom));
 flex-direction:column}
@@ -612,7 +612,7 @@ flex-direction:column}
 right:calc(10px + env(safe-area-inset-right));inset-inline-end:auto}
 #gameView.okey-mode .okeyfinishpanel{bottom:calc(31dvh + env(safe-area-inset-bottom))}
 @media (orientation:portrait){
-#gameView.okey-mode .okeyfelt{--tilew:min(9.4vw,7.2vh)}
+#gameView.okey-mode .okeyfelt{--tilew:min(9.4vw,7.2vh,calc((86vw - 7*clamp(10px,2.5vw,20px) - 14px)/8))}
 #gameView.okey-mode .okeyrack{width:98vw;height:27dvh;padding-inline:5vw}
 #gameView.okey-mode .seat-top{width:38vw}
 #gameView.okey-mode .seat-left,#gameView.okey-mode .seat-right{width:13vw;top:24%;height:32vh}
