@@ -3711,7 +3711,7 @@ function refreshContactsSettings() {
   if (ui.tab === 'settings') renderSettings();
 }
 // صفحة الإعدادات ⚙️: كل ما ليس جهاتٍ بذاتها، بتحذيراته كما هي.
-const WEB_VERSION = 'v36'; // يوافق كاش sw.js ittisalna-v36
+const WEB_VERSION = 'v37'; // يوافق كاش sw.js ittisalna-v37
 // ===== تحديثات الويب (v36): شريط «يوجد تحديث جديد» =====
 // Service Worker الجديد يبقى waiting (لا skipWaiting تلقائي في sw.js)
 // فنعرض شريطًا عربيًا؛ «تحديث الآن» يرسل skip-waiting ثم controllerchange
@@ -5816,7 +5816,10 @@ function showGameRules(kind) {
   box.querySelector('[data-gmodal]').onclick = closeGroupModal;
   $('#groupModal').hidden = false;
 }
+let okeyDragActive = false, renderDeferredForDrag = false;
 function renderGameView() {
+  // v1.48: never rebuild the rack mid-drag (flicker/vanishing).
+  if (okeyDragActive) { renderDeferredForDrag = true; return; }
   try { renderGameViewInner(); } catch (err) { gameError(err); }
 }
 function renderGameViewInner() {
@@ -6432,7 +6435,7 @@ function okeyAutoArrange(game, force) {
   game.okeySuggested = a.suggestedDiscard?.id || null;
   game.okeyWinning = a.winning;
   game.okeyWinningDiscard = a.winningDiscard?.id || null;
-  game.okeyOrder = [...a.groups.flat(), ...a.leftovers].map(t => t.id);
+  game.okeyOrder = [...a.groups.flat(), ...a.leftovers].map(t => t.id); game.okeyUserGaps = [];
   // المقترحة محددة سلفًا: لمسة واحدة عليها ترميها
   if (isMyGameTurn(game) && game.state.phase === 'discard'
       && game.okeySuggested && !game.okeyWinningDiscard)
@@ -6480,14 +6483,14 @@ function okeyHtml(game) {
       'seat-' + player.code) : null;
     const takeable = canDraw && player.code === prevCode && st.discardTop;
     if (!last)
-      return `<span class="seatdiscard discard-${pos} empty"
+      return `<span class="seatdiscard discard-${pos} empty"${pos==='bottom'?' data-okey-mydiscard="1"':''}
           data-okey-anim="discard:${player.code}"></span>`;
     return takeable
       ? `<button class="okeytake seatdiscard discard-${pos} takeable"
           data-gmove="okeytake" data-okey-anim="discard:${player.code}"
           aria-label="خذ آخر مرمية" title="خذها 👆">${okeyTileHtml(last,
             game, { small:true, plain:true })}</button>`
-      : `<span class="seatdiscard discard-${pos}"
+      : `<span class="seatdiscard discard-${pos}"${pos==='bottom'?' data-okey-mydiscard="1"':''}
           data-okey-anim="discard:${player.code}"
           >${okeyTileHtml(last, game,
             { small:true, plain:true })}</span>`;
@@ -6575,7 +6578,19 @@ function okeyHtml(game) {
   // المجموعات مفصولة بفراغ صغير ومتوهجة، وتُقسّم اليد على صفين
   // متوازنين (يفضَّل القطع عند حدود مجموعة).
   const rackRows = () => {
-    if (!grouped) return rows.map(row => row.map(t => ({ t, meld:false })));
+    if (!grouped) {
+      // compact adjacent; gap only where user separated tiles
+      const seq = [];
+      hand.forEach(t => {
+        if (seq.length && (game.okeyUserGaps || []).includes(t.id))
+          seq.push(null);
+        seq.push({ t, meld:false });
+      });
+      const half2 = Math.ceil(seq.length / 2);
+      return [seq.slice(0, half2), seq.slice(half2)]
+        .map(row => row.filter((x, i) =>
+          x !== null || (i > 0 && i < row.length - 1)));
+    }
     const seq = [];
     const units = [...game.okeyGroups.map(g =>
         g.map(id => ({ t: byId[id], meld:true }))),
@@ -6638,27 +6653,174 @@ function okeyHtml(game) {
   }
   return html + '</div>';
 }
-/** سحب قطع الأوكي على الرف (لمس/فأرة) للتبديل، واللمس البسيط للاختيار. */
+/** v1.48 سحب قطع الأوكي: نسخة ثابتة تتبع الإصبع، الأصلية مكانها
+ *  شفاف، إبراز أقرب خانة، الإفلات يُدخل فيها (صفان)، والإلغاء أو
+ *  الإفلات خارج الرف يعيد القطعة كما هي. لا إعادة رسم أثناء السحب. */
+function okeyDragMove(order, from, to) {
+  if (!Array.isArray(order) || !order.length) return null;
+  if (from < 0 || from >= order.length) return null;
+  if (to < 0 || to >= order.length || to === from) return null;
+  const next = [...order];
+  const [t] = next.splice(from, 1);
+  next.splice(to, 0, t);
+  if (next.length !== order.length) return null;
+  const a = [...order].sort(), b = [...next].sort();
+  return a.every((x, i) => x === b[i]) ? next : null;
+}
 function wireOkeyDrag(game) {
   if (!game || game.kind !== 'okey') return;
-  document.querySelectorAll('[data-okey-tile]').forEach(el => {
+  const tiles = [...document.querySelectorAll('[data-okey-tile]')];
+  const gaps = [...document.querySelectorAll('.okeyrack .okeygap')];
+  const myDiscardEl = document.querySelector('[data-okey-mydiscard]');
+  const canDiscardNow = isMyGameTurn(game)
+    && game.state?.phase === 'discard'
+    && game.state?.status === 'playing';
+  tiles.forEach((el, index) => {
     el.onpointerdown = e => {
-      game._dragTile = el.dataset.okeyTile;
-      el.classList.add('dragging');
-      const up = ev => {
+      const startX = e.clientX, startY = e.clientY;
+      let dragging = false, overlay = null, target = -1, discardZone = null;
+      const overDiscard = (x, y) => {
+        if (!myDiscardEl) return false;
+        const r = myDiscardEl.getBoundingClientRect(), pad = 26;
+        return x >= r.left - pad && x <= r.right + pad
+          && y >= r.top - pad && y <= r.bottom + pad;
+      };
+      const rects = tiles.map(t => t.getBoundingClientRect());
+      const nearest = (x, y) => {
+        let best = -1, bestD = Infinity;
+        rects.forEach((r, i) => {
+          const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+          const d = (cx - x) ** 2 + (cy - y) ** 2;
+          if (d < bestD) { bestD = d; best = i; }
+        });
+        if (best >= 0) {
+          const r = rects[best];
+          const maxD = Math.max(r.width, r.height) * 1.6;
+          if (bestD > maxD * maxD) return -1;
+        }
+        return best;
+      };
+      const highlight = t => {
+        target = t;
+        // ALL slots/gaps glow while dragging; nearest strongest.
+        tiles.forEach((tileEl, i) => {
+          tileEl.classList.toggle('okeydropslot', dragging);
+          tileEl.classList.toggle('okeydroptarget',
+            dragging && i === t);
+        });
+        gaps.forEach(gEl =>
+          gEl.classList.toggle('okeydropslot', dragging));
+        discardZone?.classList.toggle('okeydroptarget', t === -2);
+      };
+      const cleanup = () => {
+        overlay?.remove(); overlay = null;
+        const dz = discardZone; discardZone = null;
+        dragging = false;
         el.classList.remove('dragging');
-        const target = document.elementFromPoint(ev.clientX, ev.clientY)
-          ?.closest?.('[data-okey-tile]');
-        const fromId = game._dragTile;
-        game._dragTile = null;
+        highlight(-1);
+        dz?.remove();
+        okeyDragActive = false;
+        renderDeferredForDrag = false;
+        document.removeEventListener('pointermove', move);
         document.removeEventListener('pointerup', up);
-        if (target && target.dataset.okeyTile !== fromId) {
-          okeySwap(game, fromId, target.dataset.okeyTile);
-          game._justDragged = true;
-          renderGameView();
+        document.removeEventListener('pointercancel', cancel);
+      };
+      const move = ev => {
+        if (!dragging && Math.hypot(ev.clientX - startX,
+            ev.clientY - startY) > 10) {
+          dragging = true;
+          okeyDragActive = true;
+          const r = rects[index];
+          overlay = el.cloneNode(true);
+          overlay.removeAttribute('data-okey-tile');
+          overlay.className += ' okeydragoverlay';
+          Object.assign(overlay.style, {
+            position: 'fixed', left: r.left + 'px',
+            top: r.top + 'px', width: r.width + 'px',
+            height: r.height + 'px', margin: '0',
+            zIndex: '9999', pointerEvents: 'none',
+          });
+          document.body.appendChild(overlay);
+          el.classList.add('dragging'); // placeholder stays in slot
+          if (myDiscardEl) {
+            const dr = myDiscardEl.getBoundingClientRect();
+            discardZone = document.createElement('div');
+            discardZone.className = 'okeydiscardzone'
+              + (canDiscardNow ? '' : ' disabled');
+            discardZone.textContent = canDiscardNow
+              ? (game.okeyWinningDiscard === el.dataset.okeyTile
+                  ? '🏆' : '👉') : '🚫';
+            Object.assign(discardZone.style, {
+              position: 'fixed', left: (dr.left - 18) + 'px',
+              top: (dr.top - 18) + 'px',
+              width: (dr.width + 36) + 'px',
+              height: (dr.height + 36) + 'px', zIndex: '9998',
+              pointerEvents: 'none',
+            });
+            document.body.appendChild(discardZone);
+          }
+          highlight(index);
+        }
+        if (dragging) {
+          const r = rects[index];
+          overlay.style.left = (r.left + ev.clientX - startX) + 'px';
+          overlay.style.top = (r.top + ev.clientY - startY) + 'px';
+          highlight(overDiscard(ev.clientX, ev.clientY) ? -2
+            : nearest(ev.clientX, ev.clientY));
+          ev.preventDefault();
         }
       };
+      const up = ev => {
+        if (!dragging) { cleanup(); return; }
+        if (overDiscard(ev.clientX, ev.clientY)) {
+          const tileId = el.dataset.okeyTile;
+          cleanup();
+          game._justDragged = true;
+          if (canDiscardNow) {
+            const tile = (game.myHand || []).find(t => t.id === tileId);
+            if (game.okeyWinningDiscard === tileId) okeyTryFinish(game);
+            else if (tile) okeyDiscardTile(game, tile);
+          } else {
+            alert('لا يمكن الرمي الآن — ليس دور الرمي');
+          }
+          renderGameView();
+          return;
+        }
+        const dropEl = nearest(ev.clientX, ev.clientY);
+        const order = game.okeyOrder || [];
+        const from = order.indexOf(el.dataset.okeyTile);
+        const drop = dropEl >= 0
+          ? order.indexOf(tiles[dropEl].dataset.okeyTile) : -1;
+        const rackEl = document.querySelector('.okeyrack');
+        const rr = rackEl?.getBoundingClientRect();
+        const inRack = rr && ev.clientX >= rr.left
+          && ev.clientX <= rr.right && ev.clientY >= rr.top
+          && ev.clientY <= rr.bottom;
+        const makeGap = drop < 0 && inRack;
+        const effDrop = makeGap ? order.length - 1 : drop;
+        const next = okeyDragMove(order, from, effDrop);
+        cleanup();
+        if (next && next.length === order.length) {
+          game.okeyOrder = next;
+          game.okeyGroups = null;
+          const gaps = new Set(game.okeyUserGaps || []);
+          if (makeGap) gaps.add(next[effDrop]);
+          else gaps.delete(next[effDrop]);
+          game.okeyUserGaps = [...gaps];
+          game.okeySelected = next[effDrop];
+          save();
+        }
+        game._justDragged = true;
+        renderGameView();
+      };
+      const cancel = () => { // tile returns, order unchanged
+        const was = dragging;
+        cleanup();
+        if (was) { game._justDragged = true; renderGameView(); }
+      };
+      document.addEventListener('pointermove', move, { passive: false });
       document.addEventListener('pointerup', up);
+      document.addEventListener('pointercancel', cancel);
     };
   });
 }

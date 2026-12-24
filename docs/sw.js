@@ -5,7 +5,7 @@
 // endpoint خدمة الدفع، فيصل حدث push هنا حتى و«اتصالنا» مغلق، ونعرض
 // إشعارًا عامًا باسم «اتصالنا» (لا اسم مرسل ولا محتوى). إن حجب CORS
 // الإرسال المباشر من متصفح المُرسِل يبقى ntfy احتياطيًا من الصفحة.
-const CACHE = 'ittisalna-v36';
+const CACHE = 'ittisalna-v37';
 const FILES = ['./','index.html','app.js','protocol.js','games.js','quiz-bank.json','mqtt.js','qrcode.js','jsqr.js','manifest.webmanifest','icon-192.png','icon-512.png','apple-touch-icon.png'];
 // v36 تحديثات: لا skipWaiting تلقائيًا — النسخة الجديدة تنتظر (waiting)
 // والصفحة تعرض شريط «يوجد تحديث جديد»؛ ضغط «تحديث الآن» يرسل
