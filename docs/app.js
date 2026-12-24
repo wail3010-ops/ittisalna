@@ -3572,8 +3572,10 @@ function renderContacts() {
 // باسم العرض. دون اتصال تُحفظ في قائمة انتظار محلية وتُعاد عند
 // الفتح/عودة الاتصال، والنجاح لا يظهر إلا بعد PUBACK.
 // حد محلي: رسالة كل 30 ثانية، و5 رسائل في اليوم.
-const FEEDBACK_TYPES = ['قناة لا تعمل', 'اقتراح قناة', 'ملاحظة'];
-let fbDraft = { name:null, type:'ملاحظة', channel:'', message:'' };
+// فئات خاصة بـ«اتصالنا» (لا قنوات) وحقل «الموضوع» — كأندرويد v1.51.
+const FEEDBACK_TYPES = ['مشكلة مكالمة', 'مشكلة دردشة', 'مشكلة لعبة',
+  'اقتراح ميزة', 'ملاحظة'];
+let fbDraft = { name:null, type:'ملاحظة', subject:'', message:'' };
 let feedbackSending = false;
 let fbToastTimer = null;
 function feedbackToast(msg) {
@@ -3593,8 +3595,8 @@ function feedbackCardHtml() {
   if (fbDraft.name === null) fbDraft.name = S.name || '';
   return `<div class="card" id="feedbackCard">
     <div><b>✉️ تواصل معنا</b></div>
-    <div class="note">أخبرنا عن قناة لا تعمل، أو اقترح قناة جديدة،
-    أو أرسل أي ملاحظة، وستصلنا رسالتك.</div>
+    <div class="note">أخبرنا عن مشكلة في مكالمة أو دردشة أو لعبة،
+    أو اقترح ميزة جديدة، أو أرسل أي ملاحظة، وستصلنا رسالتك.</div>
     <input type="text" id="fbName" class="fbinput" maxlength="60"
       placeholder="اسمك (اختياري)" value="${esc(fbDraft.name)}">
     <div class="note" style="margin-top:8px"><b>نوع الرسالة</b></div>
@@ -3602,8 +3604,8 @@ function feedbackCardHtml() {
       ${FEEDBACK_TYPES.map(t => `<button class="btn small${t === fbDraft.type ? '' : ' alt'}"
         data-fbtype="${esc(t)}">${esc(t)}</button>`).join('')}
     </div>
-    <input type="text" id="fbChannel" class="fbinput" maxlength="80"
-      placeholder="اسم القناة (اختياري)" value="${esc(fbDraft.channel)}">
+    <input type="text" id="fbSubject" class="fbinput" maxlength="80"
+      placeholder="الموضوع (اختياري)" value="${esc(fbDraft.subject)}">
     <textarea id="fbMessage" class="fbinput" rows="3" maxlength="1000"
       placeholder="رسالتك…">${esc(fbDraft.message)}</textarea>
     <button class="btn" id="fbSend" style="width:100%;margin-top:8px">إرسال</button>
@@ -3613,11 +3615,11 @@ function feedbackCardHtml() {
   </div>`;
 }
 function wireFeedbackCard() {
-  const name = $('#fbName'), channel = $('#fbChannel'),
+  const name = $('#fbName'), subject = $('#fbSubject'),
         message = $('#fbMessage'), send = $('#fbSend');
   if (!send) return;
   if (name) name.oninput = () => { fbDraft.name = name.value; };
-  if (channel) channel.oninput = () => { fbDraft.channel = channel.value; };
+  if (subject) subject.oninput = () => { fbDraft.subject = subject.value; };
   if (message) message.oninput = () => { fbDraft.message = message.value; };
   document.querySelectorAll('[data-fbtype]').forEach(b => {
     b.onclick = () => { fbDraft.type = b.dataset.fbtype; renderSettings(); };
@@ -3644,7 +3646,7 @@ function submitFeedback() {
     id, ts:now,
     name:(fbDraft.name || '').trim().slice(0, 60),
     type:FEEDBACK_TYPES.includes(fbDraft.type) ? fbDraft.type : 'ملاحظة',
-    channel:(fbDraft.channel || '').trim().slice(0, 80),
+    subject:(fbDraft.subject || '').trim().slice(0, 80),
     message:message.slice(0, 1000),
     app:'اتصالنا', appVersion:'web',
   });
@@ -3652,7 +3654,7 @@ function submitFeedback() {
   S.feedbackDayStart = dayStart;
   S.feedbackDayCount = todayCount + 1;
   save();
-  fbDraft.message = ''; fbDraft.channel = '';
+  fbDraft.message = ''; fbDraft.subject = '';
   renderSettings();
   flushFeedbackQueue(true);
 }
@@ -3711,7 +3713,7 @@ function refreshContactsSettings() {
   if (ui.tab === 'settings') renderSettings();
 }
 // صفحة الإعدادات ⚙️: كل ما ليس جهاتٍ بذاتها، بتحذيراته كما هي.
-const WEB_VERSION = 'v38'; // يوافق كاش sw.js ittisalna-v38
+const WEB_VERSION = 'v39'; // يوافق كاش sw.js ittisalna-v39
 // ===== تحديثات الويب (v36): شريط «يوجد تحديث جديد» =====
 // Service Worker الجديد يبقى waiting (لا skipWaiting تلقائي في sw.js)
 // فنعرض شريطًا عربيًا؛ «تحديث الآن» يرسل skip-waiting ثم controllerchange
@@ -3813,7 +3815,7 @@ function renderSettings() {
   const el = $('#settingsList'); if (!el) return;
   // لا تُعد بناء الإعدادات أثناء الكتابة في «تواصل معنا» (تضيع الكتابة/التركيز)
   const ae = document.activeElement;
-  if (ae && ['fbName','fbChannel','fbMessage'].includes(ae.id)
+  if (ae && ['fbName','fbSubject','fbMessage'].includes(ae.id)
       && el.contains(ae)) return;
   el.innerHTML = `<div class="card">
       <div><b>👤 حسابي والمظهر</b></div>
