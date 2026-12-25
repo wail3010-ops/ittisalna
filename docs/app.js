@@ -3713,7 +3713,7 @@ function refreshContactsSettings() {
   if (ui.tab === 'settings') renderSettings();
 }
 // صفحة الإعدادات ⚙️: كل ما ليس جهاتٍ بذاتها، بتحذيراته كما هي.
-const WEB_VERSION = 'v40'; // يوافق كاش sw.js ittisalna-v40
+const WEB_VERSION = 'v41'; // يوافق كاش sw.js ittisalna-v41
 // ===== تحديثات الويب (v36): شريط «يوجد تحديث جديد» =====
 // Service Worker الجديد يبقى waiting (لا skipWaiting تلقائي في sw.js)
 // فنعرض شريطًا عربيًا؛ «تحديث الآن» يرسل skip-waiting ثم controllerchange
@@ -5109,7 +5109,7 @@ async function startSoloGame(game, isRematch) {
   game.diceSecret = null; game.pendingRematchBy = '';
   game.botMemory = {}; game.botNextAt = Date.now() + 700;
   game.selCell = null; game.battleDraft = null; game.battleShipIdx = 0;
-  game.battleSalt = null; game.okeyOrder = null; game.okeyGroups = null;
+  game.battleSalt = null; game.okeyOrder = null; game.okeySlots = null; game.okeyGroups = null; game.okeyAutoSig = null;
   save(); render();
 }
 /** تطبيق حركة في لعبة وحدك (حركتي أو حركة الروبوت) محليًا. */
@@ -5946,22 +5946,33 @@ function gameBoardHtml(game) {
     }
     case 'rps': {
       const r = game.rps;
-      const last = st.lastRound
-        ? `<p class="center">الجولة ${st.lastRound.round}:
-           ${game.players.map(p => esc(gameName(game, p.code)) + ' '
-             + G.RPS_LABELS[st.lastRound.choices[p.code]]).join(' × ')}
-           — ${st.lastRound.winner === 'draw' ? 'تعادل'
-             : 'فاز ' + esc(gameName(game, st.lastRound.winner))}</p>` : '';
+      const me = myCode();
+      const opp = game.players.find(p => p.code !== me);
+      const handOf = c => ({ rock:'✊', paper:'✋', scissors:'✌️' }[c] || '❔');
+      const nameOf = c => ({ rock:'حجرة', paper:'ورقة', scissors:'مقص' }[c] || '');
+      const last = st.lastRound ? `<div class="rpsversus">
+        <div class="rpsside opp"><b>🔴 اختيار الخصم — ${esc(opp ? gameName(game, opp.code) : '')}</b>
+          <span class="rpshand">${handOf(opp && st.lastRound.choices[opp.code])}</span>
+          <b>${nameOf(opp && st.lastRound.choices[opp.code])}</b></div>
+        <span class="rpsvs">⬇ ضد ⬆</span>
+        <div class="rpsside mine"><b>🟢 اختيارك</b>
+          <span class="rpshand">${handOf(st.lastRound.choices[me])}</span>
+          <b>${nameOf(st.lastRound.choices[me])}</b></div></div>
+        <p class="center rpsresult">${st.lastRound.winner === 'draw' ? '🤝 تعادل'
+          : st.lastRound.winner === me ? '🎉 فزت بالجولة!' : 'فاز الخصم بالجولة'}</p>` : '';
       const waiting = r && r.myChoice
-        ? '<p class="center">⏳ اخترت ' + G.RPS_LABELS[r.myChoice]
-          + '، بانتظار الطرف الآخر (الاختياران ملتزم بهما بمشفّر قبل الكشف)</p>' : '';
+        ? `<div class="rpsversus">
+           <div class="rpsside opp"><b>🔴 اختيار الخصم</b>
+           <span class="rpshand">⏳</span><b>بانتظار اختياره…</b></div>
+           <span class="rpsvs">⬇ ضد ⬆</span>
+           <div class="rpsside mine"><b>🟢 اختيارك</b>
+           <span class="rpshand">${handOf(r.myChoice)}</span>
+           <b>${nameOf(r.myChoice)}</b></div></div>` : '';
       return last + waiting + (st.status === 'playing' && !(r && r.myChoice)
-        ? `<div class="bigbtns">${G.RPS_CHOICES.map(c =>
-            `<button class="btn" data-gmove="rps" data-v="${c}">
-             ${G.RPS_LABELS[c]}</button>`).join('')}</div>
-           <p class="note center">الأفضل من خمس: أول من يفوز بثلاث جولات.
-           يُرسل التزام مشفّر باختيارك أولًا ثم يُكشف، فلا يستطيع أحد
-           تغيير اختياره بعد رؤية اختيارك.</p>` : '');
+        ? `<p class="center"><b>اختر يدك:</b></p><div class="rpschoices">${G.RPS_CHOICES.map(c =>
+            `<button class="btn rpschoice" data-gmove="rps" data-v="${c}">
+             <span class="rpshand">${handOf(c)}</span>${nameOf(c)}</button>`).join('')}</div>
+           <p class="note center">الأفضل من خمس: أول من يفوز بثلاث جولات.</p>` : '');
     }
     case 'dice': {
       return game.players.map(p => {
@@ -6390,19 +6401,8 @@ function animateOkeyTransition(game, before) {
         felt.querySelector('[data-okey-anim="discard:' + p.code + '"]'),
         cur.discards[i].last);
   });
-  // ترتيب/تبديل: بقية بلاطات يدي تنزلق من مواضعها القديمة (FLIP)
-  for (const [id, el] of Object.entries(handEls)) {
-    if (flownTo.has(el) || !old['tile:' + id]) continue;
-    const now = okeyRelRect(el, felt), was = old['tile:' + id];
-    const dx = was.x - now.x, dy = was.y - now.y;
-    if (Math.abs(dx) < 3 && Math.abs(dy) < 3) continue;
-    try {
-      el.animate([
-        { transform: `translate(${dx}px,${dy}px)` },
-        { transform: 'translate(0,0)' },
-      ], { duration: 430, easing: 'cubic-bezier(.2,.9,.3,1)' });
-    } catch (_) {}
-  }
+  // v1.53: no FLIP — fixed slots never slide.
+
 }
 
 // ---------- أوكي: رف خشبي بصفين ----------
@@ -6425,11 +6425,30 @@ function okeyTileHtml(tile, game, opts = {}) {
 }
 /** ترتيب تلقائي محلي: مجموعات مفصولة بفراغات + فضلات + مقترح رمي.
  * يعمل وحده كلما تغيّرت اليد (سحب/أخذ/توزيع)، ولا يمس البروتوكول. */
+// v1.53 fixed 2x8 slots: analysis (groups/suggested) updates on
+// hand change but NEVER moves tiles. Only explicit sort (force)
+// rearranges. Drawn tile -> first empty slot, discard -> empty.
+function okeySlotsOf(game) {
+  repairOkeyHand(game);
+  return game.okeySlots;
+}
+function okeySlotsFromGroups(groups) {
+  const slots = Array(16).fill(null);
+  const units = (groups || []).filter(g => g && g.length);
+  const flat = units.flat();
+  const spaced = flat.length + Math.max(0, units.length - 1) <= 16;
+  let pos = 0;
+  units.forEach((g, i) => {
+    if (spaced && i) pos++;
+    g.forEach(id => { if (pos < 16) slots[pos++] = id; });
+  });
+  return slots;
+}
 function okeyAutoArrange(game, force) {
   const hand = game.myHand || [];
   const sig = hand.map(t => t.id).sort().join(',')
     + '|' + G.tileFaceStr(game.state.okeyFace);
-  if (!force && game.okeyAutoSig === sig) return;
+  if (!force && game.okeyAutoSig === sig) { repairOkeyHand(game); return; }
   const a = G.arrangeOkeyHand(hand, game.state.okeyFace);
   game.okeyAutoSig = sig;
   game.okeyGroups = a.groups.map(g => g.map(t => t.id));
@@ -6437,14 +6456,12 @@ function okeyAutoArrange(game, force) {
   game.okeySuggested = a.suggestedDiscard?.id || null;
   game.okeyWinning = a.winning;
   game.okeyWinningDiscard = a.winningDiscard?.id || null;
-  const arranged = [...a.groups.flat(), ...a.leftovers].map(t => t.id);
-  // v1.49: apply only an exact permutation of the hand.
-  if (arranged.length === hand.length
-      && [...arranged].sort().join(',')
-        === hand.map(t => t.id).sort().join(',')) {
-    game.okeyOrder = arranged; game.okeyUserGaps = [];
-  } else repairOkeyHand(game);
-  // المقترحة محددة سلفًا: لمسة واحدة عليها ترميها
+  repairOkeyHand(game);
+  if (force) {
+    game.okeySlots = okeySlotsFromGroups(
+      [...game.okeyGroups, game.okeyLeftovers]);
+    game.okeyOrder = game.okeySlots.filter(Boolean);
+  }
   if (isMyGameTurn(game) && game.state.phase === 'discard'
       && game.okeySuggested && !game.okeyWinningDiscard)
     game.okeySelected = game.okeySuggested;
@@ -6472,25 +6489,40 @@ function repairOkeyHand(game) {
   }
   const hand = game.myHand || [];
   const ids = hand.map(t => t.id);
-  const order = game.okeyOrder || [];
-  const valid = order.length === ids.length
-    && [...order].sort().join(',') === [...ids].sort().join(',');
-  if (hand.length && !valid) {
-    const byId = Object.fromEntries(hand.map(t => [t.id, t]));
-    const kept = order.filter(id => byId[id]);
-    for (const id of ids) if (!kept.includes(id)) kept.push(id);
-    game.okeyOrder = kept;
-    game.okeyUserGaps = [];
+  const remaining = [...ids];
+  const slots = Array(16).fill(null);
+  const saved = Array.isArray(game.okeySlots)
+      && game.okeySlots.length === 16 ? game.okeySlots
+    : (game.okeyOrder || []);
+  if (saved.length === 16) {
+    saved.forEach((id, i) => {
+      const k = remaining.indexOf(id);
+      if (id && k >= 0) { slots[i] = id; remaining.splice(k, 1); }
+    });
+  } else {
+    let pos = 0;
+    for (const id of saved) {
+      const k = remaining.indexOf(id);
+      if (k >= 0 && pos < 16) {
+        slots[pos++] = id; remaining.splice(k, 1);
+      }
+    }
   }
+  for (const id of remaining) {
+    const e = slots.indexOf(null);
+    if (e < 0) break;
+    slots[e] = id;
+  }
+  game.okeySlots = slots;
+  game.okeyOrder = slots.filter(Boolean);
+  game.okeyUserGaps = [];
 }
 function okeyOrderedHand(game) {
   repairOkeyHand(game);
-  const hand = game.myHand || [];
-  const byId = Object.fromEntries(hand.map(t => [t.id, t]));
-  let order = (game.okeyOrder || []).filter(id => byId[id]);
-  for (const t of hand) if (!order.includes(t.id)) order.push(t.id);
-  game.okeyOrder = order;
-  return order.map(id => byId[id]);
+  const byId = Object.fromEntries(
+    (game.myHand || []).map(t => [t.id, t]));
+  return game.okeySlots.filter(Boolean).map(id => byId[id])
+    .filter(Boolean);
 }
 function okeyHtml(game) {
   const st = game.state;
@@ -6605,55 +6637,19 @@ function okeyHtml(game) {
       html += `<div class="okeyactions">${actions.join('')}</div>`;
   }
   const byId = Object.fromEntries(hand.map(t => [t.id, t]));
-  const grouped = st.status === 'playing' && Array.isArray(game.okeyGroups)
-    && [...game.okeyGroups.flat(), ...(game.okeyLeftovers || [])]
-      .every(id => byId[id])
-    && game.okeyGroups.flat().length + (game.okeyLeftovers || []).length
-      === hand.length;
-  // الرف السفلي الأوسط بصفين دائمًا وبلاطات ضيقة كما في المرجع:
-  // المجموعات مفصولة بفراغ صغير ومتوهجة، وتُقسّم اليد على صفين
-  // متوازنين (يفضَّل القطع عند حدود مجموعة).
-  const rackRows = () => {
-    if (!grouped) {
-      // compact adjacent; gap only where user separated tiles
-      const seq = [];
-      hand.forEach(t => {
-        if (seq.length && (game.okeyUserGaps || []).includes(t.id))
-          seq.push(null);
-        seq.push({ t, meld:false });
-      });
-      const half2 = Math.ceil(seq.length / 2);
-      return [seq.slice(0, half2), seq.slice(half2)]
-        .map(row => row.filter((x, i) =>
-          x !== null || (i > 0 && i < row.length - 1)));
-    }
-    const seq = [];
-    const units = [...game.okeyGroups.map(g =>
-        g.map(id => ({ t: byId[id], meld:true }))),
-      ...((game.okeyLeftovers || []).length
-        ? [game.okeyLeftovers.map(id => ({ t: byId[id], meld:false }))]
-        : [])];
-    units.forEach((unit, i) => {
-      if (i) seq.push(null); // فراغ بين المجموعات
-      seq.push(...unit);
-    });
-    let split = Math.ceil(seq.length / 2), best = Infinity;
-    for (let i = 1; i < seq.length; i++) {
-      const score = Math.abs(seq.length - 2 * i)
-        + (seq[i - 1] === null || seq[i] === null ? 0 : 2);
-      if (score < best) { best = score; split = i; }
-    }
-    return [seq.slice(0, split), seq.slice(split)]
-      .map(row => row.filter((x, i) =>
-        x !== null || (i > 0 && i < row.length - 1)));
-  };
+  const meldIds = new Set((game.okeyGroups || []).flat());
+  const slots = okeySlotsOf(game);
   html += `<div class="okeyrack${myTurn && st.status === 'playing'
-      ? ' myturn' : ''}">${rackRows().map(row =>
-    `<div class="okeyrow">${row.map(x => x === null
-      ? '<span class="okeygap" aria-hidden="true"></span>'
-      : okeyTileHtml(x.t, game,
-          { drag: st.status === 'playing', meld: x.meld })).join('')}
-     </div>`).join('')}</div>`;
+      ? ' myturn' : ''}">${[0, 1].map(r =>
+    `<div class="okeyrow">${slots.slice(r * 8, r * 8 + 8)
+      .map((id, c) => {
+        const i = r * 8 + c;
+        return `<span class="okeyslot${id ? '' : ' empty'}"
+          data-okey-slot="${i}">${id && byId[id]
+            ? okeyTileHtml(byId[id], game,
+                { drag: st.status === 'playing',
+                  meld: meldIds.has(id) }) : ''}</span>`;
+      }).join('')}</div>`).join('')}</div>`;
   if (st.status === 'finished') {
     const iWon = st.winner === myCode();
     const showCelebration = uiState.celebratedFor !== st.seq;
@@ -6692,21 +6688,21 @@ function okeyHtml(game) {
 /** v1.48 سحب قطع الأوكي: نسخة ثابتة تتبع الإصبع، الأصلية مكانها
  *  شفاف، إبراز أقرب خانة، الإفلات يُدخل فيها (صفان)، والإلغاء أو
  *  الإفلات خارج الرف يعيد القطعة كما هي. لا إعادة رسم أثناء السحب. */
-function okeyDragMove(order, from, to) {
-  if (!Array.isArray(order) || !order.length) return null;
-  if (from < 0 || from >= order.length) return null;
-  if (to < 0 || to >= order.length || to === from) return null;
-  const next = [...order];
-  const [t] = next.splice(from, 1);
-  next.splice(to, 0, t);
-  if (next.length !== order.length) return null;
-  const a = [...order].sort(), b = [...next].sort();
-  return a.every((x, i) => x === b[i]) ? next : null;
+function okeySlotMove(slots, from, to) {
+  if (!Array.isArray(slots) || slots.length !== 16) return null;
+  if (from < 0 || from > 15 || to < 0 || to > 15 || from === to)
+    return null;
+  if (!slots[from]) return null;
+  const next = [...slots];
+  [next[from], next[to]] = [next[to], next[from]];
+  const a = slots.filter(Boolean).sort();
+  const b = next.filter(Boolean).sort();
+  return a.join(',') === b.join(',') ? next : null;
 }
 function wireOkeyDrag(game) {
   if (!game || game.kind !== 'okey') return;
   const tiles = [...document.querySelectorAll('[data-okey-tile]')];
-  const gaps = [...document.querySelectorAll('.okeyrack .okeygap')];
+  const slotEls = [...document.querySelectorAll('[data-okey-slot]')];
   const myDiscardEl = document.querySelector('[data-okey-mydiscard]');
   const canDiscardNow = isMyGameTurn(game)
     && game.state?.phase === 'discard'
@@ -6721,7 +6717,7 @@ function wireOkeyDrag(game) {
         return x >= r.left - pad && x <= r.right + pad
           && y >= r.top - pad && y <= r.bottom + pad;
       };
-      const rects = tiles.map(t => t.getBoundingClientRect());
+      const rects = slotEls.map(t => t.getBoundingClientRect());
       const nearest = (x, y) => {
         let best = -1, bestD = Infinity;
         rects.forEach((r, i) => {
@@ -6739,13 +6735,11 @@ function wireOkeyDrag(game) {
       const highlight = t => {
         target = t;
         // ALL slots/gaps glow while dragging; nearest strongest.
-        tiles.forEach((tileEl, i) => {
-          tileEl.classList.toggle('okeydropslot', dragging);
-          tileEl.classList.toggle('okeydroptarget',
+        slotEls.forEach((slotEl, i) => {
+          slotEl.classList.toggle('okeydropslot', dragging);
+          slotEl.classList.toggle('okeydroptarget',
             dragging && i === t);
         });
-        gaps.forEach(gEl =>
-          gEl.classList.toggle('okeydropslot', dragging));
         discardZone?.classList.toggle('okeydroptarget', t === -2);
       };
       const cleanup = () => {
@@ -6766,7 +6760,7 @@ function wireOkeyDrag(game) {
             ev.clientY - startY) > 10) {
           dragging = true;
           okeyDragActive = true;
-          const r = rects[index];
+          const r = el.getBoundingClientRect();
           overlay = el.cloneNode(true);
           overlay.removeAttribute('data-okey-tile');
           overlay.className += ' okeydragoverlay';
@@ -6798,7 +6792,7 @@ function wireOkeyDrag(game) {
           highlight(index);
         }
         if (dragging) {
-          const r = rects[index];
+          const r = el.getBoundingClientRect();
           overlay.style.left = (r.left + ev.clientX - startX) + 'px';
           overlay.style.top = (r.top + ev.clientY - startY) + 'px';
           highlight(overDiscard(ev.clientX, ev.clientY) ? -2
@@ -6822,32 +6816,15 @@ function wireOkeyDrag(game) {
           renderGameView();
           return;
         }
-        const dropEl = nearest(ev.clientX, ev.clientY);
-        const order = game.okeyOrder || [];
-        const from = order.indexOf(el.dataset.okeyTile);
-        const drop = dropEl >= 0
-          ? order.indexOf(tiles[dropEl].dataset.okeyTile) : -1;
-        const rackEl = document.querySelector('.okeyrack');
-        const rr = rackEl?.getBoundingClientRect();
-        const inRack = rr && ev.clientX >= rr.left
-          && ev.clientX <= rr.right && ev.clientY >= rr.top
-          && ev.clientY <= rr.bottom;
-        const makeGap = drop < 0 && inRack;
-        const effDrop = makeGap ? order.length - 1 : drop;
-        const next = okeyDragMove(order, from, effDrop);
+        const drop = nearest(ev.clientX, ev.clientY);
+        const slots = okeySlotsOf(game);
+        const from = slots.indexOf(el.dataset.okeyTile);
+        const next = okeySlotMove(slots, from, drop);
         cleanup();
-        const handIds = (game.myHand || []).map(t => t.id);
-        if (next && next.length === order.length
-            && next.length === handIds.length
-            && [...next].sort().join(',')
-              === [...handIds].sort().join(',')) {
-          game.okeyOrder = next;
-          game.okeyGroups = null;
-          const gaps = new Set(game.okeyUserGaps || []);
-          if (makeGap) gaps.add(next[effDrop]);
-          else gaps.delete(next[effDrop]);
-          game.okeyUserGaps = [...gaps];
-          game.okeySelected = next[effDrop];
+        if (next) {
+          game.okeySlots = next;
+          game.okeyOrder = next.filter(Boolean);
+          game.okeySelected = el.dataset.okeyTile;
           save();
         }
         game._justDragged = true;
@@ -6865,13 +6842,12 @@ function wireOkeyDrag(game) {
   });
 }
 function okeySwap(game, aId, bId) {
-  repairOkeyHand(game);
-  const order = [...(game.okeyOrder || [])];
-  const i = order.indexOf(aId), j = order.indexOf(bId);
-  if (i < 0 || j < 0) return;
-  [order[i], order[j]] = [order[j], order[i]];
-  game.okeyOrder = order;
-  game.okeyGroups = null; // ترتيب يدوي: بلا فواصل مجموعات
+  const slots = okeySlotsOf(game);
+  const next = okeySlotMove(slots,
+    slots.indexOf(aId), slots.indexOf(bId));
+  if (!next) return;
+  game.okeySlots = next;
+  game.okeyOrder = next.filter(Boolean);
   save();
 }
 function okeyTapTile(game, tileId) {
@@ -6931,6 +6907,20 @@ document.addEventListener('click', e => {
   const open = ui.gameId && S.games[ui.gameId];
   if (tile && open && open.kind === 'okey') {
     okeyTapTile(open, tile.dataset.okeyTile); return;
+  }
+  const emptySlot = e.target.closest('[data-okey-slot].empty');
+  if (emptySlot && open && open.kind === 'okey'
+      && open.okeySelected) {
+    const slots = okeySlotsOf(open);
+    const next = okeySlotMove(slots,
+      slots.indexOf(open.okeySelected),
+      Number(emptySlot.dataset.okeySlot));
+    if (next) {
+      open.okeySlots = next;
+      open.okeyOrder = next.filter(Boolean);
+      save(); renderGameView();
+    }
+    return;
   }
   const sndBtn = e.target.closest('[data-game-sound-toggle]');
   if (sndBtn) {
@@ -7158,7 +7148,8 @@ document.addEventListener('click', e => {
       hand.sort((a, b) => v === 'color'
         ? colorIdx(a.color) - colorIdx(b.color) || a.num - b.num
         : a.num - b.num || colorIdx(a.color) - colorIdx(b.color));
-      game.okeyOrder = hand.map(t => t.id); game.okeyGroups = null;
+      game.okeySlots = okeySlotsFromGroups([hand.map(t => t.id)]);
+      game.okeyOrder = hand.map(t => t.id);
       okeyUi(game).menuOpen = false;
       save(); renderGameView();
       break;

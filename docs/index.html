@@ -603,7 +603,11 @@ inset 0 -14px 20px rgba(0,0,0,.4),0 0 22px rgba(118,255,3,.55)}
 #gameView.okey-mode .okeyrow{height:50%;min-height:0;gap:2px;justify-content:flex-start;padding:.6vh 0;
 align-items:flex-start;overflow:visible;border-bottom:5px solid rgba(0,0,0,.3)}
 #gameView.okey-mode .okeyrow:last-child{justify-content:flex-start;border-bottom:0}
-.okeygap{flex:none;width:clamp(10px,2.5vw,20px)} /* v1.52 gaps counted in tile fit, never overlap */
+.okeyslot{flex:1 1 0;min-width:0;display:flex;align-items:center;justify-content:center;border-radius:8px}
+.okeyslot.empty{background:rgba(0,0,0,.22);outline:1px solid rgba(255,255,255,.35);min-height:80%}
+.okeyslot .okeytile{max-width:calc(100% - 4px)}
+.okeyslot.okeydropslot{outline:2px solid rgba(255,236,150,.85);background:rgba(255,213,79,.25)}
+.okeyslot.okeydroptarget{outline:4px solid #ffd600;background:rgba(255,213,79,.5);box-shadow:0 0 16px #ffd600}
 #gameView.okey-mode .okeyactions{right:calc(10px + env(safe-area-inset-right));
 inset-inline-end:auto;bottom:calc(31dvh + env(safe-area-inset-bottom));
 flex-direction:column}
@@ -612,7 +616,7 @@ flex-direction:column}
 right:calc(10px + env(safe-area-inset-right));inset-inline-end:auto}
 #gameView.okey-mode .okeyfinishpanel{bottom:calc(31dvh + env(safe-area-inset-bottom))}
 @media (orientation:portrait){
-#gameView.okey-mode .okeyfelt{--tilew:min(9.4vw,7.2vh,calc((86vw - 7*clamp(10px,2.5vw,20px) - 14px)/8))}
+#gameView.okey-mode .okeyfelt{--tilew:min(9.4vw,7.2vh,10.5vw)}
 #gameView.okey-mode .okeyrack{width:98vw;height:27dvh;padding-inline:5vw}
 #gameView.okey-mode .seat-top{width:38vw}
 #gameView.okey-mode .seat-left,#gameView.okey-mode .seat-right{width:13vw;top:24%;height:32vh}
@@ -626,6 +630,16 @@ right:calc(10px + env(safe-area-inset-right));inset-inline-end:auto}
 #gameView.okey-mode .discard-bottom{left:15%;top:54%}
 #gameView.okey-mode .okeycenter{top:31%}
 #gameView.okey-mode .okeyactions{bottom:calc(29dvh + env(safe-area-inset-bottom))}}
+.rpsversus{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;margin:12px 0}
+.rpsside{width:min(92%,340px);display:flex;flex-direction:column;align-items:center;gap:4px;padding:14px 8px;border-radius:18px;text-align:center}
+.rpsside.mine{background:#e8f5e9;outline:3px solid #43a047}
+.rpsside.opp{background:#ffebee;outline:3px solid #e53935}
+.rpshand{font-size:96px;line-height:1.15;display:block}
+.rpsvs{align-self:center;font-weight:bold;font-size:20px}
+.rpsresult{font-size:22px;font-weight:bold}
+.rpschoices{display:flex;gap:10px;justify-content:center;direction:ltr}
+.rpschoice{flex:1;max-width:180px;font-size:22px;padding:12px 4px}
+.rpschoice .rpshand{font-size:72px}
 </style>
 </head>
 <body>
