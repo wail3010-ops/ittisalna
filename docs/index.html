@@ -360,6 +360,7 @@ animation:chipglow 1.2s ease-in-out infinite}
 @keyframes chipglow{0%,100%{filter:brightness(1)}50%{filter:brightness(1.22)}}
 .scoreboard .chip .cellcount{font-size:24px;font-weight:900}
 /* قائمة الألعاب: بطاقات ملوّنة */
+.gamestabs{display:flex;gap:10px;margin:12px 0}.gamestabs .btn{flex:1;font-size:18px;font-weight:900;padding:14px;border-radius:16px}
 .gamekindgrid{display:grid;grid-template-columns:1fr;gap:12px}
 @media (min-width:700px){.gamekindgrid{grid-template-columns:1fr 1fr}}
 .gamekindcard{position:relative;overflow:hidden;border-radius:20px;padding:15px;margin-bottom:0;
@@ -378,7 +379,7 @@ background:linear-gradient(145deg,hsl(var(--hue,174) 80% 48%),hsl(var(--hue,174)
 .gamekindcard .kinddesc{margin-top:9px;color:var(--muted);line-height:1.8}
 .gamekindcard .kindrec{margin-top:7px;font-weight:bold;color:hsl(var(--hue,174) 70% 32%)}
 html[data-theme=dark] .gamekindcard .kindrec{color:hsl(var(--hue,174) 85% 75%)}
-.gameactivecard{border-inline-start:7px solid var(--teal2);border-radius:18px;box-shadow:0 6px 16px rgba(0,0,0,.13)}
+.gameactivecard{border-inline-start:9px solid var(--teal2);border-radius:20px;box-shadow:0 8px 20px rgba(0,0,0,.16);padding:16px;margin-bottom:12px;font-size:17px;line-height:1.9}
 .gameactivecard.warn{border-inline-start-color:#ef6c00}
 @media (prefers-reduced-motion:reduce){.hexcell.pickable,.hexcell.asking,
 .scoreboard .chip.huroofteam1.turn,.scoreboard .chip.huroofteam2.turn{animation:none}}

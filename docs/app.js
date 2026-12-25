@@ -3180,7 +3180,7 @@ function notify(title, body, opts = {}) {
 }
 
 // ---------- الواجهة ----------
-const ui = { tab:'calls', chatPeer:null, chatGroup:null, gameId:null, callLabel:'', callMessage:'', audioBlocked:false, videoMessage:'' };
+const ui = { tab:'calls', chatPeer:null, chatGroup:null, gameId:null, gamesSection:null, callLabel:'', callMessage:'', audioBlocked:false, videoMessage:'' };
 // حالة واجهة أوكي المحلية فقط (قائمة/لقطة حركة/احتفال): لا تُحفظ ولا تُرسل
 const okeyUiState = new Map();
 function okeyUi(game) {
@@ -3713,7 +3713,7 @@ function refreshContactsSettings() {
   if (ui.tab === 'settings') renderSettings();
 }
 // صفحة الإعدادات ⚙️: كل ما ليس جهاتٍ بذاتها، بتحذيراته كما هي.
-const WEB_VERSION = 'v41'; // يوافق كاش sw.js ittisalna-v41
+const WEB_VERSION = 'v42'; // يوافق كاش sw.js ittisalna-v42
 // ===== تحديثات الويب (v36): شريط «يوجد تحديث جديد» =====
 // Service Worker الجديد يبقى waiting (لا skipWaiting تلقائي في sw.js)
 // فنعرض شريطًا عربيًا؛ «تحديث الآن» يرسل skip-waiting ثم controllerchange
@@ -5664,9 +5664,21 @@ function renderGames() {
         : game.players.map(p => esc(gameName(game, p.code))).join('، ')}</div>
       <div class="muted">${esc(gameStatusText(game))}</div></div>`;
   }).join('');
-  el.innerHTML = (active
-      ? '<h3>ألعابي النشطة والدعوات</h3>' + active : '')
-    + '<h3>اختر لعبة: ادعُ جهاتك أو العب وحدك ضد الروبوت 🤖</h3>' + kinds
+  const mineCount = gameList().filter(g => normalizeGame(g)
+    && (G.GAME_KINDS[g.kind] || G.isRemovedGameKind(g.kind))).length;
+  const showMine = ui.gamesSection == null ? mineCount > 0
+    : ui.gamesSection === 'mine';
+  const tabs = `<div class="gamestabs" role="tablist">
+    <button class="btn ${showMine ? '' : 'alt'}" data-games-section="mine">
+      🎯 ألعابي${mineCount ? ' (' + mineCount + ')' : ''}</button>
+    <button class="btn ${showMine ? 'alt' : ''}" data-games-section="new">
+      ✨ ألعاب جديدة</button></div>`;
+  el.innerHTML = tabs + (showMine
+    ? '<p class="muted">ألعاب بدأتها ولم تكتمل — اضغط «فتح» '
+      + 'للإكمال من حيث توقفت.</p>'
+      + (active || '<div class="card note">لا توجد ألعاب جارية الآن. '
+        + 'ابدأ من «ألعاب جديدة» ✨</div>')
+    : '<p class="muted">اختر لعبة وابدأ مع صديق أو وحدك 🤖</p>' + kinds)
     + `<div class="card note">${esc(P.GAME_LIMITS_TEXT)}</div>`;
 }
 function renderGameBanner() {
@@ -6922,6 +6934,9 @@ document.addEventListener('click', e => {
     }
     return;
   }
+  const secBtn = e.target.closest('[data-games-section]');
+  if (secBtn) { ui.gamesSection = secBtn.dataset.gamesSection;
+    renderGames(); return; }
   const sndBtn = e.target.closest('[data-game-sound-toggle]');
   if (sndBtn) {
     S.gameSound = S.gameSound === false; save();
