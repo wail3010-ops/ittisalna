@@ -3713,7 +3713,7 @@ function refreshContactsSettings() {
   if (ui.tab === 'settings') renderSettings();
 }
 // صفحة الإعدادات ⚙️: كل ما ليس جهاتٍ بذاتها، بتحذيراته كما هي.
-const WEB_VERSION = 'v45'; // يوافق كاش sw.js ittisalna-v45
+const WEB_VERSION = 'v46'; // يوافق كاش sw.js ittisalna-v46
 // ===== تحديثات الويب (v36): شريط «يوجد تحديث جديد» =====
 // Service Worker الجديد يبقى waiting (لا skipWaiting تلقائي في sw.js)
 // فنعرض شريطًا عربيًا؛ «تحديث الآن» يرسل skip-waiting ثم controllerchange
@@ -6118,11 +6118,11 @@ function huroofHtml(game) {
   // أخضر صف r=-1 (c=0..5) وr=5 (c=-1..4)، أحمر عمود c=-1 وc=5
   // (r=0..4 لكلٍّ) — فيصل كل فريق جهتَيه بصريًا كما في القواعد.
   const qCell = st.question ? st.question.cell : -1;
-  const hexPos = (r, c) => `left:calc(${c + r * 0.5 + 1} * var(--hexw));`
+  const hexPos = (r, c) => `left:calc(${c + (r & 1 ? 0.5 : 0) + 1} * var(--hexw));`
     + `top:calc(${r + 1} * var(--hexh) * 0.75)`;
   const borders = [
-    ...[0, 1, 2, 3, 4, 5].map(c => [-1, c, 'green']),
-    ...[-1, 0, 1, 2, 3, 4].map(c => [5, c, 'green']),
+    ...[0, 1, 2, 3, 4].map(c => [-1, c, 'green']),
+    ...[0, 1, 2, 3, 4].map(c => [5, c, 'green']),
     ...[0, 1, 2, 3, 4].map(r => [r, -1, 'red']),
     ...[0, 1, 2, 3, 4].map(r => [r, 5, 'red']),
   ].map(([r, c, cls]) => `<div class="hexborder ${cls}" aria-hidden="true"

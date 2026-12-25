@@ -478,8 +478,9 @@ export function huroofTeams(players) {
 /** جيران الخلية السداسية بالضبط: (r,c±1),(r±1,c),(r-1,c+1),(r+1,c-1). */
 export function huroofNeighbors(cell) {
   const r = Math.floor(cell / HUROOF_SIZE), c = cell % HUROOF_SIZE;
-  return [[r, c - 1], [r, c + 1], [r - 1, c], [r + 1, c],
-    [r - 1, c + 1], [r + 1, c - 1]]
+  const diag = r % 2 === 0 ? c - 1 : c + 1; // odd-r (v46 rectangular)
+  return [[r, c - 1], [r, c + 1], [r - 1, diag], [r - 1, c],
+    [r + 1, diag], [r + 1, c]]
     .filter(([rr, cc]) => rr >= 0 && rr < HUROOF_SIZE
       && cc >= 0 && cc < HUROOF_SIZE)
     .map(([rr, cc]) => rr * HUROOF_SIZE + cc);
