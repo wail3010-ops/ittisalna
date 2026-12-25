@@ -641,6 +641,176 @@ right:calc(10px + env(safe-area-inset-right));inset-inline-end:auto}
 .rpschoices{display:flex;gap:10px;justify-content:center;direction:ltr}
 .rpschoice{flex:1;max-width:180px;font-size:22px;padding:12px 4px}
 .rpschoice .rpshand{font-size:72px}
+/* v43: كل لعبة على شاشة واحدة بلا تمرير صفحة أثناء اللعب.
+   الترويسة والنقاط واللوحة والأزرار مضغوطة ومقاسة بارتفاع
+   المنطقة المرئية (--vvh = 100dvh فعليًا مع لوحة المفاتيح)،
+   وfitGameToScreen في app.js يصغّر المحتوى عند الحاجة كشبكة
+   أمان أخيرة. قائمة الألعاب (الصفحة الرئيسية) تبقى قابلة
+   للتمرير، ونافذة «طريقة اللعب» تمرّر داخليًا كما هي.
+   أوكي مستثناة: طاولتها بملء الشاشة أصلًا ورفّها 2×8 كما هو. */
+body.game-open{overflow:hidden}
+#gameView{overscroll-behavior:contain}
+#gameView:not(.okey-mode) .chathead{flex-wrap:nowrap;gap:6px;
+padding:calc(6px + env(safe-area-inset-top)) calc(10px + env(safe-area-inset-right)) 6px calc(10px + env(safe-area-inset-left))}
+#gameView:not(.okey-mode) .chathead .btn{padding:7px 10px;font-size:14px;
+min-height:40px;border-radius:10px}
+#gameView:not(.okey-mode) .chathead b{display:block;font-size:16px;
+white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#gameView:not(.okey-mode) #gameSub{font-size:12px;margin:0;
+white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#gameRulesBtn{font-size:14px}
+#gameView:not(.okey-mode) #gameBody{overflow:hidden;display:flex;
+padding:8px calc(10px + env(safe-area-inset-right)) calc(8px + env(safe-area-inset-bottom)) calc(10px + env(safe-area-inset-left))}
+.gamefit{flex:1;min-width:0;min-height:0;overflow:hidden;position:relative}
+#gameView.okey-mode .gamefit{padding:calc(64px + env(safe-area-inset-top)) 12px 12px}
+.gamefit-inner{width:100%;transform-origin:top center}
+.gamefit-inner>p{margin:5px 0}
+.gamefit-inner .card{padding:10px 12px;margin-bottom:8px}
+.gamefit-inner .note{line-height:1.6}
+.scoreboard{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;
+margin:4px 0;gap:6px;padding-bottom:2px}
+.scoreboard::-webkit-scrollbar{display:none}
+.scoreboard .chip{flex:none;padding:5px 11px;font-size:14px;white-space:nowrap}
+.scoreboard .chip.huroofteam1,.scoreboard .chip.huroofteam2{flex:1;min-width:0;
+padding:7px 10px;white-space:normal}
+.scoreboard .chip .cellcount{font-size:19px}
+.scoreboard .chip.huroofteam1 small,.scoreboard .chip.huroofteam2 small{
+display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bigbtns{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));
+gap:8px;margin:8px 0}
+.bigbtns .btn{min-width:0;padding:12px 8px;font-size:17px}
+.gamegrid{margin:6px auto;gap:6px;
+width:min(420px,94vw,calc(var(--vvh)*.56))}
+.gamegrid button{min-height:0;aspect-ratio:1;padding:0;
+font-size:clamp(20px,6dvh,34px)}
+.tttgrid button{font-size:clamp(30px,9dvh,52px)}
+.c4grid{gap:4px;width:min(460px,94vw,calc(var(--vvh)*.66))}
+.c4grid button{min-height:0;font-size:clamp(16px,4.5dvh,26px)}
+.smallgrid{gap:2px;width:min(440px,94vw,calc(var(--vvh)*.58))}
+.smallgrid button{font-size:clamp(11px,2.6dvh,16px);border-radius:5px}
+.board15{width:min(460px,96vw,calc(var(--vvh)*.64))}
+.board15 button{font-size:clamp(9px,2dvh,14px)}
+.board9{width:min(400px,92vw,calc(var(--vvh)*.5))}
+.board5{width:min(340px,86vw,calc(var(--vvh)*.42))}
+.board5 button{font-size:clamp(18px,4dvh,26px)}
+.grid2048{width:min(360px,90vw,calc(var(--vvh)*.44))}
+.grid2048 button{font-size:clamp(16px,4dvh,24px)}
+.dpad{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;
+max-width:340px;margin:6px auto}
+.dpad .btn{padding:10px;font-size:20px;min-width:0}
+.dpad .up{grid-column:2}
+.lettergrid{display:grid;grid-template-columns:repeat(9,1fr);gap:5px;
+max-width:520px;margin:8px auto}
+.lettergrid button{min-width:0;min-height:0;height:clamp(38px,6dvh,52px);
+font-size:19px;padding:0}
+.wordpattern{font-size:clamp(26px,6dvh,38px);margin:8px 0}
+.quizq b{font-size:18px}
+.answeredline{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin:4px 0}
+.quizopts{display:grid;grid-template-columns:1fr;gap:6px;margin:6px 0}
+.quizopt{margin:0;padding:11px 14px;font-size:17px}
+.huroofturn{margin:6px auto;padding:8px 12px;max-width:920px}
+.huroofturn b{font-size:18px}
+.huroofturn .sub{font-size:13px;margin-top:1px}
+.huroofwrap{margin:6px auto;padding:10px 6px 8px;max-width:560px}
+.huroofboard{--hexw:min(11.5vw,58px,calc(var(--vvh)*.075))}
+.huroofmain.hasq .huroofboard{--hexw:min(9.5vw,46px,calc(var(--vvh)*.054))}
+.hexcell{font-size:calc(var(--hexw)*.48)}
+.hurooflegend{font-size:12px;margin-top:6px}
+.huroofq{margin:8px auto;padding:12px}
+.huroofq .qhead{gap:10px;margin-bottom:6px}
+.huroofq .qletter{width:48px;height:56px;font-size:27px}
+.huroofq .qtext{font-size:17px;line-height:1.55}
+.huroofopts{display:grid;grid-template-columns:1fr;gap:6px;margin-top:6px}
+.huroofopt{margin:0;padding:10px 12px;font-size:16px;gap:9px}
+.huroofopt .optchip{width:30px;height:30px}
+.huroofresult{margin:6px auto;padding:9px;font-size:15px}
+.huroofjudge .bigbtns{margin:4px 0 0}
+.hand{flex-wrap:nowrap;overflow-x:auto;justify-content:flex-start;
+margin:6px 0;padding:4px 2px 8px;scrollbar-width:none}
+.hand::-webkit-scrollbar{display:none}
+.playcard{flex:none;width:clamp(52px,15vw,64px);min-width:0;
+height:clamp(72px,13dvh,92px);min-height:0;font-size:18px}
+.discardpile{gap:10px;margin:6px 0;flex-wrap:nowrap}
+.discardpile>div{min-width:0}
+.discardpile .muted{font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dicetrack{margin:4px 0}
+.dicetrack .lane{margin:3px 0}
+.dicetrack .bar{height:16px}
+.ludoline{margin:3px 0}
+.chainbox{white-space:nowrap;overflow-x:auto;text-align:center;
+padding:6px 4px;margin:5px 0;scrollbar-width:none}
+.chainbox::-webkit-scrollbar{display:none}
+.countsrow{display:flex;gap:14px;justify-content:center;flex-wrap:wrap}
+.countsrow p{margin:2px 0}
+.clues{display:grid;grid-template-columns:1fr 1fr;gap:2px 12px;
+text-align:right;font-size:15px;line-height:1.55;margin:5px auto;max-width:560px}
+.sudpad{display:grid;grid-template-columns:repeat(9,1fr);gap:5px;
+max-width:440px;margin:8px auto}
+.sudpad .btn{padding:10px 0;font-size:18px;min-width:0}
+.battleboards{display:flex;flex-direction:column;gap:4px;align-items:center}
+.battlecol{width:100%;min-width:0;display:flex;flex-direction:column;align-items:center}
+.battlecol p{margin:4px 0;font-size:14px}
+.battlegrid{width:min(94vw,calc(var(--vvh)*.36))}
+.battleplace .smallgrid{width:min(440px,94vw,calc(var(--vvh)*.52))}
+.drawstage{position:relative;margin:6px auto;aspect-ratio:1;
+width:min(420px,94vw,calc(var(--vvh)*.52))}
+.drawstage svg{width:100%;height:100%;display:block;background:var(--card);
+border:2px solid var(--border);border-radius:14px}
+.drawstage canvas{position:absolute;inset:0;width:100%;height:100%;
+touch-action:none;border:2px dashed var(--teal2);border-radius:14px}
+.gameinput{flex:1;min-width:0;width:100%;font-size:17px;padding:10px;
+border-radius:12px;border:1px solid var(--border);
+background:var(--bg);color:var(--text);font-family:inherit}
+input.gameinput{display:block;margin:6px 0}
+.guessline,.questionline{margin:3px 0}
+.gamefinish{padding:10px 12px;margin-top:8px}
+.gamefinish h3{margin:3px 0}
+.gamefinish p{margin:4px 0}
+/* حجرة ورقة مقص: يدا الخصم أعلى ويدي أسفل دائمًا، بحجم مرتبط بالارتفاع */
+.rpsversus{gap:2px;margin:4px 0}
+.rpsside{width:min(94%,360px);padding:6px 8px;gap:0}
+.rpsside b{font-size:15px}
+.rpshand{font-size:min(96px,15dvh);line-height:1.05}
+.rpsvs{font-size:15px}
+.rpsresult{font-size:18px;margin:4px 0}
+.rpschoices{gap:8px;max-width:520px;margin:0 auto}
+.rpschoice{padding:7px 4px;font-size:17px}
+.rpschoice .rpshand{font-size:min(64px,10dvh)}
+/* الشاشات القصيرة/العرضية: ضغط إضافي وترتيب جنبًا إلى جنب */
+@media (max-height:520px){
+  #gameView:not(.okey-mode) .chathead .btn{min-height:36px;padding:5px 8px;font-size:13px}
+  #gameView:not(.okey-mode) #gameSub{display:none}
+  .scoreboard .chip{font-size:12px;padding:3px 9px}
+  .scoreboard .chip.huroofteam1,.scoreboard .chip.huroofteam2{padding:4px 9px}
+  .gamefit-inner .note{display:none}
+  .gamefit-inner>p{margin:3px 0;font-size:15px}
+  .bigbtns .btn{padding:9px 6px;font-size:15px}
+  .quizopt{padding:8px 12px;font-size:15px}
+  .quizq b{font-size:16px}
+  .lettergrid button{height:36px;font-size:17px}
+  .huroofturn{padding:5px 10px}
+  .huroofturn b{font-size:16px}
+  .hurooflegend{display:none}
+  .rpsside{flex-direction:row;justify-content:center;gap:10px}
+  .rpshand{font-size:min(72px,13dvh)}
+  .rpschoice .rpshand{font-size:min(48px,9dvh)}
+  .playcard{height:64px}
+}
+@media (orientation:landscape) and (max-height:520px){
+  .lettergrid{grid-template-columns:repeat(14,1fr);max-width:760px}
+  .quizopts{grid-template-columns:1fr 1fr}
+  .huroofopts{grid-template-columns:1fr 1fr}
+  .huroofmain{display:flex;gap:10px;align-items:flex-start;
+    max-width:920px;margin:0 auto}
+  .huroofmain .huroofwrap{flex:1.1;min-width:0;margin:6px 0}
+  .huroofmain .huroofside{flex:1;min-width:0}
+  .huroofmain .huroofboard{--hexw:min(7.5vw,52px,calc(var(--vvh)*.115))}
+  .huroofmain.hasq .huroofboard{--hexw:min(7.5vw,52px,calc(var(--vvh)*.115))}
+  .drawstage{width:min(420px,60vw,calc(var(--vvh)*.54))}
+  .battleboards{flex-direction:row;align-items:flex-start}
+  .battlecol{flex:1}
+  .battlegrid{width:min(100%,calc(var(--vvh)*.62))}
+}
 </style>
 </head>
 <body>
@@ -715,7 +885,7 @@ right:calc(10px + env(safe-area-inset-right));inset-inline-end:auto}
     <button class="btn alt" id="gameFullscreenBtn" hidden aria-label="ملء الشاشة بالعرض" title="ملء الشاشة بالعرض">⛶</button>
     <button class="btn alt" id="gameMenuBtn" hidden aria-label="قائمة الأوكي" title="القائمة">☰</button>
     <button class="btn alt" id="gameSoundBtn" aria-label="كتم أصوات الألعاب" title="أصوات الألعاب">🔊</button>
-    <button class="btn danger" id="gameQuitBtn">إنهاء اللعبة</button>
+    <button class="btn danger" id="gameQuitBtn" aria-label="إنهاء اللعبة" title="إنهاء اللعبة">إنهاء</button>
   </div>
   <div id="gameBody"></div>
 </div>

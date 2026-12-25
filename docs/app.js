@@ -3713,7 +3713,7 @@ function refreshContactsSettings() {
   if (ui.tab === 'settings') renderSettings();
 }
 // صفحة الإعدادات ⚙️: كل ما ليس جهاتٍ بذاتها، بتحذيراته كما هي.
-const WEB_VERSION = 'v42'; // يوافق كاش sw.js ittisalna-v42
+const WEB_VERSION = 'v43'; // يوافق كاش sw.js ittisalna-v43
 // ===== تحديثات الويب (v36): شريط «يوجد تحديث جديد» =====
 // Service Worker الجديد يبقى waiting (لا skipWaiting تلقائي في sw.js)
 // فنعرض شريطًا عربيًا؛ «تحديث الآن» يرسل skip-waiting ثم controllerchange
@@ -5848,10 +5848,12 @@ function renderGameViewInner() {
     view.hidden = false; $('#tabs').hidden = true;
     $('#gameTitle').textContent = rm.icon + ' ' + rm.label;
     $('#gameSub').textContent = rm.message;
-    $('#gameBody').innerHTML = `<div class="card center">
+    $('#gameBody').innerHTML = `<div class="gamefit"><div class="gamefit-inner">
+      <div class="card center">
       <p>${esc(rm.message)}</p>
       <button class="btn danger" data-game-remove="${game.id}">حذف هذه اللعبة</button>
-      </div>`;
+      </div></div></div>`;
+    fitGameToScreen();
     return;
   }
   if (!G.GAME_KINDS[game.kind]) throw new Error('unknown game kind');
@@ -5896,7 +5898,7 @@ function renderGameViewInner() {
         : st.winner === 'draw' ? 'تعادل 🤝'
         : st.winner === myCode() ? '🎉 فزت!'
         : 'فاز ' + esc(gameName(game, st.winner));
-      html += `<div class="card center"><h3>${title}</h3>
+      html += `<div class="card center gamefinish"><h3>${title}</h3>
         ${st.message ? '<p>' + esc(st.message) + '</p>' : ''}
         ${!game.solo && game.pendingRematchBy && game.pendingRematchBy !== myCode()
           ? '<p>طلب الطرف الآخر جولة جديدة — تقبل؟</p>' : ''}
@@ -5909,7 +5911,15 @@ function renderGameViewInner() {
              رفض الجولة</button>` : ''}</div>`;
     }
   }
-  body.innerHTML = html;
+  // v43: كل لعبة على شاشة واحدة — المحتوى داخل gamefit ويُصغَّر
+  // عند الحاجة (fitGameToScreen) بدل تمرير الصفحة. طاولة الأوكي
+  // أثناء اللعب/الانتهاء بملء الشاشة أصلًا فلا تُغلَّف ولا تُصغَّر.
+  const okeyTable = game.kind === 'okey' && game.state
+    && (game.state.status === 'playing'
+      || game.state.status === 'finished');
+  body.innerHTML = okeyTable ? html
+    : `<div class="gamefit"><div class="gamefit-inner">${html}</div></div>`;
+  if (!okeyTable) fitGameToScreen();
   syncGameSoundBtn();
   maybeGameOutcomeSound(game);
   if (game.kind === 'okey') animateOkeyTransition(game, okeyBefore);
@@ -6051,8 +6061,8 @@ function quizHtml(game) {
   let head = `<div class="center">السؤال ${st.qIndex + 1}/${st.questionIds.length}
     • ${esc(G.QUIZ_CATEGORIES[q.cat] || '')}
     ${st.phase === 'question' ? '• ' + countdownHtml(st.deadline, 'secs', 15) : ''}</div>
-    <div class="card"><b style="font-size:20px">${esc(q.q)}</b></div>
-    <p class="muted center">أجاب: ${st.answered.map(c =>
+    <div class="card quizq"><b>${esc(q.q)}</b></div>
+    <p class="muted center answeredline">أجاب: ${st.answered.map(c =>
       esc(gameName(game, c))).join('، ') || 'لا أحد بعد'}</p>`;
   const opts = order.map(origIdx => {
     let cls = 'btn alt quizopt';
@@ -6069,7 +6079,7 @@ function quizHtml(game) {
     tail = `<p class="center">${game.players.map(p =>
       esc(gameName(game, p.code)) + ': +' + (st.reveal.gained[p.code] || 0))
       .join(' • ')}</p><p class="note center">السؤال التالي بعد لحظات…</p>`;
-  return head + opts + tail;
+  return head + `<div class="quizopts">${opts}</div>` + tail;
 }
 
 function huroofHtml(game) {
@@ -6077,7 +6087,7 @@ function huroofHtml(game) {
   const myTeam = (st.teams || {})[me];
   const myTurn = isMyGameTurn(game);
   const teamName = t => (t === 1 ? '🟢 الأخضر' : '🔴 الأحمر');
-  let html = '';
+  let html = '', side = '';
   if (st.status === 'playing')
     html += `<div class="huroofturn team${st.turnTeam}"><b>دور الفريق
       ${teamName(st.turnTeam)}${myTurn ? ' — دور فريقك 🎯' : ''}</b>
@@ -6087,7 +6097,7 @@ function huroofHtml(game) {
   // اللوحة السداسية: dir=ltr حتى يطابق التخطيط إحداثيات (r,c)
   // والجيران، وكل صف ينزاح نصف خلية يمينًا (x = c + r/2).
   const qCell = st.question ? st.question.cell : -1;
-  html += '<div class="huroofwrap"><div class="huroofboard" dir="ltr">'
+  const boardHtml = '<div class="huroofwrap"><div class="huroofboard" dir="ltr">'
     + st.board.map((letter, i) => {
     const r = Math.floor(i / 5), c = i % 5;
     const owner = st.owner[i];
@@ -6106,7 +6116,7 @@ function huroofHtml(game) {
        ${teamName(myTeam)}</div></div>`;
   if (st.lastResult && st.phase === 'pick') {
     const lr = st.lastResult;
-    html += `<div class="huroofresult ${lr.correct ? 'ok' : 'bad'}">${lr.correct ? '✅' : '❌'}
+    side += `<div class="huroofresult ${lr.correct ? 'ok' : 'bad'}">${lr.correct ? '✅' : '❌'}
       ${lr.timeout ? 'انتهى الوقت' : lr.judged ? 'حكم المضيف'
         : lr.correct ? 'إجابة صحيحة' : 'إجابة خاطئة'}
       على حرف «${esc(lr.letter)}» — الإجابة الصحيحة:
@@ -6114,21 +6124,22 @@ function huroofHtml(game) {
   }
   if (st.phase === 'question' && st.question) {
     const q = st.question;
-    html += `<div class="huroofq"><div class="qhead">
+    side += `<div class="huroofq"><div class="qhead">
         <span class="qletter">${esc(q.letter)}</span>
         <span class="qtext">${esc(q.text)}</span></div>
-      ${countdownHtml(q.deadlineTs, 'secs', G.HUROOF_SECONDS || 30)}`
+      ${countdownHtml(q.deadlineTs, 'secs', G.HUROOF_SECONDS || 30)}
+      <div class="huroofopts">`
       + q.choices.map((choice, i) =>
         `<button class="huroofopt" data-gmove="huroofanswer"
           data-v="${i}" ${myTurn ? '' : 'disabled'}>
           <span class="optchip">${'أبجد'[i] || i + 1}</span>
           <span>${esc(choice)}</span></button>`
-        ).join('') + '</div>'
+        ).join('') + '</div></div>'
       + (myTurn
         ? '<p class="note center">أي لاعب من فريقك يستطيع الإجابة — أول إجابة تصل تُحتسب.</p>'
         : `<p class="center muted">بانتظار إجابة الفريق ${teamName(st.turnTeam)}…</p>`);
     if (game.host === me && !game.solo)
-      html += `<div class="card center"><b>⚖️ حكم المضيف</b>
+      side += `<div class="card center huroofjudge"><b>⚖️ حكم المضيف</b>
         <div class="muted">تجاوز الإجابة إن أجابوا صوتًا أو اختلفتم:</div>
         <div class="bigbtns">
           <button class="btn green" data-gmove="huroofjudge" data-v="1">
@@ -6136,7 +6147,10 @@ function huroofHtml(game) {
           <button class="btn danger" data-gmove="huroofjudge" data-v="0">
             ✗ خاطئة</button></div></div>`;
   }
-  return html;
+  // v43: اللوحة والسؤال جنبًا إلى جنب بالعرض، ومكدّسان مضغوطين بالطول
+  return html + `<div class="huroofmain${st.phase === 'question'
+      && st.question ? ' hasq' : ''}">${boardHtml}`
+    + (side ? `<div class="huroofside">${side}</div>` : '') + '</div>';
 }
 function cardLabel(card) {
   return G.CARD_VALUE_LABELS[card.value] || card.value;
@@ -6185,10 +6199,7 @@ function colorcardsHtml(game) {
         && !(st.calledLast || []).includes(myCode()))
       html += `<div class="bigbtns"><button class="btn danger"
         data-gmove="calllast">🃏 بطاقة أخيرة!</button></div>`;
-    html += `<p class="note center">طابِق اللون أو الرقم/النوع.
-      تخطي يتجاوز التالي، عكس يقلب الاتجاه (بلاعبين كالتخطي)،
-      +٢/+٤ يجعل التالي يسحب ويخسر دوره (لا تكديس).
-      نادِ «بطاقة أخيرة» قبل البقاء بواحدة وإلا سحبت بطاقتين.</p>`;
+    html += `<p class="note center">طابِق اللون أو الرقم/النوع — التفاصيل في «؟ طريقة اللعب».</p>`;
   }
   return html;
 }
@@ -6196,8 +6207,31 @@ function colorcardsHtml(game) {
 // كلها واجهة محلية: لا تغيير في القواعد أو البروتوكول أو الحركات.
 const okeyReducedMotion = () => window.matchMedia
   && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+// v43: تصغير محتوى اللعبة ليناسب ارتفاع الشاشة تمامًا بلا تمرير.
+// اللوحات والأزرار مضغوطة ومقاسة بـ--vvh في CSS أصلًا، وهذا
+// شبكة أمان أخيرة للحالات الطويلة (سؤال حروف، يد بطاقات كبيرة،
+// لاعبون كثر، لوحة مفاتيح مفتوحة): يُقاس الارتفاع الطبيعي
+// ويُصغَّر بتحويل transform فقط (لا إعادة تخطيط ولا فقد إدخال).
+function fitGameToScreen() {
+  const body = $('#gameBody');
+  const inner = body && body.querySelector('.gamefit-inner');
+  if (!body || !inner || $('#gameView')?.hidden) return;
+  inner.style.transform = 'none';
+  inner.style.marginTop = '0px';
+  const cs = getComputedStyle(body);
+  const availH = body.clientHeight
+    - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
+  const natH = inner.scrollHeight;
+  if (!availH || !natH) return;
+  const scale = Math.min(1, availH / natH);
+  inner.style.transform = scale < 1 ? `scale(${scale})` : 'none';
+  inner.style.marginTop =
+    Math.max(0, (availH - natH * scale) / 2) + 'px';
+  inner.dataset.fitScale = scale.toFixed(3);
+}
 function syncGameHeader(game) {
   const view = $('#gameView'); if (!view) return;
+  document.body.classList.toggle('game-open', !!game);
   const okey = !!game && game.kind === 'okey';
   view.classList.toggle('okey-mode', okey);
   const back = $('#gameBackBtn'), menu = $('#gameMenuBtn'),
@@ -7233,7 +7267,7 @@ function newGameHtml(game) {
         `<button data-gmove="cell" data-v="${i}"
           class="${i === st.lastCell ? 'win' : ''}"
           ${v !== '.' || !myTurn ? 'disabled' : ''}>${v === 'X' ? '⚫'
-            : v === 'O' ? '⚪' : ''}</button>`).join(''));
+            : v === 'O' ? '⚪' : ''}</button>`).join(''), 'board15');
     case 'snakes':
       return game.players.map(p => `<div class="dicetrack"><div class="lane">
         <b style="min-width:90px">${esc(gameName(game, p.code))}</b>
@@ -7263,13 +7297,13 @@ function newGameHtml(game) {
             style="${dark ? 'background:var(--border)' : ''}
               ${i === game.selCell ? 'outline:3px solid var(--accent)' : ''}"
             ${myTurn ? '' : 'disabled'}>${label(v)}</button>`;
-        }).join(''))
+        }).join(''), 'board8')
         + `<p class="note center">${isChess
           ? 'شطرنج قانوني عدا التبييت والأسر بالتجاوز، والترقية لوزير تلقائيًا. اضغط قطعتك ثم وجهتها.'
           : 'الأسر إلزامي، والأسر المتسلسل يكمل بنفس القطعة. اضغط قطعتك ثم وجهتها.'}</p>`;
     }
     case 'ludo':
-      return game.players.map(p => `<p class="center">
+      return game.players.map(p => `<p class="center ludoline">
         ${esc(gameName(game, p.code))}: ${(st.tokens[p.code] || [])
           .map(t => t === -1 ? '🏠' : t === 40 ? '🏁' : '📍' + t)
           .join(' ')}</p>`).join('')
@@ -7289,9 +7323,8 @@ function newGameHtml(game) {
         • نقاطك ${st.scores[me] || 0}</p>`
         + gridHtml(4, myGrid.map(v =>
           `<button disabled>${v || ''}</button>`).join(''), 'grid2048')
-        + `<div class="bigbtns">
-          <button class="btn" data-gmove="dir2048" data-v="U">⬆️</button></div>
-          <div class="bigbtns">
+        + `<div class="dpad">
+          <button class="btn up" data-gmove="dir2048" data-v="U">⬆️</button>
           <button class="btn" data-gmove="dir2048" data-v="L">⬅️</button>
           <button class="btn" data-gmove="dir2048" data-v="D">⬇️</button>
           <button class="btn" data-gmove="dir2048" data-v="R">➡️</button></div>`
@@ -7300,11 +7333,11 @@ function newGameHtml(game) {
     }
     case 'dominoes': {
       const hand = game.myHand || [];
-      return `<p class="center">السلسلة: ${st.chain.join(' | ') || '—'}
+      return `<p class="chainbox">السلسلة: ${st.chain.join(' | ') || '—'}
         ${st.ends ? `• الطرفان ${st.ends[0]} و${st.ends[1]}` : ''}
         • البنك ${st.boneyardCount}</p>`
-        + game.players.map(p => `<p class="center muted">
-          ${esc(gameName(game, p.code))}: ${st.counts[p.code]} قطعة</p>`).join('')
+        + '<div class="countsrow">' + game.players.map(p =>
+          `<p class="center muted">${esc(gameName(game, p.code))}: ${st.counts[p.code]} قطعة</p>`).join('') + '</div>'
         + turnNote
         + (game.pendingDomino
           ? `<p class="center">العب ${game.pendingDomino} على أي طرف؟</p>
@@ -7330,18 +7363,19 @@ function newGameHtml(game) {
             class="${i === game.selCell ? 'win' : ''}"
             style="${(Math.floor(i / 27) + Math.floor(i % 9 / 3)) % 2
               ? 'background:var(--border)' : ''}">
-            ${v !== '0' ? v : mine[i] || ''}</button>`).join(''))
-        + `<div class="bigbtns">${[1,2,3,4,5,6,7,8,9].map(d =>
+            ${v !== '0' ? v : mine[i] || ''}</button>`).join(''), 'board9')
+        + `<div class="sudpad">${[1,2,3,4,5,6,7,8,9].map(d =>
             `<button class="btn alt" data-gmove="suddigit"
               data-v="${d}">${d}</button>`).join('')}</div>`;
     }
     case 'crossword':
-      return `<p class="center">${st.clues.map(esc).join('<br>')}</p>`
+      return `<div class="clues">${st.clues.map(c =>
+          `<span>${esc(c)}</span>`).join('')}</div>`
         + gridHtml(5, [...st.grid].map((v, i) =>
           `<button data-gmove="crosscell" data-v="${i}"
             class="${i === game.selCell ? 'win' : ''}"
             ${v === '#' ? 'disabled style="background:var(--border)"' : ''}>
-            ${v === '.' || v === '#' ? '' : v}</button>`).join(''))
+            ${v === '.' || v === '#' ? '' : v}</button>`).join(''), 'board5')
         + `<div class="lettergrid">${[...'ابتثجحخدذرزسشصضطظعغفقكلمنهوية']
             .map(ch => `<button data-gmove="crossletter"
               data-v="${ch}">${ch}</button>`).join('')}</div>`;
@@ -7353,7 +7387,7 @@ function newGameHtml(game) {
       const draft = game.battleDraft || '.'.repeat(64);
       let html = '';
       if (st.phase === 'place') {
-        html += `<p class="center">موضّع سفنك (3 ثم 3 ثم 2، لا تتلامس
+        html += `<div class="battleplace"><p class="center">موضّع سفنك (3 ثم 3 ثم 2، لا تتلامس
           أفقيًا/عموديًا). اضغط خلية لبدء السفينة ${game.battleShipIdx || 0}
           ${st.commits[me] ? '— تم الالتزام ✅ بانتظار الخصم' : ''}</p>
           <div class="bigbtns"><button class="btn alt"
@@ -7366,20 +7400,23 @@ function newGameHtml(game) {
           + gridHtml(8, [...draft].map((v, i) =>
             `<button data-gmove="battleplace" data-v="${i}"
               ${st.commits[me] ? 'disabled' : ''}>${v === 'S'
-                ? '🚢' : ''}</button>`).join(''));
+                ? '🚢' : ''}</button>`).join(''), 'battlegrid') + '</div>';
       } else {
         html += turnNote
+          + '<div class="battleboards"><div class="battlecol">'
           + `<p class="center">لوحة الخصم (إصاباتك ${myHits.length}/8):</p>`
           + gridHtml(8, Array.from({ length:64 }, (_, i) =>
             `<button data-gmove="battleshot" data-v="${i}"
               ${myTurn && !st.pendingShot && !myShots.includes(i)
                 ? '' : 'disabled'}>${myHits.includes(i) ? '💥'
-                : myShots.includes(i) ? '•' : ''}</button>`).join(''))
+                : myShots.includes(i) ? '•' : ''}</button>`).join(''), 'battlegrid')
+          + '</div><div class="battlecol">'
           + `<p class="center">لوحتك (إصابات الخصم ${foeHits.length}/8):</p>`
           + gridHtml(8, [...draft].map((v, i) =>
             `<button disabled>${foeHits.includes(i) ? '💥'
               : foeShots.includes(i) ? '•'
-              : v === 'S' ? '🚢' : ''}</button>`).join(''));
+              : v === 'S' ? '🚢' : ''}</button>`).join(''), 'battlegrid')
+          + '</div></div>';
         if (st.phase === 'reveal')
           html += '<p class="center">⏳ كشف التموضع للتحقق…</p>';
       }
@@ -7387,8 +7424,7 @@ function newGameHtml(game) {
     }
     case 'drawguess': {
       const isDrawer = st.drawerCode === me;
-      const svg = `<svg viewBox="0 0 1000 1000" class="drawsvg"
-        style="width:100%;max-width:420px;aspect-ratio:1;background:var(--card);border:2px solid var(--border);border-radius:14px">
+      const svg = `<svg viewBox="0 0 1000 1000" class="drawsvg">
         ${st.strokes.map(s => `<polyline fill="none"
           stroke="${esc(s.color)}" stroke-width="${s.width * 4}"
           stroke-linecap="round" points="${s.points.reduce(
@@ -7398,17 +7434,18 @@ function newGameHtml(game) {
           ? '🎨 ارسم: <b>' + esc(game.private?.word || '') + '</b>'
           : 'خمّن ما يرسمه المضيف (' + st.wordLength + ' حروف)'}
         • ${countdownHtml(st.deadline)}</p>`
-        + `<div class="center">${svg}</div>`
+        + `<div class="drawstage">${svg}${isDrawer
+            && st.status === 'playing'
+            ? '<canvas id="drawCanvas" width="420" height="420"></canvas>'
+            : ''}</div>`
         + (isDrawer && st.status === 'playing'
-          ? `<canvas id="drawCanvas" width="420" height="420"
-               style="width:100%;max-width:420px;aspect-ratio:1;touch-action:none;border:2px dashed var(--accent);border-radius:14px"></canvas>
-             <div class="bigbtns"><button class="btn alt"
+          ? `<div class="bigbtns"><button class="btn alt"
                data-gmove="drawclear">مسح الرسم</button></div>`
           : st.status === 'playing'
           ? `<div class="row"><input type="text" id="guessInput"
-               placeholder="تخمينك…" maxlength="20">
+               class="gameinput" placeholder="تخمينك…" maxlength="20">
              <button class="btn" data-gmove="guess">تخمين</button></div>` : '')
-        + st.guesses.map(g => `<p class="center muted">
+        + st.guesses.slice(-4).map(g => `<p class="center muted guessline">
             ${esc(gameName(game, g.code))}: ${esc(g.text)}
             ${g.correct ? '✅' : ''}</p>`).join('')
         + (st.revealedWord
@@ -7420,14 +7457,15 @@ function newGameHtml(game) {
         ${hand.outsider ? '🕵️ أنت <b>برا السالفة</b>! تظاهر أنك تعرف الكلمة.'
           : hand.word ? 'الكلمة السرية: <b>' + esc(hand.word) + '</b>'
           : '⏳ بانتظار كلمتك السرية…'}</p>`;
-      html += st.questions.map(q => `<p class="center muted">
+      html += st.questions.slice(-3).map(q =>
+        `<p class="center muted questionline">
         ${esc(gameName(game, q.from))} ← ${esc(gameName(game, q.to))}
         ${q.text ? ': ' + esc(q.text) : ''}</p>`).join('');
       if (st.phase === 'question') {
         html += myTurn
           ? `<p class="center">🎯 دورك: اسأل لاعبًا (صوتًا/دردشة أيضًا):</p>
-             <input type="text" id="askInput" maxlength="120"
-               placeholder="سؤالك (اختياري)">
+             <input type="text" id="askInput" class="gameinput"
+               maxlength="120" placeholder="سؤالك (اختياري)">
              <div class="bigbtns">${game.players
                .filter(p => p.code !== me).map(p =>
                  `<button class="btn alt" data-gmove="ask"
@@ -7536,9 +7574,13 @@ maybeShowInviteLanding(); // دعوة على أندرويد: بطاقة التو
 processPendingAdd();
 processPendingFamily();
 // ارتفاع المنطقة المرئية فعليًا (سفاري/PWA + لوحة المفاتيح) حتى لا يُقصّ شريط الكتابة أسفل الشاشة
+let lastVvh = 0;
 const setVvh = () => { const vv = window.visualViewport, st = document.documentElement.style;
-  st.setProperty('--vvh', (vv?.height || window.innerHeight) + 'px');
-  st.setProperty('--vvtop', (vv?.offsetTop || 0) + 'px'); };
+  const h = vv?.height || window.innerHeight;
+  st.setProperty('--vvh', h + 'px');
+  st.setProperty('--vvtop', (vv?.offsetTop || 0) + 'px');
+  // تدوير/تغيير حجم/لوحة مفاتيح: أعد ملاءمة اللعبة للشاشة
+  if (h !== lastVvh) { lastVvh = h; fitGameToScreen(); } };
 setVvh();
 window.visualViewport?.addEventListener('resize', setVvh);
 window.visualViewport?.addEventListener('scroll', setVvh);
