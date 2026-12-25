@@ -3713,7 +3713,7 @@ function refreshContactsSettings() {
   if (ui.tab === 'settings') renderSettings();
 }
 // صفحة الإعدادات ⚙️: كل ما ليس جهاتٍ بذاتها، بتحذيراته كما هي.
-const WEB_VERSION = 'v43'; // يوافق كاش sw.js ittisalna-v43
+const WEB_VERSION = 'v44'; // يوافق كاش sw.js ittisalna-v44 — يوافق أندرويد v1.55
 // ===== تحديثات الويب (v36): شريط «يوجد تحديث جديد» =====
 // Service Worker الجديد يبقى waiting (لا skipWaiting تلقائي في sw.js)
 // فنعرض شريطًا عربيًا؛ «تحديث الآن» يرسل skip-waiting ثم controllerchange
@@ -5435,12 +5435,22 @@ function rpsMaybeReveal(game) {
 // ---------- أصوات الألعاب التعبيرية (WebAudio، بلا ملفات) ----------
 // تُفتح بلمسة المستخدم (unlockAudio على pointerdown) كما يطلب سفاري؛
 // مفتاح 🔊/🔇 محفوظ في S.gameSound. نغمات قصيرة مولّدة محليًا.
+// v44 (يوافق أندرويد v1.55): أصوات تشجيعية معبّرة أثناء اللعب —
+// حركة/اختيار/دورك/صح/تشجيع/فوز/خسارة/تكة. كلها WebAudio محلية
+// قصيرة وتحترم مفتاح الكتم S.gameSound (playGameSound يفحصه أولًا).
 const GAME_TONES = {
-  move:    [[520, 0, .07, 'sine']],
-  correct: [[660, 0, .12, 'sine'], [880, .1, .16, 'sine']],
+  move:    [[520, 0, .07, 'sine'], [780, .05, .08, 'sine']],
+  select:  [[740, 0, .06, 'triangle'], [990, .05, .09, 'triangle']],
+  pop:     [[420, 0, .05, 'square'], [840, .04, .09, 'sine']],
+  turn:    [[880, 0, .1, 'triangle'], [1175, .09, .16, 'triangle']],
+  correct: [[660, 0, .12, 'sine'], [880, .1, .16, 'sine'],
+            [1320, .22, .18, 'triangle']],
+  cheer:   [[659, 0, .12, 'triangle'], [784, .1, .12, 'triangle'],
+            [1047, .2, .16, 'triangle'], [1319, .34, .24, 'sine']],
   wrong:   [[220, 0, .16, 'sawtooth'], [165, .12, .2, 'sawtooth']],
   win:     [[523, 0, .14, 'triangle'], [659, .13, .14, 'triangle'],
-            [784, .26, .14, 'triangle'], [1047, .39, .3, 'triangle']],
+            [784, .26, .14, 'triangle'], [1047, .39, .3, 'triangle'],
+            [1319, .55, .38, 'sine']],
   lose:    [[392, 0, .18, 'triangle'], [330, .16, .18, 'triangle'],
             [262, .32, .32, 'triangle']],
   tick:    [[1047, 0, .05, 'square']],
@@ -5479,6 +5489,7 @@ function syncGameSoundBtn() {
 // صوت عند تغيّر حالة اللعبة المفتوحة (محلي أو وارد): توقيع يمنع التكرار
 // عند إعادة الرسم، فلا يرنّ الصوت إلا مرة لكل حدث.
 const gameSoundSeen = {};
+const gameTurnSeen = {}; // آخر دور وصلني (لصوت «دورك»)
 function maybeGameOutcomeSound(game) {
   const st = game && game.state; if (!st) return;
   const me = myCode(); let sig = null, sound = null;
@@ -5486,18 +5497,27 @@ function maybeGameOutcomeSound(game) {
     const iWon = game.kind === 'huroof' && st.winnerTeam
       ? (st.teams || {})[me] === st.winnerTeam : st.winner === me;
     sig = 'fin:' + (st.winnerTeam || st.winner || '');
-    sound = st.winner === 'draw' ? 'correct' : iWon ? 'win' : 'lose';
+    sound = st.winner === 'draw' ? 'cheer' : iWon ? 'win' : 'lose';
   } else if (game.kind === 'quiz' && st.phase === 'reveal' && st.reveal) {
     sig = 'quiz:' + st.qIndex;
-    sound = (st.reveal.gained[me] || 0) > 0 ? 'correct' : 'wrong';
+    sound = (st.reveal.gained[me] || 0) > 0 ? 'cheer' : 'wrong';
   } else if (game.kind === 'huroof' && st.lastResult
       && st.phase === 'pick') {
     const lr = st.lastResult;
     sig = 'huroof:' + lr.letter + ':' + (st.owner || []).join('');
     const myTeam = (st.teams || {})[me];
-    sound = lr.correct && lr.team === myTeam ? 'correct'
+    sound = lr.correct && lr.team === myTeam ? 'cheer'
       : lr.correct ? 'wrong' : lr.team === myTeam ? 'wrong' : 'correct';
   }
+  // تنبيه تشجيعي عند وصول الدور إليّ (مرة لكل انتقال دور)
+  const turnSig = st.status === 'playing' && isMyGameTurn(game)
+    ? 'turn:' + (st.turn || st.turnTeam || '') + ':' + (st.seq || '')
+      + ':' + (st.phase || '') : null;
+  if (turnSig && gameTurnSeen[game.id] !== turnSig) {
+    const firstTurn = !(game.id in gameTurnSeen);
+    gameTurnSeen[game.id] = turnSig;
+    if (!firstTurn && !sig) playGameSound('turn');
+  } else if (!turnSig) gameTurnSeen[game.id] = '';
   if (!sig || gameSoundSeen[game.id] === sig) return;
   const first = !(game.id in gameSoundSeen);
   gameSoundSeen[game.id] = sig;
@@ -7029,6 +7049,7 @@ document.addEventListener('click', e => {
   if (d.gameStart) { hostStartGame(game, true); return; }
   if (d.gameRematch) { rematchGame(game); return; }
   if (!d.gmove) return;
+  playGameSound('select'); // نقرة اختيار معبّرة (تحترم الكتم)
   const v = d.v;
   switch (d.gmove) {
     case 'cell': doGameMove(game, { cell: Number(v) }); break;

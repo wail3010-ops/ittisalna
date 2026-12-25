@@ -811,6 +811,122 @@ input.gameinput{display:block;margin:6px 0}
   .battlecol{flex:1}
   .battlegrid{width:min(100%,calc(var(--vvh)*.62))}
 }
+
+/* ===== v44 (يوافق أندرويد v1.55): استعادة التخطيطات الجميلة السابقة
+   على شاشة طولية واحدة بلا تمرير أثناء اللعب =====
+   - الطولي هو الأساس لكل الألعاب: لا قفل عرضي ولا ملء شاشة إلا
+     أوكي وحدها (requestOkeyLandscape في app.js). إن دوّر المستخدم
+     جواله بنفسه تبقى اللوحة مكدّسة طوليًا ومصغّرة لتناسب، بلا
+     تخطيطات عرضية مفروضة جنبًا إلى جنب.
+   - ألوان متوهجة أثناء اللعب: دوري/القابل للعب/الفوز يتوهج،
+     مع أصوات تشجيعية في app.js تحترم الكتم.
+   - حروف كالصورة المرجعية: خلايا سداسية كريمية، أخضر أعلى/أسفل،
+     أحمر يمين/يسار، وإطار داكن حول اللوحة.
+   يبقى: رف أوكي بالخانات، حجرة-ورقة-مقص خصم أعلى/أنا أسفل،
+   تبويبا الألعاب، وfitGameToScreen شبكة أمان بلا تمرير. */
+#gameView:not(.okey-mode){background:
+  radial-gradient(120% 70% at 50% -10%,rgba(0,191,165,.28),transparent 60%),
+  radial-gradient(100% 60% at 50% 115%,rgba(124,77,255,.22),transparent 60%),
+  var(--bg)}
+#gameView:not(.okey-mode) .chathead{background:linear-gradient(160deg,var(--card),var(--bg));
+  border-bottom:2px solid var(--border);box-shadow:0 4px 16px rgba(0,0,0,.14)}
+#gameView:not(.okey-mode) .chathead .btn{min-height:44px;padding:9px 13px;
+  font-size:15px;border-radius:13px;box-shadow:0 3px 10px rgba(0,0,0,.16)}
+#gameView:not(.okey-mode) .chathead b{font-size:18px}
+#gameView:not(.okey-mode) #gameSub{font-size:13px}
+#gameView:not(.okey-mode) #gameBody{overflow:hidden;overscroll-behavior:none}
+.gamefit-inner .card{border-radius:20px;border:2px solid var(--border);
+  background:linear-gradient(160deg,var(--card),var(--bg));
+  box-shadow:0 8px 22px rgba(0,0,0,.16);padding:14px 16px}
+.scoreboard .chip{padding:8px 14px;font-size:15px;border-radius:999px;
+  box-shadow:0 4px 12px rgba(0,0,0,.14)}
+.scoreboard .chip.turn{border-color:#ffb300;font-weight:900;
+  box-shadow:0 0 0 2px #ffd54f,0 0 18px rgba(255,193,7,.75);
+  animation:gameglow 1.2s ease-in-out infinite}
+@keyframes gameglow{0%,100%{filter:brightness(1)}50%{filter:brightness(1.18)}}
+.gamegrid button{background:linear-gradient(160deg,#fffde7,var(--card) 55%,var(--bg));
+  border:2px solid var(--border);border-radius:18px;
+  box-shadow:0 6px 14px rgba(0,0,0,.16),inset 0 1px 0 rgba(255,255,255,.7)}
+html[data-theme=dark] .gamegrid button{background:linear-gradient(160deg,#263238,var(--card) 60%,var(--bg))}
+.gamegrid button:not(:disabled){cursor:pointer}
+.gamegrid button:not(:disabled):hover,.gamegrid button:not(:disabled):active{
+  border-color:#ffb300;box-shadow:0 0 0 2px #ffd54f,0 0 18px rgba(255,193,7,.7)}
+.gamegrid button.win{border-color:#ffb300;background:linear-gradient(160deg,#fff8e1,#ffe082);
+  box-shadow:0 0 20px rgba(255,193,7,.85)}
+html[data-theme=dark] .gamegrid button.win{background:linear-gradient(160deg,#5d4037,#8d6e00)}
+.bigbtns .btn{padding:14px 10px;font-size:18px;border-radius:16px;
+  box-shadow:0 6px 16px rgba(0,0,0,.2)}
+.bigbtns .btn:not(:disabled):active{transform:scale(.97);
+  box-shadow:0 0 18px rgba(0,191,165,.75)}
+.quizopt{padding:14px 16px;font-size:18px;border-radius:18px;
+  border-inline-start:8px solid var(--teal2);
+  background:linear-gradient(160deg,var(--card),var(--bg));
+  box-shadow:0 6px 16px rgba(0,0,0,.16)}
+.quizopt:not(:disabled):hover,.quizopt:not(:disabled):active{
+  border-color:#ffb300;box-shadow:0 0 18px rgba(255,193,7,.7)}
+.quizopt.correct{background:linear-gradient(135deg,#00c853,#1b5e20);color:#fff;
+  box-shadow:0 0 20px rgba(0,200,83,.8)}
+.quizopt.wrong{background:linear-gradient(135deg,#ff5252,#b71c1c);color:#fff;
+  box-shadow:0 0 18px rgba(255,82,82,.75)}
+.lettergrid button{background:linear-gradient(160deg,#fffde7,var(--card));
+  border-radius:14px;box-shadow:0 4px 10px rgba(0,0,0,.14)}
+html[data-theme=dark] .lettergrid button{background:linear-gradient(160deg,#37474f,var(--card))}
+.lettergrid button:not(:disabled){border-color:var(--teal2);
+  box-shadow:0 0 12px rgba(0,191,165,.55)}
+.playcard{border-radius:16px;box-shadow:0 7px 16px rgba(0,0,0,.3),
+  inset 0 1px 0 rgba(255,255,255,.55)}
+.hand .playcard:not(:disabled){transform:translateY(-6px);
+  box-shadow:0 0 0 3px #ffd54f,0 0 20px rgba(255,193,7,.85);
+  animation:gameglow 1.2s ease-in-out infinite}
+.rpsside{border-radius:22px;box-shadow:0 8px 20px rgba(0,0,0,.18)}
+.rpsside.mine{background:linear-gradient(160deg,#e8f5e9,#a5d6a7);
+  outline:3px solid #00c853;box-shadow:0 0 18px rgba(0,200,83,.55)}
+.rpsside.opp{background:linear-gradient(160deg,#ffebee,#ef9a9a);
+  outline:3px solid #ff1744;box-shadow:0 0 18px rgba(255,23,68,.45)}
+html[data-theme=dark] .rpsside.mine{background:linear-gradient(160deg,#1b5e20,#2e7d32);color:#e8f5e9}
+html[data-theme=dark] .rpsside.opp{background:linear-gradient(160deg,#7f0000,#b71c1c);color:#ffebee}
+.rpschoice{border-radius:18px;background:linear-gradient(160deg,var(--card),var(--bg));
+  border:2px solid var(--border);box-shadow:0 6px 14px rgba(0,0,0,.16)}
+.rpschoice:not(:disabled):active{border-color:#ffb300;
+  box-shadow:0 0 18px rgba(255,193,7,.8)}
+.gamefinish{border-color:#ffb300!important;
+  background:linear-gradient(160deg,#fff8e1,var(--card) 65%)!important;
+  box-shadow:0 0 24px rgba(255,193,7,.65)!important}
+html[data-theme=dark] .gamefinish{background:linear-gradient(160deg,#4e342e,var(--card) 65%)!important}
+/* حروف كالمرجع: إطار داكن، خلايا كريمية سداسية، أخضر أعلى/أسفل، أحمر جانبي */
+.huroofwrap{background:linear-gradient(160deg,#2b1d12,#17100a 60%,#241407);
+  border:5px solid #0d0906;border-radius:26px;
+  box-shadow:0 16px 36px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.22)}
+.huroofboard{border-top:14px solid #00a651;border-bottom:14px solid #00a651;
+  border-right:14px solid #e53935;border-left:14px solid #e53935;
+  border-radius:16px;background:
+  radial-gradient(circle at 50% 38%,rgba(255,248,225,.16),transparent 65%),
+  linear-gradient(160deg,#3a2c1e,#1c1410);
+  box-shadow:0 0 0 4px #0d0906,0 12px 26px rgba(0,0,0,.55),
+  inset 0 0 34px rgba(0,0,0,.55)}
+.hexcell{color:#3e2723;
+  background:linear-gradient(165deg,#fffef5 0%,#fff8dc 42%,#f5e6b8 78%,#e8d29a 100%);
+  text-shadow:0 1px 0 rgba(255,255,255,.9)}
+.hexcell.team1{color:#fff;background:linear-gradient(165deg,#69f0ae,#00c853 45%,#1b5e20);
+  filter:drop-shadow(0 0 6px rgba(0,200,83,.8))}
+.hexcell.team2{color:#fff;background:linear-gradient(165deg,#ff8a80,#ff1744 45%,#7f0000);
+  filter:drop-shadow(0 0 6px rgba(255,23,68,.8))}
+.hexcell.asking{background:linear-gradient(165deg,#ffff8d,#ffd600 50%,#ff8f00)}
+.hexcell.pickable{filter:drop-shadow(0 0 5px rgba(255,213,79,.75))}
+.hurooflegend{color:#ffe9c4}
+.huroofq{border-color:#ffb300;box-shadow:0 12px 28px rgba(0,0,0,.24),
+  0 0 20px rgba(255,193,7,.45)}
+/* لا تخطيط عرضي مفروض لغير أوكي: حتى لو دُوّر الجوال تبقى
+   اللوحات طولية مكدّسة وتُصغَّر لشاشة واحدة بلا تمرير */
+@media (orientation:landscape) and (max-height:520px){
+  .huroofmain{display:block;max-width:920px;margin:0 auto}
+  .huroofmain .huroofwrap{margin:6px auto}
+  .battleboards{flex-direction:column;align-items:center}
+  .quizopts,.huroofopts{grid-template-columns:1fr}
+  .lettergrid{grid-template-columns:repeat(9,1fr);max-width:520px}
+}
+@media (prefers-reduced-motion:reduce){
+  .scoreboard .chip.turn,.hand .playcard:not(:disabled){animation:none}}
 </style>
 </head>
 <body>
