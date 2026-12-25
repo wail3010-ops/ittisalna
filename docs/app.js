@@ -3713,7 +3713,7 @@ function refreshContactsSettings() {
   if (ui.tab === 'settings') renderSettings();
 }
 // صفحة الإعدادات ⚙️: كل ما ليس جهاتٍ بذاتها، بتحذيراته كما هي.
-const WEB_VERSION = 'v44'; // يوافق كاش sw.js ittisalna-v44 — يوافق أندرويد v1.55
+const WEB_VERSION = 'v45'; // يوافق كاش sw.js ittisalna-v45
 // ===== تحديثات الويب (v36): شريط «يوجد تحديث جديد» =====
 // Service Worker الجديد يبقى waiting (لا skipWaiting تلقائي في sw.js)
 // فنعرض شريطًا عربيًا؛ «تحديث الآن» يرسل skip-waiting ثم controllerchange
@@ -4993,7 +4993,7 @@ function rematchGame(game) {
     } else {
       sendGameTo(game.host, game, 'rematch',
         { move: { propose:true } });
-      gameBannerMsg = 'قبلت الجولة الجديدة، بانتظار المضيف 🎮';
+      gameBannerMsg = '🔁 ⏳';
       render();
     }
     return;
@@ -5002,7 +5002,7 @@ function rematchGame(game) {
   for (const p of game.players)
     if (p.code !== myCode())
       sendGameTo(p.code, game, 'rematch', { move: { propose:true } });
-  gameBannerMsg = 'طلبت جولة جديدة، بانتظار قبول الطرف الآخر 🎮';
+  gameBannerMsg = '🔁 ⏳';
   render();
 }
 /** حركة محلية موحدة: حتمية تُطبق وتُبث، ومضيف-حاكم تذهب
@@ -5613,29 +5613,25 @@ function gameStatusText(game) {
     return G.REMOVED_GAME_KINDS[game.kind].message;
   const meta = G.GAME_KINDS[game.kind];
   if (game.status === 'invited')
-    return 'دعوة من ' + gameName(game, game.host) + ' — تقبل؟';
+    return '🎮 ' + gameName(game, game.host);
   if (game.status === 'waiting')
-    return 'بانتظار القبول: ' + game.accepted.length + '/'
-      + game.players.length;
+    return '⏳ ' + game.accepted.length + '/' + game.players.length;
   const st = game.state;
-  if (!st) return meta.desc;
+  if (!st) return meta.label;
   if (st.status === 'finished') {
     if (game.kind === 'huroof' && st.winnerTeam)
-      return 'انتهت: فاز الفريق ' + G.HUROOF_TEAM_LABELS[st.winnerTeam]
-        + ((st.teams || {})[myCode()] === st.winnerTeam ? ' (فريقك 🎉)' : '');
-    return st.winner === 'draw' ? 'انتهت: تعادل 🤝'
-      : st.winner === myCode() ? 'انتهت: فزت 🎉'
-      : 'انتهت: فاز ' + gameName(game, st.winner);
+      return (st.winnerTeam === 1 ? '🟢' : '🔴') + ' ✓';
+    return st.winner === 'draw' ? '🤝'
+      : '✓ ' + gameName(game, st.winner);
   }
   if (game.kind === 'huroof')
-    return 'دور الفريق ' + G.HUROOF_TEAM_LABELS[st.turnTeam]
-      + (isMyGameTurn(game) ? ' — دور فريقك 🎯' : '')
-      + (st.phase === 'question' ? ' • سؤال جارٍ ⏱' : ' • اختر حرفًا');
+    return (st.turnTeam === 1 ? '🟢' : '🔴')
+      + (isMyGameTurn(game) ? ' 🎯 دورك' : '');
   if (game.kind === 'quiz')
-    return 'السؤال ' + (st.qIndex + 1) + '/' + st.questionIds.length;
-  if (game.kind === 'rps') return 'الجولة ' + st.rpsRound;
-  return isMyGameTurn(game) ? '🎯 دورك الآن'
-    : 'دور ' + gameName(game, st.turn);
+    return (st.qIndex + 1) + '/' + st.questionIds.length;
+  if (game.kind === 'rps') return '' + st.rpsRound;
+  return isMyGameTurn(game) ? '🎯 دورك'
+    : '⏳ ' + gameName(game, st.turn);
 }
 function renderGames() {
   const el = $('#gamesList'); if (!el) return;
@@ -5817,9 +5813,14 @@ function huroofTeamsHtml(game) {
       .map(p => esc(gameName(game, p.code))
         + (game.accepted.includes(p.code) ? '' : ' ⏳')).join('، ');
     const turn = st.status === 'playing' && st.turnTeam === team;
-    return `<span class="chip huroofteam${team}${turn ? ' turn' : ''}">
-      ${team === 1 ? '🟢' : '🔴'} الفريق ${G.HUROOF_TEAM_LABELS[team]}
-      <span class="cellcount">${counts[team] || 0}</span> خلية${turn ? ' • 🎯 دوره الآن' : ''}<br>
+    const won = st.status === 'finished' && st.winnerTeam === team;
+    const lost = st.status === 'finished' && st.winnerTeam
+      && st.winnerTeam !== team;
+    return `<span class="chip huroofteam${team}${turn ? ' turn' : ''}${
+      won ? ' won' : lost ? ' lost' : ''}">
+      ${team === 1 ? '🟢' : '🔴'}
+      <span class="cellcount">${counts[team] || 0}</span>${won
+        ? '<span class="winbadge">✓</span>' : ''}<br>
       <small>${names}</small></span>`;
   }).join('') + '</div>';
 }
@@ -5828,11 +5829,15 @@ function scoreboardHtml(game) {
   if (game.kind === 'huroof') return huroofTeamsHtml(game);
   return '<div class="scoreboard">' + game.players.map(p => {
     const pts = st.scores ? (st.scores[p.code] || 0) : 0;
-    const wins = game.matchWins?.[p.code] || 0;
+    const won = st.status === 'finished' && st.winner === p.code;
+    const lost = st.status === 'finished' && st.winner
+      && st.winner !== 'draw' && st.winner !== p.code;
     return `<span class="chip${st.turn === p.code
-      && st.status === 'playing' ? ' turn' : ''}">
-      ${esc(gameName(game, p.code))}: ${pts} نقطة${wins ? ' • فوز ' + wins : ''}
-      ${game.accepted.includes(p.code) ? '' : ' • بانتظار القبول'}</span>`;
+      && st.status === 'playing' ? ' turn' : ''}${
+      won ? ' won' : lost ? ' lost' : ''}">
+      ${esc(gameName(game, p.code))} ${pts}${won
+        ? '<span class="winbadge">✓</span>' : ''}${game.accepted
+        .includes(p.code) ? '' : ' ⏳'}</span>`;
   }).join('') + '</div>';
 }
 // v1.37: شرح «؟ طريقة اللعب» لكل لعبة (النصوص في games.js
@@ -5881,7 +5886,7 @@ function renderGameViewInner() {
   const m = G.GAME_KINDS[game.kind];
   $('#gameTitle').textContent = m.icon + ' ' + m.label;
   $('#gameSub').textContent = (game.solo
-    ? '🤖 وحدك ضد الروبوت (' + (G.SOLO_DIFFICULTIES[game.difficulty]?.label || '') + ') • '
+    ? '🤖 ' + (G.SOLO_DIFFICULTIES[game.difficulty]?.label || '') + ' • '
     : '') + gameStatusText(game);
   if (game.kind === 'okey') { // الترويسة مخفية بصريًا في وضع الطاولة
     $('#gameTitle').textContent = '🀄';
@@ -5894,41 +5899,41 @@ function renderGameViewInner() {
       || game.state.status === 'finished')
     ? '' : scoreboardHtml(game);
   if (game.status === 'invited') {
-    html += `<div class="card center"><p>${esc(gameName(game, game.host))}
-      يدعوك إلى «${m.label}» مع ${game.players.map(p =>
+    html += `<div class="card center"><p>${m.icon} ${game.players.map(p =>
         esc(gameName(game, p.code))).join('، ')}</p>
-      <button class="btn green" data-game-accept="${game.id}">قبول واللعب</button>
-      <button class="btn danger" data-game-decline="${game.id}">رفض</button></div>`;
+      <button class="btn green" data-game-accept="${game.id}">✓ قبول</button>
+      <button class="btn danger" data-game-decline="${game.id}">✗ رفض</button></div>`;
   } else if (game.status === 'waiting') {
-    html += `<div class="card center"><p>⏳ بانتظار قبول اللاعبين
-      (${game.accepted.length}/${game.players.length})…</p>
+    html += `<div class="card center"><p>⏳
+      ${game.accepted.length}/${game.players.length}</p>
       ${game.host === myCode() && game.accepted.length >= m.min
         && game.accepted.length < game.players.length
         ? `<button class="btn" data-game-start="${game.id}">
-           بدء بمن قبل الآن</button>` : ''}</div>`;
+           ▶️ بدء</button>` : ''}</div>`;
   } else {
     html += gameBoardHtml(game);
     const st = game.state;
     if (st && st.status === 'finished' && game.kind !== 'okey') {
-      const title = game.kind === 'huroof' && st.winnerTeam
-        ? ((st.teams || {})[myCode()] === st.winnerTeam
-            ? '🎉 فاز فريقك ' : 'فاز الفريق ')
-          + G.HUROOF_TEAM_LABELS[st.winnerTeam]
-          + (st.winnerTeam === 1 ? ' 🟢' : ' 🔴')
-        : st.winner === 'draw' ? 'تعادل 🤝'
-        : st.winner === myCode() ? '🎉 فزت!'
-        : 'فاز ' + esc(gameName(game, st.winner));
-      html += `<div class="card center gamefinish"><h3>${title}</h3>
-        ${st.message ? '<p>' + esc(st.message) + '</p>' : ''}
+      const draw = st.winner === 'draw' && !st.winnerTeam;
+      const iWon = game.kind === 'huroof' && st.winnerTeam
+        ? (st.teams || {})[myCode()] === st.winnerTeam
+        : st.winner === myCode();
+      const icon = draw ? '🤝'
+        : game.kind === 'huroof' && st.winnerTeam
+          ? (st.winnerTeam === 1 ? '🟢' : '🔴')
+            + '<span class="winbadge">✓</span>'
+          : '<span class="winbadge">✓</span> <span class="winname">'
+            + esc(gameName(game, st.winner)) + '</span>';
+      html += `<div class="card center gamefinish${
+        draw ? '' : iWon ? ' won' : ' lost'}">
+        <div class="finishicon">${icon}</div>
         ${!game.solo && game.pendingRematchBy && game.pendingRematchBy !== myCode()
-          ? '<p>طلب الطرف الآخر جولة جديدة — تقبل؟</p>' : ''}
-        <button class="btn green" data-game-rematch="${game.id}">
-          🔁 ${game.solo ? 'العب مرة أخرى ضد الروبوت 🤖'
-            : game.pendingRematchBy && game.pendingRematchBy !== myCode()
-            ? 'قبول الجولة الجديدة' : 'جولة جديدة'}</button>
+          ? '<p>🔁؟</p>' : ''}
+        <button class="btn green" data-game-rematch="${game.id}"
+          aria-label="جولة جديدة" title="جولة جديدة">🔁</button>
         ${game.pendingRematchBy && game.pendingRematchBy !== myCode()
-          ? `<button class="btn danger" data-game-decline="${game.id}">
-             رفض الجولة</button>` : ''}</div>`;
+          ? `<button class="btn danger" data-game-decline="${game.id}"
+             aria-label="رفض" title="رفض">✗</button>` : ''}</div>`;
     }
   }
   // v43: كل لعبة على شاشة واحدة — المحتوى داخل gamefit ويُصغَّر
@@ -5954,10 +5959,8 @@ function gameBoardHtml(game) {
       const myMark = st.marks[myCode()];
       const markCls = m => m === 'X' ? 'mark-x' : m === 'O' ? 'mark-o' : '';
       const turnMark = st.status === 'playing' ? st.marks[st.turn] : '';
-      const turnHtml = turnMark
-        ? ` <span class="ttt-turn ${markCls(turnMark)}">دور ${turnMark}</span>` : '';
-      return `<p class="center">أنت <b class="ttt-mark ${markCls(myMark)}">${myMark}</b>
-        — ${esc(gameStatusText(game))}${turnHtml}</p>
+      return `<p class="center"><b class="ttt-mark ${markCls(myMark)}">${myMark}</b>${turnMark
+        ? ` <span class="ttt-turn ${markCls(turnMark)}">دور ${turnMark}</span>` : ''}</p>
         <div class="gamegrid tttgrid" style="grid-template-columns:repeat(3,1fr)">
         ${st.board.map((v, i) => `<button data-gmove="cell" data-v="${i}"
           class="${markCls(v)}${st.line?.includes(i) ? ' win' : ''}"
@@ -5966,8 +5969,7 @@ function gameBoardHtml(game) {
         </div>`;
     }
     case 'connect4': {
-      return `<p class="center">أنت ${st.marks[myCode()] === 'R' ? '🔴' : '🟡'}
-        — اضغط أي عمود لإسقاط قرصك</p>
+      return `<p class="center">${st.marks[myCode()] === 'R' ? '🔴' : '🟡'}</p>
         <div class="gamegrid c4grid">
         ${st.board.map((v, i) => `<button data-gmove="col"
           data-v="${i % G.C4_COLS}" class="${st.line?.includes(i) ? 'win' : ''}"
@@ -5976,8 +5978,7 @@ function gameBoardHtml(game) {
     }
     case 'memory': {
       const board = G.memoryBoard(st.seed);
-      return `<p class="center">${esc(gameStatusText(game))}
-        — المطابقة تمنح دورًا إضافيًا</p>
+      return `<p class="center">🧩 ${st.matched.length / 2}</p>
         <div class="gamegrid memgrid">
         ${board.map((sym, i) => {
           const open = st.matched.includes(i) || st.flipped.includes(i);
@@ -5992,29 +5993,33 @@ function gameBoardHtml(game) {
       const opp = game.players.find(p => p.code !== me);
       const handOf = c => ({ rock:'✊', paper:'✋', scissors:'✌️' }[c] || '❔');
       const nameOf = c => ({ rock:'حجرة', paper:'ورقة', scissors:'مقص' }[c] || '');
+      const badge = code => st.lastRound && st.lastRound.winner === code
+        ? '<span class="winbadge">✓</span>' : '';
+      const sideCls = code => !st.lastRound
+        || st.lastRound.winner === 'draw' ? ''
+        : st.lastRound.winner === code ? ' win' : ' lose';
       const last = st.lastRound ? `<div class="rpsversus">
-        <div class="rpsside opp"><b>🔴 اختيار الخصم — ${esc(opp ? gameName(game, opp.code) : '')}</b>
-          <span class="rpshand">${handOf(opp && st.lastRound.choices[opp.code])}</span>
-          <b>${nameOf(opp && st.lastRound.choices[opp.code])}</b></div>
-        <span class="rpsvs">⬇ ضد ⬆</span>
-        <div class="rpsside mine"><b>🟢 اختيارك</b>
+        <div class="rpsside opp${sideCls(opp && opp.code)}">${badge(opp && opp.code)}
+          <b>${esc(opp ? gameName(game, opp.code) : '')}</b>
+          <span class="rpshand">${handOf(opp && st.lastRound.choices[opp.code])}</span></div>
+        ${st.lastRound.winner === 'draw'
+          ? '<span class="rpsvs">🤝</span>' : ''}
+        <div class="rpsside mine${sideCls(me)}">${badge(me)}
           <span class="rpshand">${handOf(st.lastRound.choices[me])}</span>
-          <b>${nameOf(st.lastRound.choices[me])}</b></div></div>
-        <p class="center rpsresult">${st.lastRound.winner === 'draw' ? '🤝 تعادل'
-          : st.lastRound.winner === me ? '🎉 فزت بالجولة!' : 'فاز الخصم بالجولة'}</p>` : '';
+          <b>${esc(gameName(game, me))}</b></div></div>` : '';
       const waiting = r && r.myChoice
         ? `<div class="rpsversus">
-           <div class="rpsside opp"><b>🔴 اختيار الخصم</b>
-           <span class="rpshand">⏳</span><b>بانتظار اختياره…</b></div>
-           <span class="rpsvs">⬇ ضد ⬆</span>
-           <div class="rpsside mine"><b>🟢 اختيارك</b>
+           <div class="rpsside opp">
+           <b>${esc(opp ? gameName(game, opp.code) : '')}</b>
+           <span class="rpshand">⏳</span></div>
+           <div class="rpsside mine">
            <span class="rpshand">${handOf(r.myChoice)}</span>
-           <b>${nameOf(r.myChoice)}</b></div></div>` : '';
+           <b>${esc(gameName(game, me))}</b></div></div>` : '';
       return last + waiting + (st.status === 'playing' && !(r && r.myChoice)
-        ? `<p class="center"><b>اختر يدك:</b></p><div class="rpschoices">${G.RPS_CHOICES.map(c =>
-            `<button class="btn rpschoice" data-gmove="rps" data-v="${c}">
-             <span class="rpshand">${handOf(c)}</span>${nameOf(c)}</button>`).join('')}</div>
-           <p class="note center">الأفضل من خمس: أول من يفوز بثلاث جولات.</p>` : '');
+        ? `<div class="rpschoices">${G.RPS_CHOICES.map(c =>
+            `<button class="btn rpschoice" data-gmove="rps" data-v="${c}"
+             aria-label="${nameOf(c)}">
+             <span class="rpshand">${handOf(c)}</span>${nameOf(c)}</button>`).join('')}</div>` : '');
     }
     case 'dice': {
       return game.players.map(p => {
@@ -6024,11 +6029,10 @@ function gameBoardHtml(game) {
           <div class="bar"><div class="fill" style="width:${pos / G.DICE_TARGET * 100}%"></div></div>
           <span>${pos}/${G.DICE_TARGET}</span></div></div>`;
       }).join('')
-      + (st.lastRoll ? `<p class="center">🎲 رمى ${esc(gameName(game, st.lastRoll.code))}
-          فجاء ${st.lastRoll.value}${st.lastRoll.value === 6 ? ' — دور إضافي!' : ''}</p>` : '')
+      + (st.lastRoll ? `<p class="center">🎲 ${st.lastRoll.value}${st.lastRoll.value === 6 ? ' ⭐' : ''}</p>` : '')
       + (isMyGameTurn(game)
-        ? '<div class="bigbtns"><button class="btn" data-gmove="roll">🎲 ارمِ النرد</button></div>'
-        : `<p class="center">دور ${esc(gameName(game, st.turn))}…</p>`);
+        ? '<div class="bigbtns"><button class="btn" data-gmove="roll" aria-label="ارمِ النرد">🎲</button></div>'
+        : '');
     }
     case 'wordguess': return wordguessHtml(game);
     case 'quiz': return quizHtml(game);
@@ -6051,14 +6055,13 @@ function wordguessHtml(game) {
   const shown = st.pattern || pattern;
   const letters = 'ابتثجحخدذرزسشصضطظعغفقكلمنهويةؤئءآأإ';
   const gallows = ['😀','😐','😟','😧','😨','😱','💀'][st.wrong.length] || '💀';
-  return `<p class="center">${gallows} أخطاء: ${st.wrong.length}/${G.WORDGUESS_MAX_WRONG}
-    ${st.wrong.length ? '— حروف خاطئة: ' + st.wrong.join(' ') : ''}</p>
+  return `<p class="center">${gallows} ${st.wrong.length}/${G.WORDGUESS_MAX_WRONG}
+    ${st.wrong.length ? '✗ ' + st.wrong.join(' ') : ''}</p>
     <div class="wordpattern">${esc(shown)}</div>
-    ${isHost ? `<p class="center note">كلمتك السرية عندك فقط
-      (${esc(game.private?.word || '')}) ولا تُرسل للاعبين.</p>`
+    ${isHost ? `<p class="center">🔒 ${esc(game.private?.word || '')}</p>`
     : st.status === 'playing' ? (isMyGameTurn(game)
-      ? '<p class="center">🎯 دورك: اختر حرفًا</p>'
-      : `<p class="center">دور ${esc(gameName(game, st.turn))}…</p>`) : ''}
+      ? '<p class="center">🎯 دورك</p>'
+      : `<p class="center">⏳ ${esc(gameName(game, st.turn))}</p>`) : ''}
     ${!isHost && st.status === 'playing'
       ? `<div class="lettergrid">${[...letters].map(ch =>
           `<button data-gmove="letter" data-v="${ch}"
@@ -6068,22 +6071,21 @@ function wordguessHtml(game) {
 }
 function quizHtml(game) {
   const st = game.state;
-  if (!quizBank) return '<p class="center">⏳ جارٍ تحميل بنك الأسئلة…</p>';
+  if (!quizBank) return '<p class="center">⏳</p>';
   if (st.bankVersion !== quizBank.bankVersion)
-    return '<p class="center">⚠️ نسخة بنك الأسئلة مختلفة عند المضيف؛ '
-      + 'حدّث التطبيق للعب المسابقات.</p>';
+    return '<p class="center">⚠️ حدّث التطبيق</p>';
   const qid = st.questionIds[Math.min(st.qIndex, st.questionIds.length - 1)];
   const q = quizBank.questions.find(x => x.id === qid);
-  if (!q) return '<p class="center">⚠️ سؤال غير موجود في البنك</p>';
+  if (!q) return '<p class="center">⚠️</p>';
   const order = G.quizChoiceOrder(st.seed, q);
   const myAns = game.quizMyAnswer && game.quizMyAnswer.qIndex === st.qIndex
     ? game.quizMyAnswer.choice : null;
-  let head = `<div class="center">السؤال ${st.qIndex + 1}/${st.questionIds.length}
+  let head = `<div class="center">${st.qIndex + 1}/${st.questionIds.length}
     • ${esc(G.QUIZ_CATEGORIES[q.cat] || '')}
     ${st.phase === 'question' ? '• ' + countdownHtml(st.deadline, 'secs', 15) : ''}</div>
     <div class="card quizq"><b>${esc(q.q)}</b></div>
-    <p class="muted center answeredline">أجاب: ${st.answered.map(c =>
-      esc(gameName(game, c))).join('، ') || 'لا أحد بعد'}</p>`;
+    ${st.answered.length ? `<p class="muted center answeredline">✓ ${st.answered.map(c =>
+      esc(gameName(game, c))).join('، ')}</p>` : ''}`;
   const opts = order.map(origIdx => {
     let cls = 'btn alt quizopt';
     if (st.phase === 'reveal' || st.status === 'finished') {
@@ -6092,32 +6094,41 @@ function quizHtml(game) {
     } else if (origIdx === myAns) cls = 'btn quizopt';
     return `<button class="${cls}" data-gmove="quiz" data-v="${origIdx}"
       ${myAns != null || st.phase !== 'question' ? 'disabled' : ''}>
-      ${esc(q.choices[origIdx])}${origIdx === myAns ? ' ✓ إجابتك' : ''}</button>`;
+      ${esc(q.choices[origIdx])}${origIdx === myAns ? ' ✓' : ''}</button>`;
   }).join('');
   let tail = '';
   if (st.phase === 'reveal' && st.reveal)
     tail = `<p class="center">${game.players.map(p =>
-      esc(gameName(game, p.code)) + ': +' + (st.reveal.gained[p.code] || 0))
-      .join(' • ')}</p><p class="note center">السؤال التالي بعد لحظات…</p>`;
+      esc(gameName(game, p.code)) + ' +' + (st.reveal.gained[p.code] || 0))
+      .join(' • ')}</p>`;
   return head + `<div class="quizopts">${opts}</div>` + tail;
 }
 
 function huroofHtml(game) {
   const st = game.state, me = myCode();
-  const myTeam = (st.teams || {})[me];
   const myTurn = isMyGameTurn(game);
-  const teamName = t => (t === 1 ? '🟢 الأخضر' : '🔴 الأحمر');
   let html = '', side = '';
   if (st.status === 'playing')
-    html += `<div class="huroofturn team${st.turnTeam}"><b>دور الفريق
-      ${teamName(st.turnTeam)}${myTurn ? ' — دور فريقك 🎯' : ''}</b>
-      <div class="sub">${st.phase === 'question'
-        ? 'أجب عن السؤال قبل انتهاء الوقت ⏱'
-        : 'اختر حرفًا غير مملوك من اللوحة ⬢'}</div></div>`;
-  // اللوحة السداسية: dir=ltr حتى يطابق التخطيط إحداثيات (r,c)
-  // والجيران، وكل صف ينزاح نصف خلية يمينًا (x = c + r/2).
+    html += `<div class="huroofturn team${st.turnTeam}">${
+      st.turnTeam === 1 ? '🟢' : '🔴'}${myTurn ? ' 🎯 دورك' : ''}</div>`;
+  // خلية نحل حقيقية v45: dir=ltr لمطابقة إحداثيات (r,c) والجيران.
+  // pitch أفقي = hexw تمامًا وعمودي = ‎0.75*hexh (متلامسة، والخط
+  // الأسود من تصغير ‎97% في CSS). الحدود سداسيات كاملة في نفس
+  // الشبكة المائلة x=(c+r/2+1)*hexw، y=(r+1)*0.75*hexh:
+  // أخضر صف r=-1 (c=0..5) وr=5 (c=-1..4)، أحمر عمود c=-1 وc=5
+  // (r=0..4 لكلٍّ) — فيصل كل فريق جهتَيه بصريًا كما في القواعد.
   const qCell = st.question ? st.question.cell : -1;
+  const hexPos = (r, c) => `left:calc(${c + r * 0.5 + 1} * var(--hexw));`
+    + `top:calc(${r + 1} * var(--hexh) * 0.75)`;
+  const borders = [
+    ...[0, 1, 2, 3, 4, 5].map(c => [-1, c, 'green']),
+    ...[-1, 0, 1, 2, 3, 4].map(c => [5, c, 'green']),
+    ...[0, 1, 2, 3, 4].map(r => [r, -1, 'red']),
+    ...[0, 1, 2, 3, 4].map(r => [r, 5, 'red']),
+  ].map(([r, c, cls]) => `<div class="hexborder ${cls}" aria-hidden="true"
+      style="${hexPos(r, c)}"></div>`).join('');
   const boardHtml = '<div class="huroofwrap"><div class="huroofboard" dir="ltr">'
+    + borders
     + st.board.map((letter, i) => {
     const r = Math.floor(i / 5), c = i % 5;
     const owner = st.owner[i];
@@ -6127,19 +6138,12 @@ function huroofHtml(game) {
         i === qCell ? ' asking' : ''}${canPick ? ' pickable' : ''}"
       data-gmove="huroofpick"
       data-v="${i}" ${canPick ? '' : 'disabled'}
-      style="left:calc((${c} + ${r} * 0.5) * (var(--hexw) + 4px));
-             top:calc(${r} * (var(--hexh) * 0.75 + 3px))"
+      style="${hexPos(r, c)}"
       aria-label="حرف ${esc(letter)}">${esc(letter)}</button>`;
-  }).join('') + '</div>'
-    + `<div class="hurooflegend">🟢 الأخضر: من الأعلى إلى الأسفل •
-       🔴 الأحمر: من اليمين إلى اليسار • أنت في الفريق
-       ${teamName(myTeam)}</div></div>`;
+  }).join('') + '</div></div>';
   if (st.lastResult && st.phase === 'pick') {
     const lr = st.lastResult;
-    side += `<div class="huroofresult ${lr.correct ? 'ok' : 'bad'}">${lr.correct ? '✅' : '❌'}
-      ${lr.timeout ? 'انتهى الوقت' : lr.judged ? 'حكم المضيف'
-        : lr.correct ? 'إجابة صحيحة' : 'إجابة خاطئة'}
-      على حرف «${esc(lr.letter)}» — الإجابة الصحيحة:
+    side += `<div class="huroofresult ${lr.correct ? 'ok' : 'bad'}">${lr.correct ? '✓' : '✗'}
       <b>${esc(lr.choices[lr.correctIndex] || '')}</b></div>`;
   }
   if (st.phase === 'question' && st.question) {
@@ -6154,18 +6158,14 @@ function huroofHtml(game) {
           data-v="${i}" ${myTurn ? '' : 'disabled'}>
           <span class="optchip">${'أبجد'[i] || i + 1}</span>
           <span>${esc(choice)}</span></button>`
-        ).join('') + '</div></div>'
-      + (myTurn
-        ? '<p class="note center">أي لاعب من فريقك يستطيع الإجابة — أول إجابة تصل تُحتسب.</p>'
-        : `<p class="center muted">بانتظار إجابة الفريق ${teamName(st.turnTeam)}…</p>`);
+        ).join('') + '</div></div>';
     if (game.host === me && !game.solo)
-      side += `<div class="card center huroofjudge"><b>⚖️ حكم المضيف</b>
-        <div class="muted">تجاوز الإجابة إن أجابوا صوتًا أو اختلفتم:</div>
+      side += `<div class="card center huroofjudge"><b>⚖️</b>
         <div class="bigbtns">
-          <button class="btn green" data-gmove="huroofjudge" data-v="1">
-            ✓ صحيحة</button>
-          <button class="btn danger" data-gmove="huroofjudge" data-v="0">
-            ✗ خاطئة</button></div></div>`;
+          <button class="btn green" data-gmove="huroofjudge" data-v="1"
+            aria-label="صحيحة">✓</button>
+          <button class="btn danger" data-gmove="huroofjudge" data-v="0"
+            aria-label="خاطئة">✗</button></div></div>`;
   }
   // v43: اللوحة والسؤال جنبًا إلى جنب بالعرض، ومكدّسان مضغوطين بالطول
   return html + `<div class="huroofmain${st.phase === 'question'
@@ -6181,23 +6181,22 @@ function colorcardsHtml(game) {
   const myTurn = isMyGameTurn(game);
   const top = st.discardTop;
   let html = `<div class="discardpile">
-    <div class="center"><div class="muted">البطاقة العليا</div>
+    <div class="center">
       <button class="playcard ${top.color}" disabled>${cardLabel(top)}<br>
       <small>${G.CARD_COLOR_LABELS[top.color]}</small></button></div>
-    <div class="center"><div class="muted">اللون الحالي</div>
+    <div class="center">
       <b style="font-size:20px">${G.CARD_COLOR_LABELS[st.currentColor]}</b>
-      <div class="muted">الاتجاه ${st.direction === 1 ? '➡️' : '⬅️'}
-      • الرزمة ${st.deckCount}</div></div>
-    <div class="center"><div class="muted">بطاقات اللاعبين</div>
-      ${game.players.map(p => `<div>${esc(gameName(game, p.code))}:
-        ${st.counts[p.code]} 🃏</div>`).join('')}</div></div>`;
+      <div class="muted">${st.direction === 1 ? '➡️' : '⬅️'}
+      • 🃏 ${st.deckCount}</div></div>
+    <div class="center">
+      ${game.players.map(p => `<div>${esc(gameName(game, p.code))}
+        ${st.counts[p.code]}</div>`).join('')}</div></div>`;
   if (st.status === 'playing') {
     html += myTurn
-      ? `<p class="center">🎯 دورك${st.drawnPending
-          ? ': العب البطاقة التي سحبتها إن أمكن أو مرّر' : ''}</p>`
-      : `<p class="center">دور ${esc(gameName(game, st.turn))}…</p>`;
+      ? '<p class="center">🎯 دورك</p>'
+      : `<p class="center">⏳ ${esc(gameName(game, st.turn))}</p>`;
     if (game.pendingWild) {
-      html += `<p class="center">اختر لون البطاقة البرية:</p>
+      html += `<p class="center">🎨</p>
         <div class="bigbtns">${G.CARD_COLORS.map(c =>
           `<button class="btn" data-gmove="wildcolor" data-v="${c}">
            ${G.CARD_COLOR_LABELS[c]}</button>`).join('')}</div>`;
@@ -6208,18 +6207,17 @@ function colorcardsHtml(game) {
         data-v="${card.id}" ${playable ? '' : 'disabled'}>
         ${cardLabel(card)}<br><small>${G.CARD_COLOR_LABELS[card.color]}</small>
         </button>`;
-    }).join('') || '<p class="muted">لا بطاقات في يدك</p>'}</div>`;
+    }).join('') || '<p class="muted">—</p>'}</div>`;
     if (myTurn && !st.drawnPending)
       html += `<div class="bigbtns"><button class="btn alt"
-        data-gmove="drawcard">🃏 اسحب بطاقة</button></div>`;
+        data-gmove="drawcard" aria-label="اسحب بطاقة">🃏</button></div>`;
     if (myTurn && st.drawnPending)
       html += `<div class="bigbtns"><button class="btn alt"
-        data-gmove="passcard">تمرير الدور</button></div>`;
+        data-gmove="passcard">تمرير</button></div>`;
     if (hand.length > 0 && hand.length <= 2
         && !(st.calledLast || []).includes(myCode()))
       html += `<div class="bigbtns"><button class="btn danger"
-        data-gmove="calllast">🃏 بطاقة أخيرة!</button></div>`;
-    html += `<p class="note center">طابِق اللون أو الرقم/النوع — التفاصيل في «؟ طريقة اللعب».</p>`;
+        data-gmove="calllast">🃏!</button></div>`;
   }
   return html;
 }
@@ -7281,7 +7279,7 @@ function newGameHtml(game) {
   const st = game.state, me = myCode(), myTurn = isMyGameTurn(game);
   const turnNote = st.status === 'playing'
     ? (myTurn ? '<p class="center">🎯 دورك</p>'
-      : `<p class="center">دور ${esc(gameName(game, st.turn))}…</p>`) : '';
+      : `<p class="center">⏳ ${esc(gameName(game, st.turn))}</p>`) : '';
   switch (game.kind) {
     case 'gomoku':
       return turnNote + gridHtml(15, [...st.boardText].map((v, i) =>
@@ -7295,9 +7293,8 @@ function newGameHtml(game) {
         <div class="bar"><div class="fill"
           style="width:${(st.positions[p.code] || 0)}%"></div></div>
         <span>${st.positions[p.code] || 0}/100</span></div></div>`).join('')
-        + (st.lastRoll ? `<p class="center">🎲 رمى ${esc(gameName(game,
-            st.lastRoll.code))} فجاء ${st.lastRoll.value}</p>` : '')
-        + (myTurn ? '<div class="bigbtns"><button class="btn" data-gmove="roll">🎲 ارمِ النرد</button></div>' : turnNote);
+        + (st.lastRoll ? `<p class="center">🎲 ${st.lastRoll.value}</p>` : '')
+        + (myTurn ? '<div class="bigbtns"><button class="btn" data-gmove="roll" aria-label="ارمِ النرد">🎲</button></div>' : turnNote);
     case 'checkers':
     case 'chess': {
       const isChess = game.kind === 'chess';
@@ -7318,10 +7315,7 @@ function newGameHtml(game) {
             style="${dark ? 'background:var(--border)' : ''}
               ${i === game.selCell ? 'outline:3px solid var(--accent)' : ''}"
             ${myTurn ? '' : 'disabled'}>${label(v)}</button>`;
-        }).join(''), 'board8')
-        + `<p class="note center">${isChess
-          ? 'شطرنج قانوني عدا التبييت والأسر بالتجاوز، والترقية لوزير تلقائيًا. اضغط قطعتك ثم وجهتها.'
-          : 'الأسر إلزامي، والأسر المتسلسل يكمل بنفس القطعة. اضغط قطعتك ثم وجهتها.'}</p>`;
+        }).join(''), 'board8');
     }
     case 'ludo':
       return game.players.map(p => `<p class="center ludoline">
@@ -7330,18 +7324,18 @@ function newGameHtml(game) {
           .join(' ')}</p>`).join('')
         + (st.lastRoll ? `<p class="center">🎲 ${st.lastRoll.value}</p>` : '')
         + (myTurn && !st.pendingRoll
-          ? '<div class="bigbtns"><button class="btn" data-gmove="roll">🎲 ارمِ النرد</button></div>'
+          ? '<div class="bigbtns"><button class="btn" data-gmove="roll" aria-label="ارمِ النرد">🎲</button></div>'
           : myTurn && st.pendingRoll
-          ? `<p class="center">رميت ${st.pendingRoll} — اختر قطعة (الخروج من البيت بـ6):</p>
+          ? `<p class="center">🎲 ${st.pendingRoll}</p>
              <div class="bigbtns">${[0,1].map(i =>
-               `<button class="btn" data-gmove="token" data-v="${i}">قطعة ${i + 1}</button>`).join('')}
+               `<button class="btn" data-gmove="token" data-v="${i}">📍 ${i + 1}</button>`).join('')}
              <button class="btn alt" data-gmove="ludopass">تمرير</button></div>`
           : turnNote);
     case 'race2048': {
       const secs = Math.max(0, Math.ceil((st.deadline - Date.now()) / 1000));
       const myGrid = st.grids[me] || Array(16).fill(0);
       return `<p class="center">${countdownHtml(st.deadline, 'mmss')}
-        • نقاطك ${st.scores[me] || 0}</p>`
+        • ${st.scores[me] || 0}</p>`
         + gridHtml(4, myGrid.map(v =>
           `<button disabled>${v || ''}</button>`).join(''), 'grid2048')
         + `<div class="dpad">
@@ -7350,35 +7344,34 @@ function newGameHtml(game) {
           <button class="btn" data-gmove="dir2048" data-v="D">⬇️</button>
           <button class="btn" data-gmove="dir2048" data-v="R">➡️</button></div>`
         + (secs === 0 && st.status === 'playing'
-          ? '<div class="bigbtns"><button class="btn green" data-gmove="finish2048">🏁 إنهاء السباق</button></div>' : '');
+          ? '<div class="bigbtns"><button class="btn green" data-gmove="finish2048" aria-label="إنهاء">🏁</button></div>' : '');
     }
     case 'dominoes': {
       const hand = game.myHand || [];
-      return `<p class="chainbox">السلسلة: ${st.chain.join(' | ') || '—'}
-        ${st.ends ? `• الطرفان ${st.ends[0]} و${st.ends[1]}` : ''}
-        • البنك ${st.boneyardCount}</p>`
+      return `<p class="chainbox">${st.chain.join(' | ') || '—'}
+        ${st.ends ? `• ${st.ends[0]} | ${st.ends[1]}` : ''}
+        • 🁢 ${st.boneyardCount}</p>`
         + '<div class="countsrow">' + game.players.map(p =>
-          `<p class="center muted">${esc(gameName(game, p.code))}: ${st.counts[p.code]} قطعة</p>`).join('') + '</div>'
+          `<p class="center muted">${esc(gameName(game, p.code))} ${st.counts[p.code]}</p>`).join('') + '</div>'
         + turnNote
         + (game.pendingDomino
-          ? `<p class="center">العب ${game.pendingDomino} على أي طرف؟</p>
+          ? `<p class="center">${game.pendingDomino}؟</p>
              <div class="bigbtns">
-             <button class="btn" data-gmove="domino" data-v="L">يسار (${st.ends[0]})</button>
-             <button class="btn" data-gmove="domino" data-v="R">يمين (${st.ends[1]})</button></div>` : '')
+             <button class="btn" data-gmove="domino" data-v="L">⬅️ ${st.ends[0]}</button>
+             <button class="btn" data-gmove="domino" data-v="R">${st.ends[1]} ➡️</button></div>` : '')
         + `<div class="hand">${hand.map(t =>
             `<button class="playcard" data-gmove="domtile"
               data-v="${t.a}-${t.b}" ${myTurn ? '' : 'disabled'}>
               ${t.a}•${t.b}</button>`).join('')
-            || '<p class="muted">لا قطع في يدك</p>'}</div>`
+            || '<p class="muted">—</p>'}</div>`
         + (myTurn ? `<div class="bigbtns">
-            <button class="btn alt" data-gmove="domdraw">🁢 اسحب من البنك</button>
+            <button class="btn alt" data-gmove="domdraw" aria-label="اسحب">🁢</button>
             <button class="btn alt" data-gmove="dompass">تمرير</button></div>` : '');
     }
     case 'sudoku': {
       const mine = {};
       for (const o of game.myHand || []) mine[o.cell] = o.digit;
-      return `<p class="center">حللت ${Object.keys(mine).length}/${st.totalBlanks}
-        • الصحيح +10 والخاطئ -5</p>`
+      return `<p class="center">✓ ${Object.keys(mine).length}/${st.totalBlanks}</p>`
         + gridHtml(9, [...st.puzzle].map((v, i) =>
           `<button data-gmove="sudcell" data-v="${i}"
             class="${i === game.selCell ? 'win' : ''}"
@@ -7408,16 +7401,15 @@ function newGameHtml(game) {
       const draft = game.battleDraft || '.'.repeat(64);
       let html = '';
       if (st.phase === 'place') {
-        html += `<div class="battleplace"><p class="center">موضّع سفنك (3 ثم 3 ثم 2، لا تتلامس
-          أفقيًا/عموديًا). اضغط خلية لبدء السفينة ${game.battleShipIdx || 0}
-          ${st.commits[me] ? '— تم الالتزام ✅ بانتظار الخصم' : ''}</p>
+        html += `<div class="battleplace"><p class="center">🚢 ${game.battleShipIdx || 0}/3
+          ${st.commits[me] ? '✓ ⏳' : ''}</p>
           <div class="bigbtns"><button class="btn alt"
-            data-gmove="battleorient">${game.battleHoriz === false
-              ? 'عمودي ↕️' : 'أفقي ↔️'}</button>
+            data-gmove="battleorient" aria-label="اتجاه">${game.battleHoriz === false
+              ? '↕️' : '↔️'}</button>
           <button class="btn alt" data-gmove="battlereset">مسح</button>
           <button class="btn green" data-gmove="battlecommit"
             ${(game.battleShipIdx || 0) < 3 || st.commits[me]
-              ? 'disabled' : ''}>⚓ تأكيد التموضع</button></div>`
+              ? 'disabled' : ''} aria-label="تأكيد">⚓</button></div>`
           + gridHtml(8, [...draft].map((v, i) =>
             `<button data-gmove="battleplace" data-v="${i}"
               ${st.commits[me] ? 'disabled' : ''}>${v === 'S'
@@ -7425,21 +7417,21 @@ function newGameHtml(game) {
       } else {
         html += turnNote
           + '<div class="battleboards"><div class="battlecol">'
-          + `<p class="center">لوحة الخصم (إصاباتك ${myHits.length}/8):</p>`
+          + `<p class="center">🔴 💥 ${myHits.length}/8</p>`
           + gridHtml(8, Array.from({ length:64 }, (_, i) =>
             `<button data-gmove="battleshot" data-v="${i}"
               ${myTurn && !st.pendingShot && !myShots.includes(i)
                 ? '' : 'disabled'}>${myHits.includes(i) ? '💥'
                 : myShots.includes(i) ? '•' : ''}</button>`).join(''), 'battlegrid')
           + '</div><div class="battlecol">'
-          + `<p class="center">لوحتك (إصابات الخصم ${foeHits.length}/8):</p>`
+          + `<p class="center">🟢 💥 ${foeHits.length}/8</p>`
           + gridHtml(8, [...draft].map((v, i) =>
             `<button disabled>${foeHits.includes(i) ? '💥'
               : foeShots.includes(i) ? '•'
               : v === 'S' ? '🚢' : ''}</button>`).join(''), 'battlegrid')
           + '</div></div>';
         if (st.phase === 'reveal')
-          html += '<p class="center">⏳ كشف التموضع للتحقق…</p>';
+          html += '<p class="center">⏳</p>';
       }
       return html;
     }
@@ -7452,8 +7444,8 @@ function newGameHtml(game) {
             (acc, n, i) => acc + (i % 2 ? n + ' ' : n + ','), '')}"/>`)
           .join('')}</svg>`;
       return `<p class="center">${isDrawer
-          ? '🎨 ارسم: <b>' + esc(game.private?.word || '') + '</b>'
-          : 'خمّن ما يرسمه المضيف (' + st.wordLength + ' حروف)'}
+          ? '🎨 <b>' + esc(game.private?.word || '') + '</b>'
+          : '🔤 ' + st.wordLength}
         • ${countdownHtml(st.deadline)}</p>`
         + `<div class="drawstage">${svg}${isDrawer
             && st.status === 'playing'
@@ -7461,7 +7453,7 @@ function newGameHtml(game) {
             : ''}</div>`
         + (isDrawer && st.status === 'playing'
           ? `<div class="bigbtns"><button class="btn alt"
-               data-gmove="drawclear">مسح الرسم</button></div>`
+               data-gmove="drawclear">مسح</button></div>`
           : st.status === 'playing'
           ? `<div class="row"><input type="text" id="guessInput"
                class="gameinput" placeholder="تخمينك…" maxlength="20">
@@ -7470,21 +7462,21 @@ function newGameHtml(game) {
             ${esc(gameName(game, g.code))}: ${esc(g.text)}
             ${g.correct ? '✅' : ''}</p>`).join('')
         + (st.revealedWord
-          ? `<p class="center">الكلمة: <b>${esc(st.revealedWord)}</b></p>` : '');
+          ? `<p class="center"><b>${esc(st.revealedWord)}</b></p>` : '');
     }
     case 'outsider': {
       const hand = (game.myHand || [])[0] || {};
-      let html = `<p class="center">القسم: <b>${esc(st.categoryLabel || '')}</b><br>
-        ${hand.outsider ? '🕵️ أنت <b>برا السالفة</b>! تظاهر أنك تعرف الكلمة.'
-          : hand.word ? 'الكلمة السرية: <b>' + esc(hand.word) + '</b>'
-          : '⏳ بانتظار كلمتك السرية…'}</p>`;
+      let html = `<p class="center"><b>${esc(st.categoryLabel || '')}</b><br>
+        ${hand.outsider ? '🕵️'
+          : hand.word ? '🔒 <b>' + esc(hand.word) + '</b>'
+          : '⏳'}</p>`;
       html += st.questions.slice(-3).map(q =>
         `<p class="center muted questionline">
         ${esc(gameName(game, q.from))} ← ${esc(gameName(game, q.to))}
         ${q.text ? ': ' + esc(q.text) : ''}</p>`).join('');
       if (st.phase === 'question') {
         html += myTurn
-          ? `<p class="center">🎯 دورك: اسأل لاعبًا (صوتًا/دردشة أيضًا):</p>
+          ? `<p class="center">🎯 دورك</p>
              <input type="text" id="askInput" class="gameinput"
                maxlength="120" placeholder="سؤالك (اختياري)">
              <div class="bigbtns">${game.players
@@ -7496,24 +7488,23 @@ function newGameHtml(game) {
           html += `<div class="bigbtns"><button class="btn"
             data-gmove="skipquestions">⏭️ إلى التصويت</button></div>`;
       } else if (st.phase === 'vote') {
-        html += `<p class="center">🗳️ صوّت: من برا السالفة؟
-          (صوّت ${(st.voted || []).length}/${game.players.length})</p>`;
+        html += `<p class="center">🗳️ ${(st.voted || []).length}/${game.players.length}</p>`;
         if (!(st.voted || []).includes(me))
           html += `<div class="bigbtns">${game.players
             .filter(p => p.code !== me).map(p =>
               `<button class="btn alt" data-gmove="vote"
                 data-v="${p.code}">${esc(gameName(game, p.code))}</button>`).join('')}</div>`;
       } else if (st.phase === 'guess') {
-        html += `<p class="center">كُشف ${esc(gameName(game,
-          st.outsiderCode))}! يخمّن الكلمة الآن…</p>`;
+        html += `<p class="center">🕵️ ${esc(gameName(game,
+          st.outsiderCode))}</p>`;
         if (me === st.outsiderCode)
           html += `<div class="bigbtns">${(st.options || []).map(w =>
             `<button class="btn" data-gmove="outguess"
               data-v="${esc(w)}">${esc(w)}</button>`).join('')}</div>`;
       }
       if (st.revealedWord)
-        html += `<p class="center">الكلمة كانت: <b>${esc(st.revealedWord)}</b>
-          • اللي برا: ${esc(gameName(game, st.outsiderCode))}</p>`;
+        html += `<p class="center"><b>${esc(st.revealedWord)}</b>
+          • 🕵️ ${esc(gameName(game, st.outsiderCode))}</p>`;
       return html;
     }
     default: return '';

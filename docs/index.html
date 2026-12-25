@@ -294,35 +294,44 @@ html[data-theme=dark] .gamegrid button.win{background:#1b5e20}
 .okeyfelt .okeyrack{border:4px solid #54350f;box-shadow:inset 0 2px 0 rgba(255,255,255,.3),inset 0 -12px 18px rgba(0,0,0,.4),0 6px 14px rgba(0,0,0,.4)}
 .okeyfelt .okeygroup{box-shadow:inset 0 0 0 2px rgba(118,255,3,.75),0 0 12px rgba(118,255,3,.45)}
 .okeyfelt .okeyleftovers{box-shadow:inset 0 0 0 2px rgba(255,255,255,.35)}
-/* حروف: لوحة سداسية 5×5 مصقولة، أخضر أعلى/أسفل وأحمر يمين/يسار */
-.huroofwrap{max-width:520px;margin:14px auto;padding:16px 10px 12px;border-radius:24px;
-background:linear-gradient(160deg,#123c33,#0b2a3a 55%,#2a1030);
-box-shadow:0 14px 34px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.25)}
-.huroofboard{--hexw:clamp(38px,11.5vw,62px);--hexh:calc(var(--hexw)*1.1547);box-sizing:content-box;position:relative;width:calc(7*(var(--hexw) + 4px));height:calc(var(--hexh)*4 + 12px);max-width:calc(100% - 14px);margin:6px auto;border-top:10px solid #00c853;border-bottom:10px solid #00c853;border-right:10px solid #ff1744;border-left:10px solid #ff1744;border-radius:14px;
-background:radial-gradient(circle at 50% 38%,#ffffff2e,transparent 65%),linear-gradient(160deg,#37474f,#102027);
-box-shadow:0 0 0 3px rgba(255,255,255,.14),0 10px 24px rgba(0,0,0,.45),inset 0 0 34px rgba(0,0,0,.5)}
-.hexcell{position:absolute;width:var(--hexw);height:var(--hexh);clip-path:polygon(50% 0,100% 25%,100% 75%,50% 100%,0 75%,0 25%);border:0;padding:0;cursor:pointer;
-font-size:clamp(20px,5.8vw,29px);font-weight:900;color:#263238;
-background:linear-gradient(165deg,#ffffff 0%,#eceff1 42%,#b0bec5 78%,#90a4ae 100%);
+/* حروف v45: خلية نحل حقيقية — سداسيات مدببة الرأس متلامسة بلا
+   فجوات (pitch أفقي = hexw تمامًا، عمودي = ‎0.75*hexh)، خطوط
+   سوداء رفيعة بينها من تصغير كل خلية ‎97% على خلفية سوداء.
+   الحدود سداسيات كاملة: صف أخضر أعلى/أسفل (6) وعمود أحمر
+   يمين/يسار (5) في نفس شبكة الإحداثيات المائلة (x=c+r/2)،
+   داخل إطار أسود. لا خلفية كريمية ولا أشرطة حدود رفيعة. */
+.huroofwrap{max-width:560px;margin:8px auto;padding:8px;border-radius:22px;
+background:#000;border:4px solid #000;
+box-shadow:0 14px 34px rgba(0,0,0,.45)}
+.huroofboard{--hexw:clamp(34px,10.2vw,56px);--hexh:calc(var(--hexw)*1.1547);
+box-sizing:content-box;position:relative;
+width:calc(var(--hexw)*9);height:calc(var(--hexh)*5.5);
+max-width:100%;margin:0 auto;background:#000;border-radius:14px}
+.hexcell,.hexborder{position:absolute;width:var(--hexw);height:var(--hexh);
+clip-path:polygon(50% 0,100% 25%,100% 75%,50% 100%,0 75%,0 25%);
+transform:scale(.965);border:0;padding:0}
+.hexborder{pointer-events:none}
+.hexborder.green{background:linear-gradient(165deg,#69f0ae 0%,#00c853 45%,#1b5e20 100%)}
+.hexborder.red{background:linear-gradient(165deg,#ff8a80 0%,#ff1744 45%,#7f0000 100%)}
+.hexcell{cursor:pointer;font-size:calc(var(--hexw)*.52);font-weight:900;
+color:#263238;background:linear-gradient(165deg,#ffffff 0%,#eceff1 55%,#b0bec5 100%);
 text-shadow:0 1px 0 rgba(255,255,255,.8);transition:filter .15s,transform .15s}
 .hexcell:disabled{cursor:default;opacity:1}
 .hexcell.pickable{animation:hexbreathe 1.6s ease-in-out infinite}
-.hexcell.pickable:hover,.hexcell.pickable:focus-visible{filter:brightness(1.18) drop-shadow(0 0 7px #ffd54f);transform:scale(1.1);z-index:3}
+.hexcell.pickable:hover,.hexcell.pickable:focus-visible{filter:brightness(1.18) drop-shadow(0 0 7px #ffd54f);transform:scale(1.08);z-index:3}
 .hexcell.team1{color:#fff;text-shadow:0 2px 3px rgba(0,0,0,.45);
 background:linear-gradient(165deg,#69f0ae 0%,#00c853 45%,#2e7d32 80%,#1b5e20 100%)}
 .hexcell.team2{color:#fff;text-shadow:0 2px 3px rgba(0,0,0,.45);
 background:linear-gradient(165deg,#ff8a80 0%,#ff1744 45%,#c62828 80%,#7f0000 100%)}
 .hexcell.asking{color:#3e2723;z-index:4;animation:hexpulse .8s ease-in-out infinite;
 background:linear-gradient(165deg,#ffff8d 0%,#ffd600 45%,#ff8f00 100%)}
-@keyframes hexpulse{0%,100%{transform:scale(1);filter:brightness(1) drop-shadow(0 0 4px #ffd600)}50%{transform:scale(1.16);filter:brightness(1.22) drop-shadow(0 0 13px #ffd600)}}
+@keyframes hexpulse{0%,100%{transform:scale(.99);filter:brightness(1) drop-shadow(0 0 4px #ffd600)}50%{transform:scale(1.13);filter:brightness(1.22) drop-shadow(0 0 13px #ffd600)}}
 @keyframes hexbreathe{0%,100%{filter:brightness(1)}50%{filter:brightness(1.13)}}
-.huroofturn{max-width:520px;margin:12px auto;padding:13px 16px;border-radius:18px;text-align:center;color:#fff;
-box-shadow:0 8px 20px rgba(0,0,0,.28),inset 0 1px 0 rgba(255,255,255,.4)}
+.huroofturn{max-width:560px;margin:6px auto;padding:6px 14px;border-radius:999px;
+text-align:center;color:#fff;font-size:17px;font-weight:900;
+box-shadow:0 6px 16px rgba(0,0,0,.28)}
 .huroofturn.team1{background:linear-gradient(135deg,#00c853,#1b5e20)}
 .huroofturn.team2{background:linear-gradient(135deg,#ff5252,#7f0000)}
-.huroofturn b{font-size:22px;text-shadow:0 2px 3px rgba(0,0,0,.35)}
-.huroofturn .sub{opacity:.92;margin-top:3px;font-size:15px}
-.hurooflegend{text-align:center;color:#cfd8dc;margin-top:10px;font-size:14px}
 .huroofq{max-width:560px;margin:14px auto;padding:18px;border-radius:22px;border:3px solid #ffd600;
 background:linear-gradient(165deg,var(--card),var(--bg));box-shadow:0 12px 28px rgba(0,0,0,.22)}
 .huroofq .qhead{display:flex;align-items:center;gap:14px;margin-bottom:10px}
@@ -708,14 +717,11 @@ font-size:19px;padding:0}
 .answeredline{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin:4px 0}
 .quizopts{display:grid;grid-template-columns:1fr;gap:6px;margin:6px 0}
 .quizopt{margin:0;padding:11px 14px;font-size:17px}
-.huroofturn{margin:6px auto;padding:8px 12px;max-width:920px}
-.huroofturn b{font-size:18px}
-.huroofturn .sub{font-size:13px;margin-top:1px}
-.huroofwrap{margin:6px auto;padding:10px 6px 8px;max-width:560px}
-.huroofboard{--hexw:min(11.5vw,58px,calc(var(--vvh)*.075))}
-.huroofmain.hasq .huroofboard{--hexw:min(9.5vw,46px,calc(var(--vvh)*.054))}
-.hexcell{font-size:calc(var(--hexw)*.48)}
-.hurooflegend{font-size:12px;margin-top:6px}
+.huroofturn{margin:4px auto;padding:5px 14px;max-width:560px}
+.huroofwrap{margin:4px auto;padding:6px;max-width:560px}
+.huroofboard{--hexw:min(10.2vw,56px,calc(var(--vvh)*.082))}
+.huroofmain.hasq .huroofboard{--hexw:min(8.8vw,46px,calc(var(--vvh)*.052))}
+.hexcell{font-size:calc(var(--hexw)*.52)}
 .huroofq{margin:8px auto;padding:12px}
 .huroofq .qhead{gap:10px;margin-bottom:6px}
 .huroofq .qletter{width:48px;height:56px;font-size:27px}
@@ -788,9 +794,7 @@ input.gameinput{display:block;margin:6px 0}
   .quizopt{padding:8px 12px;font-size:15px}
   .quizq b{font-size:16px}
   .lettergrid button{height:36px;font-size:17px}
-  .huroofturn{padding:5px 10px}
-  .huroofturn b{font-size:16px}
-  .hurooflegend{display:none}
+  .huroofturn{padding:4px 12px;font-size:15px}
   .rpsside{flex-direction:row;justify-content:center;gap:10px}
   .rpshand{font-size:min(72px,13dvh)}
   .rpschoice .rpshand{font-size:min(48px,9dvh)}
@@ -804,26 +808,20 @@ input.gameinput{display:block;margin:6px 0}
     max-width:920px;margin:0 auto}
   .huroofmain .huroofwrap{flex:1.1;min-width:0;margin:6px 0}
   .huroofmain .huroofside{flex:1;min-width:0}
-  .huroofmain .huroofboard{--hexw:min(7.5vw,52px,calc(var(--vvh)*.115))}
-  .huroofmain.hasq .huroofboard{--hexw:min(7.5vw,52px,calc(var(--vvh)*.115))}
+  .huroofmain .huroofboard{--hexw:min(7vw,50px,calc(var(--vvh)*.09))}
+  .huroofmain.hasq .huroofboard{--hexw:min(7vw,50px,calc(var(--vvh)*.09))}
   .drawstage{width:min(420px,60vw,calc(var(--vvh)*.54))}
   .battleboards{flex-direction:row;align-items:flex-start}
   .battlecol{flex:1}
   .battlegrid{width:min(100%,calc(var(--vvh)*.62))}
 }
 
-/* ===== v44 (يوافق أندرويد v1.55): استعادة التخطيطات الجميلة السابقة
-   على شاشة طولية واحدة بلا تمرير أثناء اللعب =====
-   - الطولي هو الأساس لكل الألعاب: لا قفل عرضي ولا ملء شاشة إلا
-     أوكي وحدها (requestOkeyLandscape في app.js). إن دوّر المستخدم
-     جواله بنفسه تبقى اللوحة مكدّسة طوليًا ومصغّرة لتناسب، بلا
-     تخطيطات عرضية مفروضة جنبًا إلى جنب.
-   - ألوان متوهجة أثناء اللعب: دوري/القابل للعب/الفوز يتوهج،
-     مع أصوات تشجيعية في app.js تحترم الكتم.
-   - حروف كالصورة المرجعية: خلايا سداسية كريمية، أخضر أعلى/أسفل،
-     أحمر يمين/يسار، وإطار داكن حول اللوحة.
-   يبقى: رف أوكي بالخانات، حجرة-ورقة-مقص خصم أعلى/أنا أسفل،
-   تبويبا الألعاب، وfitGameToScreen شبكة أمان بلا تمرير. */
+/* ===== v45: حروف خلية نحل حقيقية (سداسيات متلامسة، حدود
+   سداسية خضراء/حمراء كاملة، إطار أسود) + نصوص ألعاب مختصرة
+   (أيقونات وأسماء وأرقام؛ الشرح في «؟ طريقة اللعب» فقط).
+   يبقى من v44: التخطيطات الطولية على شاشة واحدة، رف أوكي
+   بالخانات (أوكي وحدها بالعرض)، حجرة-ورقة-مقص خصم أعلى/أنا
+   أسفل، وfitGameToScreen شبكة أمان بلا تمرير. */
 #gameView:not(.okey-mode){background:
   radial-gradient(120% 70% at 50% -10%,rgba(0,191,165,.28),transparent 60%),
   radial-gradient(100% 60% at 50% 115%,rgba(124,77,255,.22),transparent 60%),
@@ -893,27 +891,51 @@ html[data-theme=dark] .rpsside.opp{background:linear-gradient(160deg,#7f0000,#b7
   background:linear-gradient(160deg,#fff8e1,var(--card) 65%)!important;
   box-shadow:0 0 24px rgba(255,193,7,.65)!important}
 html[data-theme=dark] .gamefinish{background:linear-gradient(160deg,#4e342e,var(--card) 65%)!important}
-/* حروف كالمرجع: إطار داكن، خلايا كريمية سداسية، أخضر أعلى/أسفل، أحمر جانبي */
-.huroofwrap{background:linear-gradient(160deg,#2b1d12,#17100a 60%,#241407);
-  border:5px solid #0d0906;border-radius:26px;
-  box-shadow:0 16px 36px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.22)}
-.huroofboard{border-top:14px solid #00a651;border-bottom:14px solid #00a651;
-  border-right:14px solid #e53935;border-left:14px solid #e53935;
-  border-radius:16px;background:
-  radial-gradient(circle at 50% 38%,rgba(255,248,225,.16),transparent 65%),
-  linear-gradient(160deg,#3a2c1e,#1c1410);
-  box-shadow:0 0 0 4px #0d0906,0 12px 26px rgba(0,0,0,.55),
-  inset 0 0 34px rgba(0,0,0,.55)}
-.hexcell{color:#3e2723;
-  background:linear-gradient(165deg,#fffef5 0%,#fff8dc 42%,#f5e6b8 78%,#e8d29a 100%);
-  text-shadow:0 1px 0 rgba(255,255,255,.9)}
-.hexcell.team1{color:#fff;background:linear-gradient(165deg,#69f0ae,#00c853 45%,#1b5e20);
-  filter:drop-shadow(0 0 6px rgba(0,200,83,.8))}
-.hexcell.team2{color:#fff;background:linear-gradient(165deg,#ff8a80,#ff1744 45%,#7f0000);
-  filter:drop-shadow(0 0 6px rgba(255,23,68,.8))}
+/* حروف v45 كالمرجع: خلية نحل متلامسة على أسود، حدود سداسية
+   كاملة خضراء أعلى/أسفل وحمراء يمين/يسار، بلا كريمي/أشرطة */
+.huroofwrap{background:#000;border:4px solid #000;border-radius:22px;
+  box-shadow:0 16px 36px rgba(0,0,0,.5)}
+.huroofboard{background:#000;border:0;border-radius:14px;box-shadow:none}
+.hexcell{color:#263238;
+  background:linear-gradient(165deg,#ffffff 0%,#eceff1 55%,#b0bec5 100%)}
+.hexcell.team1{color:#fff;background:linear-gradient(165deg,#69f0ae,#00c853 45%,#1b5e20)}
+.hexcell.team2{color:#fff;background:linear-gradient(165deg,#ff8a80,#ff1744 45%,#7f0000)}
 .hexcell.asking{background:linear-gradient(165deg,#ffff8d,#ffd600 50%,#ff8f00)}
-.hexcell.pickable{filter:drop-shadow(0 0 5px rgba(255,213,79,.75))}
-.hurooflegend{color:#ffe9c4}
+.hexborder.green{background:linear-gradient(165deg,#69f0ae,#00c853 45%,#1b5e20)}
+.hexborder.red{background:linear-gradient(165deg,#ff8a80,#ff1744 45%,#7f0000)}
+/* v45 نصوص مختصرة: شارة ✓ كبيرة على الفائز بدل جمل الفوز */
+.winbadge{display:inline-flex;align-items:center;justify-content:center;
+  width:34px;height:34px;border-radius:50%;background:#00c853;color:#fff;
+  font-size:22px;font-weight:900;vertical-align:middle;margin-inline-start:6px;
+  box-shadow:0 0 14px rgba(0,200,83,.8)}
+.rpsside{position:relative}
+.rpsside .winbadge{position:absolute;top:6px;inset-inline-end:6px;margin:0;
+  width:44px;height:44px;font-size:28px}
+.gamefinish .finishicon{font-size:52px;line-height:1.1}
+.gamefinish .btn{font-size:22px;padding:10px 22px}
+.scoreboard .chip .winbadge{width:26px;height:26px;font-size:17px}
+.huroofresult{font-size:20px;font-weight:900}
+.huroofjudge .btn{font-size:26px}
+/* v45: الفائز يتوهج أخضر والخاسر أحمر (RPS + نهاية كل الألعاب) */
+.rpsside.win{outline:4px solid #00c853;
+  background:linear-gradient(160deg,#c8e6c9,#66bb6a);
+  box-shadow:0 0 26px rgba(0,200,83,.9)}
+.rpsside.lose{outline:4px solid #ff1744;
+  background:linear-gradient(160deg,#ffcdd2,#ef5350);
+  box-shadow:0 0 26px rgba(255,23,68,.85)}
+html[data-theme=dark] .rpsside.win{background:linear-gradient(160deg,#1b5e20,#00c853);color:#e8f5e9}
+html[data-theme=dark] .rpsside.lose{background:linear-gradient(160deg,#7f0000,#ff1744);color:#ffebee}
+.scoreboard .chip.won{outline:3px solid #00c853;color:#fff;
+  background:linear-gradient(140deg,#00c853,#1b5e20);
+  box-shadow:0 0 22px rgba(0,200,83,.9)}
+.scoreboard .chip.lost{outline:3px solid #ff1744;color:#fff;
+  background:linear-gradient(140deg,#ff5252,#7f0000);
+  box-shadow:0 0 22px rgba(255,23,68,.85)}
+.gamefinish.won{border-color:#00c853!important;
+  box-shadow:0 0 28px rgba(0,200,83,.85)!important}
+.gamefinish.lost{border-color:#ff1744!important;
+  box-shadow:0 0 28px rgba(255,23,68,.8)!important}
+.gamefinish .winname{color:#00a152;font-weight:900}
 .huroofq{border-color:#ffb300;box-shadow:0 12px 28px rgba(0,0,0,.24),
   0 0 20px rgba(255,193,7,.45)}
 /* لا تخطيط عرضي مفروض لغير أوكي: حتى لو دُوّر الجوال تبقى
