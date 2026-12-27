@@ -3758,7 +3758,7 @@ function refreshContactsSettings() {
   if (ui.tab === 'settings') renderSettings();
 }
 // صفحة الإعدادات ⚙️: كل ما ليس جهاتٍ بذاتها، بتحذيراته كما هي.
-const WEB_VERSION = 'v49'; // يوافق كاش sw.js ittisalna-v49
+const WEB_VERSION = 'v50'; // يوافق كاش sw.js ittisalna-v50
 // ===== تحديثات الويب (v36): شريط «يوجد تحديث جديد» =====
 // Service Worker الجديد يبقى waiting (لا skipWaiting تلقائي في sw.js)
 // فنعرض شريطًا عربيًا؛ «تحديث الآن» يرسل skip-waiting ثم controllerchange
@@ -3856,14 +3856,14 @@ async function checkWebUpdateManual() {
     feedbackToast('تعذّر التحقق من التحديثات، تحقق من الإنترنت');
   }
 }
-// ---------- v49 «حساب قابل للنقل» ----------
+// ---------- v49/v50 «حساب قابل للنقل» (دردشة + وسائط مختارة) ----------
 // نسخة مشفرة في Firebase (انظر protocol.js) تُفتح في أي جهاز برمز
 // نقل + رمز سري. التحديث التلقائي من الويب اختياري: يتطلب بقاء
 // الرمز السري في هذا المتصفح (localStorage، نفس مكان رمز الدعوة
 // نفسه أصلًا)؛ الافتراضي إيقافه وإعادة الحفظ يدويًا.
 function transferPayload() {
   return {
-    v: 1, code: myCode(), name: S.name || '',
+    v: 2, code: myCode(), name: S.name || '',
     contacts: S.contacts.map(c => {
       const r = presence[P.normalizeCode(c.code)] || {};
       return { name: c.name, code: P.normalizeCode(c.code),
@@ -3873,11 +3873,24 @@ function transferPayload() {
     blocked: (S.blocked || []).map(b =>
       ({ name: b.name, code: P.normalizeCode(b.code), ts: b.ts || 0 })),
     contactsOnly: !!S.contactsOnly,
+    groups: (S.groups || []).map(g => ({ groupId: g.groupId,
+      name: g.name, createdBy: g.createdBy, ts: g.ts || 0,
+      updatedTs: g.updatedTs || g.ts || 0, left: !!g.removed,
+      removed: !!g.removed,
+      members: (g.members || []).map(m =>
+        ({ name: m.name, code: P.normalizeCode(m.code) })) })),
     ts: Date.now(),
   };
 }
 const transferPayloadKey = () => {
-  const p = transferPayload(); delete p.ts; return JSON.stringify(p);
+  const p = transferPayload(); delete p.ts;
+  const raw = JSON.stringify(p) + '|' + JSON.stringify(S.chats || {})
+    + '|' + JSON.stringify(S.groupChats || {})
+    + '|' + JSON.stringify(S.transferMediaSelected || []);
+  let h = 5381;
+  for (let i = 0; i < raw.length; i++)
+    h = ((h << 5) + h + raw.charCodeAt(i)) >>> 0;
+  return raw.length + ':' + h.toString(36);
 };
 let transferAutoTimer = null;
 function maybeTransferAuto() {
@@ -3888,42 +3901,248 @@ function maybeTransferAuto() {
     try {
       const key = transferPayloadKey();
       if (key === S.transferPayloadKey) return;
-      if (await P.transferSave(S.transferCode, S.transferPin, transferPayload())) {
+      const result = await transferSaveFullLocal(
+        S.transferCode, S.transferPin, null);
+      if (result.ok) {
         S.transferTs = Date.now(); S.transferPayloadKey = key; save();
       }
     } catch (_) {}
-  }, 5000);
+  }, 120000); // دقيقتان: تحديث الدردشة دون إرهاق الحصة
+}
+// ---------- v50: دردشة أساسية + وسائط مختارة ----------
+const transferSelectedIds = () =>
+  new Set(Array.isArray(S.transferMediaSelected)
+    ? S.transferMediaSelected : []);
+async function listTransferMedia() {
+  const items = [];
+  const scan = async (list, conv, convLabel) => {
+    for (const m of list || []) {
+      const kind = m.kind === 'voice' ? 'voice'
+        : m.kind === 'media' ? m.mediaKind : '';
+      if (!kind) continue;
+      const blob = kind === 'voice' ? await voiceGet(m.id)
+        : await mediaGet(m.mediaId);
+      if (!blob || !blob.size) continue;
+      items.push({ msgId: m.id, conv, convLabel, kind,
+        mime: m.mime || blob.type || '', name: m.name || '',
+        size: blob.size, time: m.time || 0, thumb: m.thumb || '',
+        blob });
+    }
+  };
+  for (const [peer, list] of Object.entries(S.chats || {}))
+    await scan(list, peer, contactName(peer));
+  for (const [gid, list] of Object.entries(S.groupChats || {})) {
+    const g = groupById(gid);
+    await scan(list, 'G' + gid.toUpperCase(),
+      '👥 ' + (g ? g.name : 'مجموعة'));
+  }
+  return items.sort((a, b) => b.time - a.time);
+}
+function unifiedTransferMessage(m, peer, groupId, selected) {
+  const kind = m.kind === 'media' ? (m.mediaKind || 'document') : m.kind;
+  const o = { id: m.id, mine: !!m.mine, kind,
+    body: m.body || m.caption || '',
+    cardName: m.cardName || '', cardCode: m.cardCode || '',
+    time: m.time || 0, durationSec: m.duration || 0,
+    durationMs: m.durationMs || 0, status: m.status || '',
+    mediaId: m.mediaId || '', mime: m.mime || '',
+    fileName: m.name || '', size: m.size || 0,
+    width: m.width || 0, height: m.height || 0,
+    groupId: groupId || '',
+    senderCode: groupId ? (m.from || '')
+      : (m.mine ? myCode() : peer),
+    senderName: m.fromName || '',
+    action: m.event || '', targetCode: m.target || '',
+    targetName: m.targetName || '' };
+  if (m.thumb && m.thumb.length <= 40000) o.thumb = m.thumb;
+  if (['voice','photo','video','document'].includes(kind))
+    o.mediaSelected = selected.has(m.id);
+  return o;
+}
+function buildTransferChat(selected) {
+  const rows = [];
+  let total = 0;
+  const add = (conv, peer, groupId, list) => {
+    for (const m of list || []) {
+      if (!m.id) continue;
+      const o = unifiedTransferMessage(m, peer, groupId, selected);
+      const approx = JSON.stringify(o).length + 1;
+      rows.push({ conv, o, time: o.time, approx });
+      total += approx;
+    }
+  };
+  for (const [peer, list] of Object.entries(S.chats || {}))
+    add(peer, peer, '', list);
+  for (const [gid, list] of Object.entries(S.groupChats || {}))
+    add('G' + gid.toUpperCase(), '', gid, list);
+  let truncated = false;
+  if (total > P.TRANSFER_CHAT_CAP_BYTES) {
+    truncated = true;
+    rows.sort((a, b) => a.time - b.time);
+    while (total > P.TRANSFER_CHAT_CAP_BYTES && rows.length)
+      total -= rows.shift().approx;
+  }
+  const byConv = new Map();
+  for (const r of rows) {
+    if (!byConv.has(r.conv)) byConv.set(r.conv, []);
+    byConv.get(r.conv).push(r.o);
+  }
+  const conversations = [...byConv.entries()].map(([conv, messages]) => {
+    messages.sort((a, b) => a.time - b.time);
+    return conv.startsWith('G')
+      ? { groupId: conv.slice(1).toLowerCase(), messages }
+      : { peer: conv, messages };
+  });
+  return { v: 1, truncated, msgCount: rows.length, conversations };
+}
+async function transferSaveFullLocal(code, pin, onProgress) {
+  const selected = transferSelectedIds();
+  const chat = buildTransferChat(selected);
+  const chatBytes = new TextEncoder().encode(JSON.stringify(chat));
+  const mediaItems = [];
+  for (const it of await listTransferMedia()) {
+    if (!selected.has(it.msgId)) continue;
+    mediaItems.push({ meta: { msgId: it.msgId, conv: it.conv,
+        kind: it.kind, mime: it.mime, name: it.name },
+      bytes: new Uint8Array(await it.blob.arrayBuffer()) });
+  }
+  const payload = transferPayload();
+  payload.chat = { msgCount: chat.msgCount, truncated: chat.truncated };
+  // أجزاء محفوظة برمز سري سابق يجب إعادة رفعها عند تغيير الرمز
+  const fp = await P.sha256Hex('ittisalna-transfer-pinfp:'
+    + code + ':' + pin);
+  const force = S.transferPinFp !== fp;
+  const result = await P.transferSaveFull(code, pin, payload, chatBytes,
+    mediaItems, onProgress, force);
+  if (result.ok) S.transferPinFp = fp;
+  return result;
+}
+function transferProgressHtml(label) {
+  return '<p class="muted" id="transferProgressLabel">' + esc(label)
+    + '</p><progress id="transferProgressBar" max="100" value="0" '
+    + 'style="width:100%"></progress>';
+}
+function updateTransferProgress(done, total, label) {
+  const bar = $('#transferProgressBar');
+  const tv = $('#transferProgressLabel');
+  if (bar && total > 0) bar.value = Math.round(done * 100 / total);
+  if (tv) tv.textContent = (label || 'جارٍ العمل…')
+    + ' (' + done + '/' + total + ')';
+}
+async function showTransferMediaDialog() {
+  const items = await listTransferMedia();
+  const selected = transferSelectedIds();
+  const fmtDate = t => t ? new Date(t).toLocaleDateString('ar') : '';
+  const rows = items.map(it => {
+    const icon = it.kind === 'photo' ? '🖼️ صورة'
+      : it.kind === 'video' ? '🎬 فيديو'
+      : it.kind === 'voice' ? '🎤 صوتية'
+      : '📄 ' + (it.name || 'مستند');
+    const thumb = it.thumb
+      ? '<img src="data:image/jpeg;base64,' + it.thumb
+        + '" style="width:44px;height:44px;object-fit:cover;'
+        + 'border-radius:8px;vertical-align:middle" alt=""> '
+      : '';
+    return '<label class="checkrow">' + thumb
+      + '<input type="checkbox" class="transferMediaCheck" value="'
+      + esc(it.msgId) + '" data-size="' + it.size + '"'
+      + (selected.has(it.msgId) ? ' checked' : '') + '> <span>'
+      + esc(icon) + ' • ' + fmtSize(it.size) + '<br><small>'
+      + esc(it.convLabel) + ' • ' + fmtDate(it.time)
+      + '</small></span></label>';
+  }).join('');
+  openGroupModal('🖼️ اختيار الوسائط للنقل',
+    '<p class="muted">الدردشة تُنقل دائمًا. اختر الوسائط التي تريد '
+    + 'نقلها مع حسابك (صورة مهمة، فيديو، مستند، رسالة صوتية). '
+    + 'الحد الإجمالي للنسخة 100MB.</p>'
+    + '<p id="transferMediaTotal"></p>'
+    + '<div><button class="btn small alt" id="transferMediaAll">'
+    + 'تحديد الكل</button> <button class="btn small alt" '
+    + 'id="transferMediaNone">إلغاء التحديد</button></div>'
+    + '<div style="max-height:46vh;overflow:auto;margin-top:8px">'
+    + (rows || '<p class="muted">لا توجد وسائط في محادثاتك بعد.</p>')
+    + '</div>',
+    [{ label: 'حفظ الاختيار', fn: () => {
+      const checks = [...document.querySelectorAll(
+        '.transferMediaCheck:checked')];
+      const chatB = new TextEncoder().encode(JSON.stringify(
+        buildTransferChat(new Set(checks.map(c => c.value))))).length;
+      const sum = chatB
+        + checks.reduce((a, c) => a + Number(c.dataset.size), 0);
+      if (sum > P.TRANSFER_LIMIT_BYTES) {
+        alert('⚠️ المختار ' + fmtSize(sum)
+          + ' يتجاوز حد 100MB، قلّل الاختيار أولًا');
+        return;
+      }
+      S.transferMediaSelected = checks.map(c => c.value);
+      save(); closeGroupModal(); renderSettings();
+      alert('حُفظ اختيار الوسائط (' + checks.length
+        + ')، وسيُرفع مع النسخة');
+    } }]);
+  const chatBytes = new TextEncoder().encode(
+    JSON.stringify(buildTransferChat(selected))).length;
+  const refresh = () => {
+    const sum = [...document.querySelectorAll(
+      '.transferMediaCheck:checked')]
+      .reduce((a, c) => a + Number(c.dataset.size), 0);
+    const total = chatBytes + sum;
+    const over = total > P.TRANSFER_LIMIT_BYTES;
+    const el = $('#transferMediaTotal');
+    if (el) {
+      el.textContent = (over ? '⚠️ تجاوزت الحد! ' : '')
+        + 'الدردشة ' + fmtSize(chatBytes) + ' + الوسائط '
+        + fmtSize(sum) + ' = ' + fmtSize(total) + ' من 100MB'
+        + (over ? ' — قلّل الاختيار قبل الحفظ' : '');
+      el.style.color = over ? '#e57373' : '';
+      el.style.fontWeight = 'bold';
+    }
+  };
+  document.querySelectorAll('.transferMediaCheck').forEach(c =>
+    c.onchange = refresh);
+  const all = $('#transferMediaAll'), none = $('#transferMediaNone');
+  if (all) all.onclick = () => {
+    document.querySelectorAll('.transferMediaCheck')
+      .forEach(c => c.checked = true); refresh(); };
+  if (none) none.onclick = () => {
+    document.querySelectorAll('.transferMediaCheck')
+      .forEach(c => c.checked = false); refresh(); };
+  refresh();
 }
 function transferCardHtml() {
   const code = P.normalizeTransferCode(S.transferCode || '');
   const head = '<div class="card"><div><b>🔐 حسابي في أي جهاز</b></div>';
   const openBtn = '<button class="btn small alt" id="transferOpen">📂 فتح حساب موجود</button>';
   const note = '<div class="note">فتح الحساب نفسه في جهازين معًا ممكن، '
-    + 'وتصل الرسائل والمكالمات للجهازين غالبًا، لكن المحادثات تبقى '
-    + 'محلية في كل جهاز وقد تختلف بينهما.</div></div>';
+    + 'وتصل الرسائل والمكالمات للجهازين غالبًا. الدردشة تُنسخ مشفرة '
+    + 'وتُحدَّث تلقائيًا، والوسائط الجديدة لا تُضاف للنقل إلا إذا '
+    + 'اخترتها بنفسك.</div></div>';
+  const mediaBtn = '<button class="btn small alt" id="transferMedia">'
+    + '🖼️ اختيار الوسائط للنقل</button> ';
   if (!code) {
     return head
-      + '<div class="muted">احفظ حسابك (اسمك ورمز دعوتك وجهات اتصالك) '
-      + 'مشفرًا في السحابة، وافتحه بعدها في أي جهاز: جوال آخر، آيفون، '
-      + 'أو متصفح — برمز نقل ورمز سري تختاره. المحادثات لا تُنسخ.</div>'
+      + '<div class="muted">احفظ حسابك ودردشتك (اسمك ورمز دعوتك وجهات '
+      + 'اتصالك ومحادثاتك) مشفرة في السحابة، وافتحها بعدها في أي جهاز: '
+      + 'جوال آخر، آيفون، أو متصفح — برمز نقل ورمز سري تختاره. '
+      + 'الدردشة تُنقل دائمًا، والوسائط تختار منها ما تريد بحد 100MB.</div>'
       + '<div style="margin-top:8px"><button class="btn small" id="transferSave">'
-      + '💾 حفظ حسابي للنقل</button> ' + openBtn + '</div>' + note;
+      + '💾 حفظ حسابي للنقل</button> ' + mediaBtn + openBtn + '</div>' + note;
   }
   const when = S.transferTs
     ? ' (آخر حفظ: ' + new Date(S.transferTs).toLocaleString('ar') + ')' : '';
   return head
-    + '<div class="muted">✅ حسابك محفوظ مشفرًا' + when
+    + '<div class="muted">✅ حسابك ودردشتك محفوظة مشفرة' + when
     + '.<br>رمز النقل: <b dir="ltr">' + P.formatTransferCode(code) + '</b>'
     + '<br>⚠️ رمز النقل + رمزك السري معًا = حسابك كاملًا، فاحفظهما سرًا.</div>'
     + '<div style="margin-top:8px">'
     + '<button class="btn small" id="transferShow">📷 عرض الرمز والباركود</button> '
+    + mediaBtn
     + '<button class="btn small alt" id="transferRegen">🔄 رمز نقل جديد</button> '
     + '<button class="btn small alt" id="transferDelete">🗑️ حذف النسخة</button> '
     + openBtn + '</div>'
     + '<label class="muted" style="display:block;margin-top:8px">'
     + '<input type="checkbox" id="transferAuto"'
     + (S.transferAuto ? ' checked' : '')
-    + '> تحديث النسخة تلقائيًا من هذا المتصفح عند تغيّر جهاتي '
+    + '> تحديث النسخة تلقائيًا من هذا المتصفح عند تغيّر جهاتي أو محادثاتي '
     + '(يبقي رمزك السري محفوظًا في هذا المتصفح فقط)</label>'
     + note;
 }
@@ -3933,13 +4152,15 @@ function wireTransferCard() {
   on('#transferRegen', () => showTransferSaveDialog(true));
   on('#transferShow', showTransferCodeDialog);
   on('#transferOpen', () => showTransferRestoreDialog(''));
+  on('#transferMedia', () => showTransferMediaDialog());
   on('#transferDelete', async () => {
     if (!confirm('حذف نسخة حسابك المشفرة من السحابة؟\nلن تستطيع فتحه '
         + 'في جهاز آخر حتى تحفظه من جديد. حسابك هنا لا يتأثر.')) return;
     try {
-      if (await P.transferDelete(S.transferCode)) {
+      if (await P.transferDeleteAll(S.transferCode)) {
         S.transferCode = ''; S.transferPin = ''; S.transferAuto = false;
-        S.transferTs = 0; S.transferPayloadKey = ''; save();
+        S.transferTs = 0; S.transferPayloadKey = '';
+        S.transferPinFp = ''; S.transferMediaSelected = []; save();
         alert('حُذفت النسخة المشفرة من السحابة'); renderSettings();
       } else alert('تعذّر الحذف، تحقق من الإنترنت');
     } catch (_) { alert('تعذّر الحذف، تحقق من الإنترنت'); }
@@ -3980,14 +4201,28 @@ function showTransferSaveDialog(regenerate) {
       }
       const old = P.normalizeTransferCode(S.transferCode || '');
       const code = (!regenerate && old) ? old : P.generateTransferCode();
+      const autoOpt = !!$('#transferAutoOpt')?.checked;
+      $('#groupModalBody').innerHTML =
+        transferProgressHtml('جارٍ حفظ حسابك ودردشتك مشفرة…');
+      let result = null;
       try {
-        if (!await P.transferSave(code, pin, transferPayload()))
-          throw new Error('save');
-      } catch (_) { alert('تعذّر الحفظ، تحقق من الإنترنت وحاول مرة أخرى'); return; }
+        result = await transferSaveFullLocal(code, pin,
+          (done, total) => updateTransferProgress(done, total,
+            'حفظ الدردشة والوسائط المختارة'));
+      } catch (_) {}
+      if (!result || !result.ok) {
+        alert(result && result.error === 'over-limit'
+          ? '⚠️ تجاوزت النسخة حد 100MB: قلّل الوسائط المختارة من '
+            + '«اختيار الوسائط للنقل»'
+          : 'تعذّر الحفظ، تحقق من الإنترنت وحاول مرة أخرى');
+        closeGroupModal(); renderSettings(); return;
+      }
       if (regenerate && old && old !== code)
-        P.transferDelete(old).catch(() => {});
+        P.transferDeleteAll(old).catch(() => {});
+      if (result.chat && result.chat.truncated)
+        alert('ملاحظة: الدردشة طويلة جدًا، حُفظت أحدث الرسائل فقط');
       S.transferCode = code;
-      S.transferAuto = !!$('#transferAutoOpt')?.checked;
+      S.transferAuto = autoOpt;
       S.transferPin = S.transferAuto ? pin : '';
       S.transferTs = Date.now();
       S.transferPayloadKey = transferPayloadKey();
@@ -4034,35 +4269,48 @@ function showTransferRestoreDialog(prefilled) {
       if (!P.validTransferPin(pin)) {
         alert('أدخل رمزك السري كما حفظته (8 خانات فأكثر)'); return;
       }
-      let payload = null;
-      try { payload = await P.transferFetch(code, pin); } catch (_) {}
-      if (!payload) {
+      $('#groupModalBody').innerHTML =
+        transferProgressHtml('جارٍ فتح حسابك وتنزيل دردشتك…');
+      let full = null;
+      try {
+        full = await P.transferFetchFull(code, pin,
+          (done, total) => updateTransferProgress(done, total,
+            'تنزيل الدردشة والوسائط المختارة'));
+      } catch (_) {}
+      if (!full || !full.payload) {
         alert('الرمز السري غير صحيح، أو لا توجد نسخة بهذا الرمز');
-        return;
+        closeGroupModal(); return;
       }
-      confirmTransferRestore(payload, code, pin);
+      confirmTransferRestore(full, code, pin);
     } },
     { label: '📷 مسح الباركود', cls: 'alt', fn: () => {
       closeGroupModal(); startScan();
     } }]);
 }
-function confirmTransferRestore(payload, code, pin) {
+function confirmTransferRestore(full, code, pin) {
+  const payload = full.payload;
   const name = String(payload.name || '');
   const count = Array.isArray(payload.contacts) ? payload.contacts.length : 0;
   const same = P.normalizeCode(payload.code || '') === myCode();
   openGroupModal('فتح حساب «' + name + '»؟',
     '<p class="muted">وُجد حساب باسم «' + esc(name) + '» وفيه ' + count
-    + ' من جهات الاتصال.'
-    + (same ? '<br>هذا حسابك الحالي نفسه؛ ستُحدَّث جهاتك منه.'
+    + ' من جهات الاتصال'
+    + (payload.chat ? ' و' + (payload.chat.msgCount || 0)
+        + ' رسالة دردشة و'
+        + ((payload.chat.media || []).length) + ' من الوسائط المختارة.'
+      : ' (نسخة قديمة بلا دردشة).')
+    + (same ? '<br>هذا حسابك الحالي نفسه؛ ستُحدَّث جهاتك ودردشتك منه.'
       : '<br>سيصبح هذا الجهاز بحساب «' + esc(name)
-        + '» بدل حسابك الحالي، وتبقى محادثات هذا الجهاز كما هي.')
+        + '» بدل حسابك الحالي، وتُدمج الدردشة المنقولة مع محادثات '
+        + 'هذا الجهاز.')
     + '<br>«دمج» يبقي جهات هذا الجهاز ويضيف جهات الحساب، و«استبدال» '
     + 'يجعل جهاتك جهاتِ الحساب فقط.</p>',
-    [{ label: 'دمج الجهات', fn: () => applyTransferRestore(payload, code, pin, true) },
+    [{ label: 'دمج الجهات', fn: () => applyTransferRestore(full, code, pin, true) },
      { label: 'استبدال الجهات', cls: 'alt',
-       fn: () => applyTransferRestore(payload, code, pin, false) }]);
+       fn: () => applyTransferRestore(full, code, pin, false) }]);
 }
-function applyTransferRestore(payload, code, pin, merge) {
+async function applyTransferRestore(full, code, pin, merge) {
+  const payload = full.payload;
   const newCode = P.normalizeCode(payload.code || '');
   const name = String(payload.name || '').trim();
   if (newCode.length !== 10 || !name) {
@@ -4093,7 +4341,93 @@ function applyTransferRestore(payload, code, pin, merge) {
   S.blocked = P.normalizeBlockedList([...blockedByCode.values()], newCode);
   if (typeof payload.contactsOnly === 'boolean')
     S.contactsOnly = payload.contactsOnly;
+  // المجموعات: اتحاد بمعرّف المجموعة، نسخة الحساب تغلب
+  if (Array.isArray(payload.groups)) {
+    const byGid = new Map((S.groups || []).map(g => [g.groupId, g]));
+    for (const g of payload.groups) {
+      const clean = P.normalizeGroup({ ...g,
+        removed: g.removed === true || g.left === true });
+      if (clean) byGid.set(clean.groupId, clean);
+    }
+    S.groups = [...byGid.values()];
+    for (const g of S.groups)
+      if (!Array.isArray(S.groupChats[g.groupId]))
+        S.groupChats[g.groupId] = [];
+  }
+  // الدردشة: دمج بمعرّف الرسالة، والوسائط المختارة إلى IndexedDB،
+  // وغير المختارة عنصر «غير منقولة»
+  if (full.chatBytes) {
+    try {
+      const chat = JSON.parse(new TextDecoder().decode(full.chatBytes));
+      const mediaByMsg = new Map((full.media || [])
+        .map(x => [x.meta.msgId, x]));
+      for (const conv of chat.conversations || []) {
+        const gid = conv.groupId || '';
+        const list = gid ? groupChatOf(gid) : chatOf(conv.peer);
+        const byId = new Map(list.map(m => [m.id, m]));
+        for (const mo of conv.messages || []) {
+          const got = mediaByMsg.get(mo.id);
+          if (got) {
+            const blob = new Blob([got.bytes],
+              { type: got.meta.mime || 'application/octet-stream' });
+            if (mo.kind === 'voice') await voicePut(mo.id, blob);
+            else if (mo.mediaId) {
+              await mediaPut(mo.mediaId, blob);
+              delete mediaUrls[mo.mediaId];
+            }
+          }
+          const existing = byId.get(mo.id);
+          if (existing) {
+            if (got && ['not_transferred','receiving']
+                .includes(existing.status))
+              existing.status = existing.kind === 'media'
+                ? 'done' : 'done';
+            continue;
+          }
+          const isMedia = ['photo','video','document'].includes(mo.kind);
+          const m = { id: mo.id, mine: !!mo.mine, time: mo.time || 0,
+            read: true };
+          if (gid) { m.groupId = gid; m.from = mo.senderCode || '';
+            m.fromName = mo.senderName || '';
+            m.ackedBy = []; m.readBy = []; }
+          else m.peer = P.normalizeCode(conv.peer);
+          if (isMedia) {
+            Object.assign(m, { kind: 'media', mediaKind: mo.kind,
+              mediaId: mo.mediaId || '', mime: mo.mime || '',
+              name: mo.fileName || '', size: mo.size || 0, chunks: 0,
+              width: mo.width || 0, height: mo.height || 0,
+              durationMs: mo.durationMs || 0, caption: mo.body || '',
+              thumb: mo.thumb || '', received: 0,
+              status: got ? 'done' : 'not_transferred' });
+          } else if (mo.kind === 'voice') {
+            Object.assign(m, { kind: 'voice',
+              duration: mo.durationSec || 0,
+              status: got ? 'done' : 'not_transferred' });
+          } else if (mo.kind === 'contact') {
+            Object.assign(m, { kind: 'contact',
+              cardName: mo.cardName || '', cardCode: mo.cardCode || '' });
+          } else if (mo.kind === 'system') {
+            Object.assign(m, { kind: 'system', body: mo.body || '',
+              event: mo.action || '', target: mo.targetCode || '',
+              targetName: mo.targetName || '' });
+          } else {
+            Object.assign(m, { kind: 'text', body: mo.body || '',
+              status: mo.mine
+                ? (['read','delivered'].includes(mo.status)
+                    ? mo.status : 'sent') : 'received' });
+          }
+          list.push(m); byId.set(m.id, m);
+        }
+        list.sort((a, b) => a.time - b.time);
+      }
+      if (payload.chat && Array.isArray(payload.chat.media))
+        S.transferMediaSelected =
+          payload.chat.media.map(x => x.msgId);
+    } catch (_) { alert('فُتح الحساب، لكن تعذّر دمج الدردشة المنقولة'); }
+  }
   S.transferCode = code;
+  S.transferPinFp = await P.sha256Hex(
+    'ittisalna-transfer-pinfp:' + code + ':' + pin);
   S.transferAuto = false; S.transferPin = '';
   S.transferTs = Date.now();
   S.transferPayloadKey = transferPayloadKey();
@@ -4417,6 +4751,8 @@ function mediaHtml(m) {
     info.push('جارٍ الاستلام ' + Math.round((m.received || 0) / Math.max(1, m.chunks) * 100) + '%');
   if (m.mine && m.progress != null && m.status === 'pending')
     info.push('جارٍ الإرسال ' + m.progress + '%');
+  if (m.status === 'not_transferred')
+    info.push('📦 غير منقولة (لم تُختر للنقل)');
   return inner
     + (m.caption ? `<div>${linkify(m.caption)}</div>` : '')
     + (info.length ? `<div class="muted">${info.join(' • ')}</div>` : '')
@@ -4465,7 +4801,9 @@ function renderChat() {
     ${m.kind === 'contact' ? contactCardHtml(m)
       : m.kind === 'media' ? mediaHtml(m)
       : m.kind === 'voice'
-      ? (m.status === 'receiving' ? '🎤 جارٍ استلام رسالة صوتية…'
+      ? (m.status === 'not_transferred'
+          ? '🎤 رسالة صوتية 📦 غير منقولة (لم تُختر للنقل)'
+        : m.status === 'receiving' ? '🎤 جارٍ استلام رسالة صوتية…'
         : `<button class="btn small alt" data-play="${m.id}">▶ تشغيل</button> 🎤 ${m.duration || ''} ث${m.mine && m.progress != null && m.status==='pending' ? ' • جارٍ الإرسال ' + m.progress + '%' : ''}`)
       : linkify(m.body || '')}
     <div class="meta">${fmtTime(m.time)} ${m.mine ? esc(group ? P.groupStatusLabel(m) : P.chatStatusLabel(m)) : ''}</div>

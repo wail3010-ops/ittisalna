@@ -338,6 +338,209 @@ export async function transferDelete(codeNorm) {
   return res.ok;
 }
 
+// ---- v50: نقل الدردشة أساسيًا + وسائط يختارها صاحب الحساب ----
+// الدردشة (نص/بيانات وصفية) تُنسخ دائمًا، والوسائط المختارة فقط.
+// تُجزّأ البايتات إلى مستندات backup/chat_<hash>_<i> و
+// backup/media_<hash>_<i> (500KB نصًا صافيًا للمستند، فيبقى بعد
+// base64 والتشفير دون حد Firestore ‏1MiB)، كل مستند مشفر AES-GCM
+// بنفس مفتاح النقل وIV عشوائي وAAD = hash + ":" + اسم المستند.
+// أسماء المستندات من هاش المحتوى: إعادة الحفظ لا ترفع ما لم يتغير.
+// ترتيب الالتزام: الدردشة والوسائط أولًا، ومستند account أخيرًا
+// يحمل الفهرس؛ فشل في المنتصف لا يفسد النسخة السابقة. بعد النجاح
+// تُحذف المستندات القديمة غير المشار إليها (أفضل جهد).
+export const TRANSFER_LIMIT_BYTES = 100 * 1024 * 1024;
+export const TRANSFER_CHUNK_BYTES = 500 * 1024;
+export const TRANSFER_CHAT_CAP_BYTES = 8 * 1024 * 1024;
+export const transferChunkCount = size =>
+  Math.max(1, Math.ceil(size / TRANSFER_CHUNK_BYTES));
+async function sha256HexBytes(bytes) {
+  const d = await subtle.digest('SHA-256', bytes);
+  return [...new Uint8Array(d)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+function transferNamedDocUrl(hash, name) {
+  return FIRESTORE_BASE + '/users/transfer_' + hash
+    + '/backup/' + name + '?key=' + FIRESTORE_API_KEY;
+}
+async function transferEncryptDoc(hash, key, name, bytes) {
+  const iv = new Uint8Array(12);
+  globalThis.crypto.getRandomValues(iv);
+  const ct = new Uint8Array(await subtle.encrypt(
+    { name: 'AES-GCM', iv, tagLength: 128,
+      additionalData: enc.encode(hash + ':' + name) }, key, bytes));
+  return { fields: {
+    v: { integerValue: '2' },
+    iv: { stringValue: b64encode(iv) },
+    ct: { stringValue: b64encode(ct) },
+    ts: { integerValue: String(Date.now()) },
+  } };
+}
+async function transferDecryptDoc(hash, key, name, fields) {
+  const plain = await subtle.decrypt(
+    { name: 'AES-GCM', iv: b64decode(fields.iv?.stringValue || ''),
+      tagLength: 128, additionalData: enc.encode(hash + ':' + name) },
+    key, b64decode(fields.ct?.stringValue || ''));
+  return new Uint8Array(plain);
+}
+async function transferDocExists(hash, name) {
+  try {
+    const res = await fetch(transferNamedDocUrl(hash, name));
+    return res.ok;
+  } catch (_) { return false; }
+}
+async function transferListDocNames(hash) {
+  const names = [];
+  let pageToken = '';
+  for (let page = 0; page < 20; page++) {
+    const url = FIRESTORE_BASE + '/users/transfer_' + hash
+      + '/backup?pageSize=1000&key=' + FIRESTORE_API_KEY
+      + (pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : '');
+    const res = await fetch(url);
+    if (!res.ok) return names;
+    const data = await res.json();
+    for (const d of data.documents || [])
+      names.push(String(d.name || '').split('/').pop());
+    pageToken = data.nextPageToken || '';
+    if (!pageToken) break;
+  }
+  return names;
+}
+async function transferDeleteNamed(hash, name) {
+  try {
+    const res = await fetch(transferNamedDocUrl(hash, name),
+      { method: 'DELETE' });
+    return res.ok;
+  } catch (_) { return false; }
+}
+/** حذف كل مستندات النسخة (حساب + دردشة + وسائط). */
+export async function transferDeleteAll(codeNorm) {
+  const hash = await transferDocHash(codeNorm);
+  const names = await transferListDocNames(hash);
+  if (!names.length) return transferDelete(codeNorm);
+  let ok = true;
+  for (const name of names)
+    if (!await transferDeleteNamed(hash, name)) ok = false;
+  return ok;
+}
+/**
+ * حفظ كامل: payload حساب v2، chatBytes بايتات JSON الدردشة،
+ * mediaItems [{meta, bytes}] للوسائط المختارة فقط.
+ * onProgress(doneDocs, totalDocs). يعيد {ok, chat} حيث chat فهرس
+ * الدردشة/الوسائط كما حُفظ في مستند الحساب، أو {ok:false,error}.
+ */
+export async function transferSaveFull(codeNorm, pin, payload, chatBytes,
+    mediaItems, onProgress, forceChunks = false) {
+  const hash = await transferDocHash(codeNorm);
+  const key = await transferKey(pin, codeNorm, TRANSFER_ITERATIONS);
+  const chatSha = await sha256HexBytes(chatBytes);
+  const chatPrefix = 'chat_' + chatSha.slice(0, 24);
+  const chatChunks = transferChunkCount(chatBytes.length);
+  const mediaMeta = [];
+  const uploads = []; // {name, bytes}
+  for (let i = 0; i < chatChunks; i++)
+    uploads.push({ name: chatPrefix + '_' + i, bytes: chatBytes.subarray(
+      i * TRANSFER_CHUNK_BYTES, (i + 1) * TRANSFER_CHUNK_BYTES) });
+  let mediaBytes = 0;
+  for (const item of mediaItems) {
+    const sha = await sha256HexBytes(item.bytes);
+    const prefix = 'media_' + sha.slice(0, 24);
+    const chunks = transferChunkCount(item.bytes.length);
+    mediaMeta.push({ ...item.meta, size: item.bytes.length, sha256: sha,
+      docPrefix: prefix, chunks });
+    mediaBytes += item.bytes.length;
+    for (let i = 0; i < chunks; i++)
+      uploads.push({ name: prefix + '_' + i, bytes: item.bytes.subarray(
+        i * TRANSFER_CHUNK_BYTES, (i + 1) * TRANSFER_CHUNK_BYTES) });
+  }
+  const totalBytes = chatBytes.length + mediaBytes;
+  if (totalBytes > TRANSFER_LIMIT_BYTES)
+    return { ok: false, error: 'over-limit', totalBytes };
+  // تخطي المستندات الموجودة بنفس المحتوى (هاش الاسم يضمنه)
+  const keep = new Set(['account']);
+  let done = 0;
+  for (const up of uploads) {
+    keep.add(up.name);
+    if (forceChunks || !await transferDocExists(hash, up.name)) {
+      const body = await transferEncryptDoc(hash, key, up.name, up.bytes);
+      const res = await fetch(transferNamedDocUrl(hash, up.name), {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body) });
+      if (!res.ok) return { ok: false, error: 'upload', totalBytes };
+    }
+    done++;
+    if (onProgress) onProgress(done, uploads.length + 1);
+  }
+  const chat = { docPrefix: chatPrefix, chunks: chatChunks,
+    size: chatBytes.length, sha256: chatSha,
+    msgCount: payload.chat?.msgCount || 0,
+    truncated: !!payload.chat?.truncated,
+    media: mediaMeta, totalBytes };
+  const fullPayload = { ...payload, v: 2, chat };
+  const iv = new Uint8Array(12);
+  globalThis.crypto.getRandomValues(iv);
+  const ct = new Uint8Array(await subtle.encrypt(
+    { name: 'AES-GCM', iv, tagLength: 128,
+      additionalData: enc.encode(hash) },
+    key, enc.encode(JSON.stringify(fullPayload))));
+  const res = await fetch(transferDocUrl(hash), {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fields: {
+      v: { integerValue: '2' },
+      iter: { integerValue: String(TRANSFER_ITERATIONS) },
+      iv: { stringValue: b64encode(iv) },
+      ct: { stringValue: b64encode(ct) },
+      ts: { integerValue: String(Date.now()) },
+    } }) });
+  if (!res.ok) return { ok: false, error: 'upload', totalBytes };
+  if (onProgress) onProgress(uploads.length + 1, uploads.length + 1);
+  // تنظيف مستندات الجيل السابق غير المشار إليها (أفضل جهد)
+  try {
+    for (const name of await transferListDocNames(hash))
+      if (!keep.has(name)) await transferDeleteNamed(hash, name);
+  } catch (_) {}
+  return { ok: true, chat, totalBytes };
+}
+/**
+ * جلب كامل: يعيد {payload, chatBytes|null, media:[{meta,bytes}]}
+ * أو يرمي عند رمز سري خاطئ/تلف. نسخ v1 (بلا دردشة) تعيد
+ * chatBytes=null وmedia=[].
+ */
+export async function transferFetchFull(codeNorm, pin, onProgress) {
+  const payload = await transferFetch(codeNorm, pin);
+  if (!payload || !payload.chat || !payload.chat.docPrefix)
+    return { payload, chatBytes: null, media: [] };
+  const hash = await transferDocHash(codeNorm);
+  const key = await transferKey(pin, codeNorm, TRANSFER_ITERATIONS);
+  const meta = payload.chat;
+  const mediaMeta = Array.isArray(meta.media) ? meta.media : [];
+  const totalDocs = (meta.chunks || 0)
+    + mediaMeta.reduce((a, m) => a + (m.chunks || 0), 0);
+  let done = 0;
+  const fetchChunks = async (prefix, chunks, size, sha) => {
+    const out = new Uint8Array(size);
+    for (let i = 0; i < chunks; i++) {
+      const name = prefix + '_' + i;
+      const res = await fetch(transferNamedDocUrl(hash, name));
+      if (!res.ok) throw new Error('missing-doc');
+      const plain = await transferDecryptDoc(hash, key, name,
+        (await res.json()).fields || {});
+      out.set(plain.subarray(0, Math.min(plain.length,
+        size - i * TRANSFER_CHUNK_BYTES)), i * TRANSFER_CHUNK_BYTES);
+      done++;
+      if (onProgress) onProgress(done, totalDocs);
+    }
+    if (sha && await sha256HexBytes(out) !== sha)
+      throw new Error('hash-mismatch');
+    return out;
+  };
+  const chatBytes = await fetchChunks(meta.docPrefix, meta.chunks,
+    meta.size, meta.sha256);
+  const media = [];
+  for (const m of mediaMeta)
+    media.push({ meta: m, bytes: await fetchChunks(m.docPrefix,
+      m.chunks, m.size, m.sha256) });
+  return { payload, chatBytes, media };
+}
+
 // نفس الوسيط المجاني الذي يستخدمه أندرويد عبر TLS على 8883،
 // لكن عبر WebSocket آمن (wss) كما يلزم للمتصفح: المنفذ 8084 والمسار /mqtt.
 export const BROKER_WSS_URL = 'wss://broker.emqx.io:8084/mqtt';
