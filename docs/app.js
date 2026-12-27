@@ -24,7 +24,8 @@ let S = JSON.parse(localStorage.getItem(LS) || 'null') || {
   directoryAlerts:[], directoryPendingClear:false, contactsOnly:false,
   groups:[], groupChats:{}, groupInvites:[], groupHandled:{}, groupOutbox:[],
   pendingRejects:[], games:{}, gameScores:{}, gameSound:true,
-  feedbackQueue:[], feedbackLast:0, feedbackDayStart:0, feedbackDayCount:0
+  feedbackQueue:[], feedbackLast:0, feedbackDayStart:0, feedbackDayCount:0,
+  locShare:false, locRecipients:[], sosRecipients:[], locReceived:{}
 };
 const save = () => { localStorage.setItem(LS, JSON.stringify(S)); if (typeof maybeTransferAuto === 'function') maybeTransferAuto(); };
 if (!S.code) { S.code = P.generateCode(); save(); }
@@ -42,6 +43,11 @@ if (typeof S.feedbackLast !== 'number') S.feedbackLast = 0;
 if (typeof S.feedbackDayStart !== 'number') S.feedbackDayStart = 0;
 if (typeof S.feedbackDayCount !== 'number') S.feedbackDayCount = 0;
 const myCode = () => P.normalizeCode(S.code);
+// v51 موقع العائلة: مطفأ افتراضيًا، لا يُرسل شيء إلا بتفعيل المستخدم
+if (typeof S.locShare !== 'boolean') S.locShare = false;
+if (!Array.isArray(S.locRecipients)) S.locRecipients = [];
+if (!Array.isArray(S.sosRecipients)) S.sosRecipients = [];
+if (!S.locReceived || typeof S.locReceived !== 'object') S.locReceived = {};
 // الحظر محلي فقط (localStorage): قائمة [{code,name,ts}] لا تُرسل لأحد
 S.blocked = P.normalizeBlockedList(S.blocked, myCode());
 const isBlocked = code => P.isBlockedCode(S.blocked, code);
@@ -760,7 +766,9 @@ async function handleMqttMessage(topic, payload, retained) {
   if (coAction !== 'allow') {
     await handleContactsOnlyBlocked(msg, from, fromName, coAction); return;
   }
-  if (msg.type === 'typing') handleTyping(from, msg);
+  if (msg.type === 'location' || msg.type === 'location_stop'
+      || msg.type === 'sos') handleLocationMsg(msg, from, fromName);
+  else if (msg.type === 'typing') handleTyping(from, msg);
   else if (msg.type === 'contact' || msg.type === 'media' || msg.type === 'media_req'
       || (msg.type && msg.type.startsWith('chat'))) handleChat(msg, from, fromName);
   else if (msg.type === 'add_request') handleAddRequest(from, fromName, msg.ts || Date.now());
@@ -3758,7 +3766,7 @@ function refreshContactsSettings() {
   if (ui.tab === 'settings') renderSettings();
 }
 // صفحة الإعدادات ⚙️: كل ما ليس جهاتٍ بذاتها، بتحذيراته كما هي.
-const WEB_VERSION = 'v50'; // يوافق كاش sw.js ittisalna-v50
+const WEB_VERSION = 'v51'; // يوافق كاش sw.js ittisalna-v51
 // ===== تحديثات الويب (v36): شريط «يوجد تحديث جديد» =====
 // Service Worker الجديد يبقى waiting (لا skipWaiting تلقائي في sw.js)
 // فنعرض شريطًا عربيًا؛ «تحديث الآن» يرسل skip-waiting ثم controllerchange
@@ -3873,6 +3881,9 @@ function transferPayload() {
     blocked: (S.blocked || []).map(b =>
       ({ name: b.name, code: P.normalizeCode(b.code), ts: b.ts || 0 })),
     contactsOnly: !!S.contactsOnly,
+    locShare: !!S.locShare,
+    locRecipients: (S.locRecipients || []).map(c => P.normalizeCode(c)),
+    sosRecipients: (S.sosRecipients || []).map(c => P.normalizeCode(c)),
     groups: (S.groups || []).map(g => ({ groupId: g.groupId,
       name: g.name, createdBy: g.createdBy, ts: g.ts || 0,
       updatedTs: g.updatedTs || g.ts || 0, left: !!g.removed,
@@ -4341,6 +4352,11 @@ async function applyTransferRestore(full, code, pin, merge) {
   S.blocked = P.normalizeBlockedList([...blockedByCode.values()], newCode);
   if (typeof payload.contactsOnly === 'boolean')
     S.contactsOnly = payload.contactsOnly;
+    if ('locShare' in payload) S.locShare = !!payload.locShare;
+    if (Array.isArray(payload.locRecipients))
+      S.locRecipients = payload.locRecipients.map(c => P.normalizeCode(c));
+    if (Array.isArray(payload.sosRecipients))
+      S.sosRecipients = payload.sosRecipients.map(c => P.normalizeCode(c));
   // المجموعات: اتحاد بمعرّف المجموعة، نسخة الحساب تغلب
   if (Array.isArray(payload.groups)) {
     const byGid = new Map((S.groups || []).map(g => [g.groupId, g]));
@@ -4442,6 +4458,182 @@ async function applyTransferRestore(full, code, pin, merge) {
   render();
   alert('أهلًا بعودتك ' + name + ' 👋 فُتح حسابك في هذا الجهاز');
 }
+// ---------- v51 «موقع العائلة» (اختياري، مطفأ افتراضيًا) ----------
+// لا يُرسل أي موقع إلا بعد تفعيل المستخدم واختياره المستلمين.
+// المشاركة المستمرة في الويب تعمل والصفحة مفتوحة فقط (قيود المتصفح).
+let locWatchId = null, locLastSentAt = 0, locLastSent = null;
+const mapsUrl = (lat, lng) =>
+  `https://www.openstreetmap.org/?mlat=${lat.toFixed(6)}&mlon=${lng.toFixed(6)}#map=16/${lat.toFixed(6)}/${lng.toFixed(6)}`;
+const locationText = loc =>
+  '📍 موقعي الآن:\n' + mapsUrl(loc.coords.latitude, loc.coords.longitude);
+function agoLabel(ts) {
+  const d = Date.now() - ts;
+  if (d < 60000) return 'الآن';
+  if (d < 3600000) return 'قبل ' + Math.max(1, Math.floor(d / 60000)) + ' دقيقة';
+  if (d < 86400000) return 'قبل ' + Math.floor(d / 3600000) + ' ساعة';
+  return 'قبل ' + Math.floor(d / 86400000) + ' يوم';
+}
+function getLocationOnce() {
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation) {
+      reject(new Error('المتصفح لا يدعم تحديد الموقع')); return;
+    }
+    navigator.geolocation.getCurrentPosition(resolve, err => {
+      reject(new Error(err && err.code === 1
+        ? 'رفضت إذن الموقع، فلم يُرسل شيء'
+        : 'تعذّر تحديد الموقع الآن، جرّب في مكان مفتوح'));
+    }, { enableHighAccuracy:true, timeout:20000, maximumAge:120000 });
+  });
+}
+function sendLocationTo(code, loc, sos = false) {
+  sendInbox(code, { type: sos ? 'sos' : 'location',
+    lat: loc.coords.latitude, lng: loc.coords.longitude,
+    acc: loc.coords.accuracy || 0, locTs: loc.timestamp || Date.now() });
+  if (sos) maybeClosedAppPush(code, 'call');
+}
+function refreshLocationSharing() {
+  const want = S.locShare && (S.locRecipients || []).length
+    && navigator.geolocation;
+  if (want && locWatchId === null) {
+    locWatchId = navigator.geolocation.watchPosition(loc => {
+      const now = Date.now();
+      if (now - locLastSentAt < 4 * 60000 && locLastSent) return;
+      locLastSentAt = now; locLastSent = loc;
+      for (const code of S.locRecipients) sendLocationTo(code, loc);
+    }, () => {}, { enableHighAccuracy:false, maximumAge:60000 });
+  } else if (!want && locWatchId !== null) {
+    navigator.geolocation.clearWatch(locWatchId);
+    locWatchId = null;
+  }
+}
+function handleLocationMsg(msg, from, fromName) {
+  if (!isContact(from) || isBlocked(from)) return;
+  if (msg.type === 'location_stop') {
+    delete S.locReceived[from]; save();
+    if (ui.tab === 'settings') renderSettings();
+    return;
+  }
+  const lat = Number(msg.lat), lng = Number(msg.lng);
+  if (!isFinite(lat) || !isFinite(lng)
+      || Math.abs(lat) > 90 || Math.abs(lng) > 180) return;
+  S.locReceived[from] = { name: fromName, lat, lng,
+    acc: Number(msg.acc) || 0,
+    time: msg.locTs || msg.ts || Date.now(),
+    sos: msg.type === 'sos' };
+  save();
+  if (msg.type === 'sos') {
+    notify('🆘 طوارئ: ' + fromName,
+      'أرسل تنبيه طوارئ مع موقعه — افتح الإعدادات ← موقع العائلة');
+    alert('🆘 طوارئ من ' + fromName
+      + '\nأرسل موقعه. افتح الإعدادات ← موقع العائلة لعرضه والاتصال به.');
+  }
+  if (ui.tab === 'settings') renderSettings();
+}
+async function sendMyLocationToChat() {
+  try {
+    const loc = await getLocationOnce();
+    const text = locationText(loc);
+    if (ui.chatGroup) {
+      const g = groupById(ui.chatGroup);
+      if (g && !g.removed) sendGroupText(g, text);
+    } else if (ui.chatPeer && !isBlocked(ui.chatPeer)) {
+      sendText(ui.chatPeer, text);
+    }
+  } catch (e) { alert(e.message); }
+}
+function sosRecipientsWeb() {
+  if ((S.sosRecipients || []).length) return S.sosRecipients;
+  if ((S.locRecipients || []).length) return S.locRecipients;
+  return S.contacts.map(c => c.code);
+}
+async function sendSosWeb() {
+  if (!confirm('🆘 إرسال تنبيه طوارئ مع موقعك إلى العائلة المختارين؟'))
+    return;
+  const to = sosRecipientsWeb();
+  if (!to.length) { alert('لا توجد جهات لإرسال الطوارئ إليها'); return; }
+  try {
+    const loc = await getLocationOnce();
+    for (const code of to) {
+      sendLocationTo(code, loc, true);
+      sendText(code, '🆘 طوارئ! أحتاج مساعدة. ' + locationText(loc));
+    }
+    alert('أُرسل تنبيه الطوارئ وموقعك إلى ' + to.length + ' من العائلة');
+  } catch (e) {
+    for (const code of to)
+      sendText(code, '🆘 طوارئ! أحتاج مساعدة. (تعذّر تحديد موقعي)');
+    alert('أُرسل تنبيه الطوارئ دون موقع: ' + e.message);
+  }
+}
+function pickRecipientsWeb(share) {
+  if (!S.contacts.length) { alert('أضف أفراد العائلة أولًا'); return; }
+  const current = share ? S.locRecipients : S.sosRecipients;
+  const lines = S.contacts.map((c, i) =>
+    (i + 1) + ') ' + c.name
+    + (current.includes(P.normalizeCode(c.code)) ? ' ✓' : '')).join('\n');
+  const answer = prompt((share
+    ? 'من يرى موقعك؟ اكتب أرقامهم مفصولة بفواصل:\n'
+    : 'من يستلم تنبيه الطوارئ؟ اكتب أرقامهم مفصولة بفواصل (فارغ = الكل):\n')
+    + lines, '');
+  if (answer === null) return;
+  const chosen = answer.split(/[,\s،]+/).map(x => parseInt(x, 10))
+    .filter(i => i >= 1 && i <= S.contacts.length)
+    .map(i => P.normalizeCode(S.contacts[i - 1].code));
+  if (share) {
+    if (!chosen.length) { alert('اختر شخصًا واحدًا على الأقل'); return; }
+    S.locRecipients = [...new Set(chosen)];
+    getLocationOnce().then(loc => {
+      S.locShare = true; save(); refreshLocationSharing();
+      for (const code of S.locRecipients) sendLocationTo(code, loc);
+      alert('بدأت مشاركة موقعك والصفحة مفتوحة. '
+        + 'إغلاق الصفحة يوقف التحديث.');
+      renderSettings();
+    }).catch(e => { S.locShare = false; save(); alert(e.message);
+      renderSettings(); });
+  } else {
+    S.sosRecipients = [...new Set(chosen)]; save(); renderSettings();
+  }
+}
+function locationCardHtml() {
+  const received = Object.entries(S.locReceived || {})
+    .sort((a, b) => (b[1].time || 0) - (a[1].time || 0));
+  const rows = received.map(([code, r]) => {
+    const stale = Date.now() - r.time > 30 * 60000;
+    return `<div class="muted">${r.sos ? '🆘' : '📍'} <b>${esc(r.name || contactName(code))}</b>
+      — آخر تحديث: ${agoLabel(r.time)}${stale ? ' (قديم)' : ''}
+      <a href="${mapsUrl(r.lat, r.lng)}" target="_blank" rel="noopener">🗺️ الخريطة</a></div>`;
+  }).join('');
+  return `<div class="card">
+    <div><b>📍 موقع العائلة</b></div>
+    <div class="muted">شارك موقعك مع من تختارهم فقط ليطمئنوا عليك.
+    مطفأ افتراضيًا، ولا يُرسل شيء إلا بتفعيلك، والموقع مشفر.
+    في الويب تعمل المشاركة والصفحة مفتوحة فقط.</div>
+    <div class="muted">${S.locShare
+      ? '🟢 مشاركة موقعي مفعّلة مع ' + S.locRecipients.length
+      : '⚪ مشاركة موقعي مطفأة'}</div>
+    <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">
+      <button class="btn small ${S.locShare ? 'danger' : ''}" id="locToggle">
+        ${S.locShare ? 'إيقاف مشاركة موقعي فورًا' : '📍 مشاركة موقعي مع العائلة'}</button>
+      <button class="btn small alt" id="locSosPick">🆘 مستلمو الطوارئ</button>
+      <button class="btn small danger" id="locSos">🆘 طوارئ</button>
+    </div>
+    <div style="margin-top:8px"><b>من يشارك موقعه معي</b>
+    ${rows || '<div class="muted">لا أحد يشارك موقعه معك بعد.</div>'}</div>
+  </div>`;
+}
+function wireLocationCard() {
+  const t = $('#locToggle'); if (!t) return;
+  t.onclick = () => {
+    if (S.locShare) {
+      for (const code of S.locRecipients)
+        sendInbox(code, { type:'location_stop' });
+      S.locShare = false; save(); refreshLocationSharing();
+      renderSettings();
+    } else pickRecipientsWeb(true);
+  };
+  $('#locSosPick').onclick = () => pickRecipientsWeb(false);
+  $('#locSos').onclick = sendSosWeb;
+}
+
 function renderSettings() {
   const el = $('#settingsList'); if (!el) return;
   // لا تُعد بناء الإعدادات أثناء الكتابة في «تواصل معنا» (تضيع الكتابة/التركيز)
@@ -4459,6 +4651,7 @@ function renderSettings() {
       <div class="note">إخفاء حالتك يخفي «متصل الآن/آخر ظهور» عن الجميع،
       ومن عنده رمز دعوتك يستطيع الاتصال بك ومراسلتك ما لم تفعّل «جهاتي فقط» أو تحظره.</div>
     </div>`
+    + locationCardHtml()
     + transferCardHtml()
     + contactsOnlyCardHtml()
     + notificationsCardHtml()
@@ -4493,6 +4686,7 @@ function renderSettings() {
   $('#presenceToggle').onclick = async () => { S.showPresence = !S.showPresence; save();
     if (mqtt) { await publishPresence(); mqtt.close(); connected = false; setTimeout(connectMqtt, 300); }
     refreshContactsSettings(); };
+  wireLocationCard();
   wireTransferCard();
   wireContactsOnlyCard();
   wireNotificationsCard();
@@ -5196,6 +5390,7 @@ document.addEventListener('click', async e => {
   if (e.target.id === 'attachBtn') $('#attachMenu').hidden = !$('#attachMenu').hidden;
   if (e.target.id === 'attachMediaBtn') { $('#attachMenu').hidden = true; $('#mediaInput').click(); }
   if (e.target.id === 'attachDocBtn') { $('#attachMenu').hidden = true; $('#docInput').click(); }
+  if (e.target.id === 'attachLocBtn') { $('#attachMenu').hidden = true; sendMyLocationToChat(); }
   if (e.target.id === 'mediaViewer' || e.target.id === 'mediaViewerClose')
     $('#mediaViewer').hidden = true;
   if (e.target.id === 'pickerClose' || e.target.id === 'picker') closePicker();
