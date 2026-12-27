@@ -1072,7 +1072,9 @@ async function publishChatMessage(m) {
           P.contactCardMessage({ id:m.id, cardName:m.cardName, cardCode:m.cardCode,
             ts:m.time, from:myCode(), fromName:S.name || 'مستخدم آيفون' }),
           await P.chatTopicFor(m.peer, myCode(), m.id), true)
-      : await sendEncrypted(m.peer, { type:'chat', kind:'text', msgId:m.id, body:m.body, ts:m.time },
+      : await sendEncrypted(m.peer, { type:'chat', kind:'text', msgId:m.id,
+            body: m.kind === 'nudge' ? '📳 أرسل لك اهتزازًا' : m.body,
+            ...(m.kind === 'nudge' ? { nudge:true } : {}), ts:m.time },
           await P.chatTopicFor(m.peer, myCode(), m.id), true);
     finishPublish(m, ok);
   } finally { publishing.delete(m.id); }
@@ -1337,6 +1339,42 @@ function sendText(peer, body) {
     time:Date.now(), status:'pending' };
   chatOf(peer).push(m); save(); publishChatMessage(m); maybeClosedAppPush(peer, 'message'); renderChat();
 }
+// v52 «اهتزاز» مثل المسنجر القديم: تهدئة إرسال 10ث لكل محادثة،
+// وتأثير (رجّة + navigator.vibrate) مرة كل 5ث من نفس المرسل،
+// والقديم من قائمة الانتظار لا يرجّ متأخرًا (طزاجة دقيقتين).
+const nudgeLastSent = {}, nudgeLastEffect = {};
+function nudgeCooldownOk(key) {
+  const now = Date.now();
+  if (now - (nudgeLastSent[key] || 0) < 10000) return false;
+  nudgeLastSent[key] = now; return true;
+}
+function sendNudge(peer) {
+  if (isBlocked(peer) || !nudgeCooldownOk(peer)) return null;
+  const m = { id:newMsgId(), peer:P.normalizeCode(peer), mine:true,
+    kind:'nudge', body:'📳 أرسلت اهتزازًا', time:Date.now(),
+    status:'pending' };
+  chatOf(peer).push(m); save(); publishChatMessage(m);
+  maybeClosedAppPush(peer, 'message'); renderChat();
+  return m;
+}
+function sendGroupNudge(group) {
+  if (!group || group.removed || !nudgeCooldownOk('g:' + group.groupId))
+    return null;
+  return queueGroupMessage(group,
+    { kind:'nudge', body:'📳 أرسلت اهتزازًا' });
+}
+function nudgeEffects(from, sentMs) {
+  const now = Date.now();
+  if (!sentMs || Math.abs(now - sentMs) > 120000) return;
+  if (now - (nudgeLastEffect[from] || 0) < 5000) return;
+  nudgeLastEffect[from] = now;
+  try { if (navigator.vibrate) navigator.vibrate([250,100,250,100,400]); }
+  catch (_) {}
+  document.body.classList.remove('nudging');
+  void document.body.offsetWidth; // إعادة تشغيل الحركة
+  document.body.classList.add('nudging');
+  setTimeout(() => document.body.classList.remove('nudging'), 700);
+}
 async function sendVoice(peer, blob, duration) {
   if (isBlocked(peer)) return; // محظور: لا مراسلة حتى إلغاء الحظر
   const m = { id:newMsgId(), peer:P.normalizeCode(peer), mine:true, kind:'voice', duration,
@@ -1439,10 +1477,15 @@ async function handleChat(msg, from, fromName) {
     tryCompleteVoice(msg.msgId); return;
   }
   if (!list.some(x => x.id === msg.msgId)) {
-    list.push({ id:msg.msgId, peer:from, mine:false, kind:'text', body:msg.body,
+    list.push({ id:msg.msgId, peer:from, mine:false,
+      kind: msg.nudge ? 'nudge' : 'text',
+      body: msg.nudge ? '📳 أرسل لك اهتزازًا' : msg.body,
       time:msg.ts, read: ui.chatPeer === from });
     list.sort((a,b) => a.time - b.time); save();
-    if (ui.chatPeer !== from) notify(fromName, msg.body, { tag:'chat-' + from, peer:from, kind:'message' });
+    if (ui.chatPeer !== from) notify(fromName,
+      msg.nudge ? '📳 أرسل لك اهتزازًا' : msg.body,
+      { tag:'chat-' + from, peer:from, kind:'message' });
+    if (msg.nudge) nudgeEffects(from, msg.ts);
     renderChat(); renderTabs(); renderChatList();
   }
   ackChat(from, msg.msgId);
@@ -1556,7 +1599,10 @@ async function publishGroupMessage(m) {
       else if (m.kind === 'media') ok = await publishGroupMediaTo(m, group, to);
       else ok = await sendEncrypted(to, P.groupMsgMessage({
           msgId:m.id, group, from:myCode(), fromName:S.name || 'مستخدم آيفون',
-          kind:m.kind, body:m.body, event:m.event, target:m.target,
+          kind: m.kind === 'nudge' ? 'text' : m.kind,
+          body: m.kind === 'nudge' ? '📳 أرسل لك اهتزازًا' : m.body,
+          nudge: m.kind === 'nudge',
+          event:m.event, target:m.target,
           targetName:m.targetName, ts:m.time }),
         await P.chatTopicFor(to, myCode(), m.id), true);
       if (!ok) allOk = false;
@@ -1876,12 +1922,15 @@ async function handleGroupMsg(msg, from, fromName) {
   }
   // نص/نظام
   if (!list.some(x => x.id === msg.msgId)) {
-    list.push({ id:msg.msgId, groupId, mine:false, kind:msg.kind,
-      body:msg.body ?? msg.text ?? '', event:msg.event || '',
+    list.push({ id:msg.msgId, groupId, mine:false,
+      kind: msg.nudge ? 'nudge' : msg.kind,
+      body: msg.nudge ? '📳 أرسل لك اهتزازًا'
+        : (msg.body ?? msg.text ?? ''), event:msg.event || '',
       target:msg.target || '', targetName:msg.targetName || '',
       from, fromName:senderName, time:msg.ts, read:isOpen || msg.kind === 'system' });
     list.sort((a, b) => a.time - b.time); save();
     notifyGroup();
+    if (msg.nudge) nudgeEffects(from, msg.ts);
     renderChat(); renderTabs(); renderChatList();
   }
   if (msg.kind !== 'system') sendGroupAck(from, groupId, msg.msgId, isOpen);
@@ -3766,7 +3815,7 @@ function refreshContactsSettings() {
   if (ui.tab === 'settings') renderSettings();
 }
 // صفحة الإعدادات ⚙️: كل ما ليس جهاتٍ بذاتها، بتحذيراته كما هي.
-const WEB_VERSION = 'v51'; // يوافق كاش sw.js ittisalna-v51
+const WEB_VERSION = 'v52'; // يوافق كاش sw.js ittisalna-v52
 // ===== تحديثات الويب (v36): شريط «يوجد تحديث جديد» =====
 // Service Worker الجديد يبقى waiting (لا skipWaiting تلقائي في sw.js)
 // فنعرض شريطًا عربيًا؛ «تحديث الآن» يرسل skip-waiting ثم controllerchange
@@ -4982,7 +5031,7 @@ function renderChat() {
   if (gmb) gmb.disabled = readOnly;
   const banner = $('#blockedBanner');
   if (banner) banner.hidden = !blocked;
-  for (const id of ['attachBtn','recBtn','chatInput','sendBtn']) {
+  for (const id of ['nudgeBtn','attachBtn','recBtn','chatInput','sendBtn']) {
     const el = $('#' + id); if (el) el.disabled = readOnly;
   }
   if (readOnly) $('#attachMenu').hidden = true;
@@ -5441,6 +5490,14 @@ $('#mediaInput').addEventListener('change', e => {
   attachFile(e.target.files[0], false); e.target.value = ''; });
 $('#docInput').addEventListener('change', e => {
   attachFile(e.target.files[0], true); e.target.value = ''; });
+const nudgeBtn = $('#nudgeBtn');
+if (nudgeBtn) nudgeBtn.onclick = () => {
+  const m = ui.chatGroup
+    ? sendGroupNudge(groupById(ui.chatGroup))
+    : (ui.chatPeer && !isBlocked(ui.chatPeer)
+        ? sendNudge(ui.chatPeer) : null);
+  if (!m) alert('انتظر قليلًا قبل إرسال اهتزاز آخر 📳');
+};
 $('#sendBtn').onclick = () => {
   const v = $('#chatInput').value.trim(); if (!v) return;
   if (ui.chatGroup) {

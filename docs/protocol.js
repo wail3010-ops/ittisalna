@@ -1769,7 +1769,7 @@ export function groupSystemText(event, { fromName, targetName, groupName } = {})
 export function groupMsgMessage({ msgId, group, groupId, groupName, members,
     createdBy, from, fromName, kind, body, text, event, target, targetName,
     duration, chunks, size, mediaId, mediaKind, mime, width, height,
-    durationMs, caption, thumb, name, ts }) {
+    durationMs, caption, thumb, name, ts, nudge }) {
   const g = group ? normalizeGroup(group) : null;
   const m = { type:'group_msg', msgId:String(msgId || ''),
     groupId: String((g && g.groupId) || groupId || '').toLowerCase(),
@@ -1779,6 +1779,7 @@ export function groupMsgMessage({ msgId, group, groupId, groupName, members,
     from: normalizeCode(from), fromName: fromName || '',
     kind: GROUP_KINDS.includes(kind) ? kind : 'text',
     ts: ts || 0, callId:'' };
+  if (nudge) m.nudge = true; // v52 اهتزاز: نص + علم، القديم يراه نصًا
   if (m.kind === 'text' || m.kind === 'system') {
     m.body = String(body ?? text ?? '').slice(0, 4000);
     m.text = m.body; // مرادف صريح لاسم الحقل في المواصفة
