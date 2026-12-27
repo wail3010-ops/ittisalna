@@ -2,7 +2,9 @@
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script>/* v53: آيفون داخل سفاري (لا PWA) — إزاحة أمان حتى لا يغطي شريط البحث رأس الشاشة */
+if(/iPhone|iPad|iPod/.test(navigator.userAgent)&&!navigator.standalone&&!matchMedia('(display-mode: standalone)').matches)document.documentElement.classList.add('ios-browser');</script>
 <title>اتصالنا</title>
 <meta name="description" content="مكالمات صوتية وفيديو قليل البيانات ودردشة مجانية بين العائلة والأصدقاء عبر الإنترنت، باستهلاك بيانات قليل جدًا.">
 <meta name="theme-color" content="#12aa56">
@@ -14,8 +16,9 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="اتصالنا">
 <style>
-:root{--vvh:100dvh;--vvtop:0px;--teal:#00695c;--teal2:#00897b;--bg:#f4f7f6;--card:#fff;--text:#212121;--muted:#616161;
+:root{--vvh:100dvh;--vvtop:0px;--topfix:0px;--teal:#00695c;--teal2:#00897b;--bg:#f4f7f6;--card:#fff;--text:#212121;--muted:#616161;
 --bubble-mine:#c8e6c9;--bubble-theirs:#fff;--link:#1565c0;--red:#c62828;--border:#e0e0e0}
+html.ios-browser{--topfix:10px}
 html[data-theme=dark]{--bg:#121212;--card:#1e1e1e;--text:#eee;--muted:#aaa;--bubble-mine:#1b5e20;
 --bubble-theirs:#2a2a2a;--link:#64b5f6;--border:#333}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -49,7 +52,7 @@ background:var(--card);border-top:1px solid var(--border);z-index:5}
 #blockedBanner{flex:none;display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px calc(12px + env(safe-area-inset-right)) 10px calc(12px + env(safe-area-inset-left));background:var(--card);border-top:1px solid var(--border);color:var(--red);font-weight:bold}
 #blockedBanner[hidden]{display:none}
 #blockedBanner span{flex:1;min-width:0}
-#callBar{position:fixed;top:calc(8px + env(safe-area-inset-top));left:calc(12px + env(safe-area-inset-left));right:calc(12px + env(safe-area-inset-right));z-index:9;max-height:calc(var(--vvh) - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 16px);overflow-y:auto;
+#callBar{position:fixed;top:calc(8px + var(--topfix) + env(safe-area-inset-top));left:calc(12px + env(safe-area-inset-left));right:calc(12px + env(safe-area-inset-right));z-index:9;max-height:calc(var(--vvh) - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 16px);overflow-y:auto;
 background:var(--card);border:2px solid var(--teal);border-radius:16px;padding:14px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 #callBar span{flex:1;font-size:18px;font-weight:bold}
 #callBar .waiting{flex-basis:100%;display:flex;gap:10px;align-items:center;flex-wrap:wrap;
@@ -61,7 +64,7 @@ border-top:1px solid var(--border);padding-top:10px}
 #callBar .videoprompt span{flex:1;min-width:0;overflow-wrap:anywhere}
 #callBar .videonote{flex-basis:100%;font-size:13px;color:var(--muted)}
 /* مسرح الفيديو: الوارد بملء الشاشة تحت شريط المكالمة، ومعاينتي صغيرة بالأسفل */
-#videoStage{position:fixed;top:var(--vvtop);left:0;right:0;height:100vh;height:-webkit-fill-available;height:100dvh;height:var(--vvh);
+#videoStage{position:fixed;top:calc(var(--vvtop) + var(--topfix));left:0;right:0;height:calc(100dvh - var(--topfix));height:calc(var(--vvh) - var(--topfix));
 background:#000;z-index:8}
 #videoStage[hidden]{display:none}
 #remoteVideo{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
@@ -69,10 +72,10 @@ background:#000;z-index:8}
 width:min(128px,34vw);aspect-ratio:4/3;object-fit:cover;background:#111;border:2px solid #fff;border-radius:14px;z-index:2}
 #localVideo[hidden],#remoteVideo[hidden]{display:none}
 #localVideo.mirror{transform:scaleX(-1)}
-#chatView{position:fixed;top:var(--vvtop);left:0;right:0;height:100vh;height:-webkit-fill-available;height:100dvh;height:var(--vvh);
+#chatView{position:fixed;top:calc(var(--vvtop) + var(--topfix));left:0;right:0;height:calc(100dvh - var(--topfix));height:calc(var(--vvh) - var(--topfix));
 background:var(--bg);z-index:6;display:flex;flex-direction:column}
 #chatView[hidden]{display:none}
-.chathead{flex:none;display:flex;align-items:center;gap:10px;padding:calc(10px + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) 10px calc(12px + env(safe-area-inset-left));background:var(--card);border-bottom:1px solid var(--border)}
+.chathead{position:relative;z-index:2;flex:none;display:flex;align-items:center;gap:10px;padding:calc(10px + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) 10px calc(12px + env(safe-area-inset-left));background:var(--card);border-bottom:1px solid var(--border)}
 .chathead .who{flex:1;min-width:0}.chathead b{font-size:19px;overflow-wrap:anywhere}
 .chathead .btn{flex:none;white-space:nowrap}
 #messages{flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:14px calc(14px + env(safe-area-inset-right)) 14px calc(14px + env(safe-area-inset-left));display:flex;flex-direction:column;gap:8px}
@@ -96,7 +99,7 @@ background:var(--bg);z-index:6;display:flex;flex-direction:column}
 .inputrow .btn{flex:none;white-space:nowrap}
 .inputrow input{flex:1;min-width:0;width:100%;font-size:17px;padding:11px;border-radius:12px;border:1px solid var(--border);
 background:var(--bg);color:var(--text)}
-#setup{position:fixed;top:var(--vvtop);left:0;right:0;height:100vh;height:-webkit-fill-available;height:100dvh;height:var(--vvh);overflow-y:auto;background:var(--bg);z-index:20;display:flex;align-items:center;justify-content:center;padding:calc(20px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left))}
+#setup{position:fixed;top:calc(var(--vvtop) + var(--topfix));left:0;right:0;height:calc(100dvh - var(--topfix));height:calc(var(--vvh) - var(--topfix));overflow-y:auto;background:var(--bg);z-index:20;display:flex;align-items:center;justify-content:center;padding:calc(20px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left))}
 #setup[hidden]{display:none}
 #setup .card{max-width:420px;width:100%;text-align:center}
 #setup input{width:100%;font-size:18px;padding:12px;border-radius:12px;border:1px solid var(--border);margin:12px 0;
@@ -109,13 +112,13 @@ background:var(--bg);color:var(--text)}
 .btn:disabled{opacity:.55;cursor:default}
 .contactcard .ccname{font-size:19px;font-weight:bold;margin-bottom:2px}
 .contactcard .btn{margin-top:8px}
-#picker{position:fixed;top:var(--vvtop);left:0;right:0;height:100vh;height:-webkit-fill-available;height:100dvh;height:var(--vvh);background:rgba(0,0,0,.45);z-index:15;display:flex;align-items:center;justify-content:center;padding:calc(20px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left))}
+#picker{position:fixed;top:calc(var(--vvtop) + var(--topfix));left:0;right:0;height:calc(100dvh - var(--topfix));height:calc(var(--vvh) - var(--topfix));background:rgba(0,0,0,.45);z-index:15;display:flex;align-items:center;justify-content:center;padding:calc(20px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left))}
 #picker[hidden]{display:none}
 #picker .card{max-width:440px;width:100%;max-height:calc(var(--vvh) - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 40px);overflow-y:auto;-webkit-overflow-scrolling:touch}
 .pickrow{display:block;width:100%;text-align:right;margin-bottom:8px;padding:14px;font-size:17px}
 .qrbox{background:#fff;border-radius:14px;padding:10px;margin:10px auto;width:fit-content;max-width:100%}
 .qrbox svg{display:block;width:min(260px,78vw);height:auto}
-#scanner{position:fixed;top:var(--vvtop);left:0;right:0;height:100vh;height:-webkit-fill-available;height:100dvh;height:var(--vvh);background:rgba(0,0,0,.85);z-index:16;display:flex;align-items:center;justify-content:center;padding:calc(20px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left))}
+#scanner{position:fixed;top:calc(var(--vvtop) + var(--topfix));left:0;right:0;height:calc(100dvh - var(--topfix));height:calc(var(--vvh) - var(--topfix));background:rgba(0,0,0,.85);z-index:16;display:flex;align-items:center;justify-content:center;padding:calc(20px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left))}
 #scanner[hidden]{display:none}
 #scanner .card{max-width:440px;width:100%;text-align:center;max-height:calc(var(--vvh) - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 40px);overflow-y:auto}
 #scanVideo{width:100%;border-radius:14px;background:#000;aspect-ratio:1;object-fit:cover}
@@ -125,18 +128,18 @@ background:var(--bg);color:var(--text)}
 color:var(--muted);font-size:14px;text-align:center;max-width:92%}
 .bubble .sender{font-size:13px;font-weight:bold;color:var(--teal);margin-bottom:2px}
 html[data-theme=dark] .bubble .sender{color:#4db6ac}
-#groupModal{position:fixed;top:var(--vvtop);left:0;right:0;height:100vh;height:-webkit-fill-available;height:100dvh;height:var(--vvh);background:rgba(0,0,0,.45);z-index:17;display:flex;align-items:center;justify-content:center;padding:calc(20px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left))}
+#groupModal{position:fixed;top:calc(var(--vvtop) + var(--topfix));left:0;right:0;height:calc(100dvh - var(--topfix));height:calc(var(--vvh) - var(--topfix));background:rgba(0,0,0,.45);z-index:17;display:flex;align-items:center;justify-content:center;padding:calc(20px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left))}
 #groupModal[hidden]{display:none}
 #groupModal .card{max-width:460px;width:100%;max-height:calc(var(--vvh) - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 40px);overflow-y:auto;-webkit-overflow-scrolling:touch}
 #groupModal input[type=text]{width:100%;font-size:17px;padding:11px;border-radius:12px;border:1px solid var(--border);background:var(--bg);color:var(--text);margin:8px 0}
-#inviteLanding{position:fixed;top:var(--vvtop);left:0;right:0;height:100vh;height:-webkit-fill-available;height:100dvh;height:var(--vvh);background:var(--bg);z-index:25;display:flex;align-items:center;justify-content:center;padding:calc(20px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left))}
+#inviteLanding{position:fixed;top:calc(var(--vvtop) + var(--topfix));left:0;right:0;height:calc(100dvh - var(--topfix));height:calc(var(--vvh) - var(--topfix));background:var(--bg);z-index:25;display:flex;align-items:center;justify-content:center;padding:calc(20px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left))}
 #inviteLanding[hidden]{display:none}
 #inviteLanding .card{max-width:420px;width:100%;text-align:center}
 #inviteLanding .btn{display:block;width:100%;margin:10px 0;text-decoration:none;box-sizing:border-box}
 .checkrow{display:flex;align-items:center;gap:10px;padding:12px;border:1px solid var(--border);border-radius:12px;margin-bottom:8px;font-size:17px;cursor:pointer}
 .checkrow input{width:22px;height:22px;flex:none}
 .checkrow span{flex:1;min-width:0;overflow-wrap:anywhere}
-#groupStage{position:fixed;top:var(--vvtop);left:0;right:0;height:100vh;height:-webkit-fill-available;height:100dvh;height:var(--vvh);
+#groupStage{position:fixed;top:calc(var(--vvtop) + var(--topfix));left:0;right:0;height:calc(100dvh - var(--topfix));height:calc(var(--vvh) - var(--topfix));
 background:var(--bg);z-index:10;display:flex;flex-direction:column;
 padding:calc(10px + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) calc(12px + env(safe-area-inset-left))}
 #groupStage[hidden]{display:none}
@@ -175,10 +178,10 @@ button{min-height:44px}
 /* الألعاب: أهداف لمس كبيرة ولوحات عربية RTL */
 #updateBanner{position:fixed;bottom:calc(96px + env(safe-area-inset-bottom));left:calc(12px + env(safe-area-inset-left));right:calc(12px + env(safe-area-inset-right));z-index:12;background:var(--card);border:2px solid var(--teal2);border-radius:16px;padding:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;box-shadow:0 4px 18px rgba(0,0,0,.18)}
 #updateBanner[hidden]{display:none}
-#gameBanner{position:fixed;top:calc(8px + env(safe-area-inset-top));left:calc(12px + env(safe-area-inset-left));right:calc(12px + env(safe-area-inset-right));z-index:11;background:var(--card);border:2px solid var(--teal2);border-radius:16px;padding:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;box-shadow:0 4px 18px rgba(0,0,0,.18)}
+#gameBanner{position:fixed;top:calc(8px + var(--topfix) + env(safe-area-inset-top));left:calc(12px + env(safe-area-inset-left));right:calc(12px + env(safe-area-inset-right));z-index:11;background:var(--card);border:2px solid var(--teal2);border-radius:16px;padding:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;box-shadow:0 4px 18px rgba(0,0,0,.18)}
 #gameBanner[hidden]{display:none}
 #gameBanner span{flex:1;min-width:160px;font-size:17px;font-weight:bold}
-#gameView{position:fixed;top:var(--vvtop);left:0;right:0;height:100vh;height:-webkit-fill-available;height:100dvh;height:var(--vvh);background:var(--bg);z-index:7;display:flex;flex-direction:column}
+#gameView{position:fixed;top:calc(var(--vvtop) + var(--topfix));left:0;right:0;height:calc(100dvh - var(--topfix));height:calc(var(--vvh) - var(--topfix));background:var(--bg);z-index:7;display:flex;flex-direction:column}
 #gameView[hidden]{display:none}
 #gameBody{flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:14px calc(14px + env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left));max-width:920px;width:100%;margin:0 auto}
 .gamegrid{display:grid;gap:8px;margin:12px auto;max-width:420px}
@@ -676,8 +679,8 @@ padding:8px calc(10px + env(safe-area-inset-right)) calc(8px + env(safe-area-ins
 .gamefit-inner>p{margin:5px 0}
 .gamefit-inner .card{padding:10px 12px;margin-bottom:8px}
 .gamefit-inner .note{line-height:1.6}
-.scoreboard{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;
-margin:4px 0;gap:6px;padding-bottom:2px}
+.scoreboard{flex-wrap:nowrap;overflow-x:auto;overflow-y:visible;scrollbar-width:none;
+margin:4px 0;gap:6px;padding:6px 2px}
 .scoreboard::-webkit-scrollbar{display:none}
 .scoreboard .chip{flex:none;padding:5px 11px;font-size:14px;white-space:nowrap}
 .scoreboard .chip.huroofteam1,.scoreboard .chip.huroofteam2{flex:1;min-width:0;
@@ -952,6 +955,12 @@ html[data-theme=dark] .rpsside.lose{background:linear-gradient(160deg,#7f0000,#f
 @keyframes nudgeshake{0%,100%{transform:translate(0,0)}15%{transform:translate(-12px,4px)}30%{transform:translate(12px,-4px)}45%{transform:translate(-12px,-3px)}60%{transform:translate(12px,3px)}75%{transform:translate(-6px,2px)}90%{transform:translate(6px,-2px)}}
 body.nudging{animation:nudgeshake .65s ease-in-out}
 @media (prefers-reduced-motion:reduce){body.nudging{animation:none}}
+
+/* v53: PWA مستقل — خلوص لمؤشر الشاشة الرئيسية أسفل */
+@media (display-mode: standalone){
+#tabs{padding-bottom:max(calc(10px + env(safe-area-inset-bottom)),24px)}
+.inputrow{padding-bottom:max(calc(10px + env(safe-area-inset-bottom)),24px)}
+}
 </style>
 </head>
 <body>
