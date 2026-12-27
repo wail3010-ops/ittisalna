@@ -180,6 +180,7 @@ export async function firestoreMirror(toCode, topic, payload, retained) {
     });
   } catch (e) { /* MQTT هو الأساس؛ هذه نسخة احتياطية */ }
 }
+const firestoreSeenDocs = new Set();
 export async function firestorePoll(myCodeValue, handler) {
   const hash = await sha256Hex(normalizeCode(myCodeValue));
   const res = await fetch(FIRESTORE_BASE + '/users/familycall_' + hash
@@ -189,6 +190,19 @@ export async function firestorePoll(myCodeValue, handler) {
   const docs = (root.documents || []).sort((a, b) =>
     Number(a.fields?.ts?.integerValue || 0) - Number(b.fields?.ts?.integerValue || 0));
   for (const doc of docs) {
+    // v49 تعدد الأجهزة: لا يُحذف المستند إلا بعد 90 ثانية حتى يأخذ
+    // الجهاز الثاني بنفس الحساب نسخته؛ المعالجات تزيل التكرار.
+    const fresh = Date.now()
+      - Number(doc.fields?.ts?.integerValue || 0) < 90000;
+    if (doc.name && firestoreSeenDocs.has(doc.name)) {
+      if (!fresh) {
+        firestoreSeenDocs.delete(doc.name);
+        fetch('https://firestore.googleapis.com/v1/' + doc.name
+          + '?key=' + FIRESTORE_API_KEY, { method: 'DELETE' }).catch(() => {});
+      }
+      continue;
+    }
+    if (doc.name) firestoreSeenDocs.add(doc.name);
     const f = doc.fields || {};
     const topic = f.topic?.stringValue || '';
     const payload = f.payload?.stringValue || '';
@@ -200,10 +214,128 @@ export async function firestorePoll(myCodeValue, handler) {
         await handler(topic, bytes, !!f.retained?.booleanValue);
       } catch (e) {}
     }
-    if (doc.name) fetch('https://firestore.googleapis.com/v1/' + doc.name
-      + '?key=' + FIRESTORE_API_KEY, { method: 'DELETE' }).catch(() => {});
+    if (doc.name && !fresh) {
+      firestoreSeenDocs.delete(doc.name);
+      fetch('https://firestore.googleapis.com/v1/' + doc.name
+        + '?key=' + FIRESTORE_API_KEY, { method: 'DELETE' }).catch(() => {});
+    }
   }
+  if (firestoreSeenDocs.size > 2000) firestoreSeenDocs.clear();
   return true;
+}
+
+// ---- v49 «حساب قابل للنقل» (يطابق AccountTransfer.java في أندرويد v1.61) ----
+// نسخة حساب مشفرة في Firestore تُفتح في أي جهاز برمز نقل (16 خانة)
+// ورمز سري يختاره المستخدم. المستند users/transfer_<hash>/backup/account
+// حيث hash = sha256("ittisalna-transfer-doc-v1:"+code)؛ التشفير
+// AES-256-GCM بمفتاح PBKDF2-HMAC-SHA256(pin, salt=أول 16 بايت من
+// sha256("ittisalna-transfer-salt-v1:"+code), 200000) وAAD = hash.
+// الخادم لا يرى إلا النص المشفر. رمز النقل + الرمز السري = الحساب كاملًا.
+export const TRANSFER_ITERATIONS = 200000;
+const TRANSFER_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+export function generateTransferCode() {
+  const buf = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(buf);
+  let out = '';
+  for (let i = 0; i < 16; i++) out += TRANSFER_ALPHABET[buf[i] % 32];
+  return out;
+}
+export function normalizeTransferCode(s) {
+  const c = normalizeCode(s);
+  if (c.length !== 16) return '';
+  for (const ch of c) if (!TRANSFER_ALPHABET.includes(ch)) return '';
+  return c;
+}
+export function formatTransferCode(code) {
+  const c = normalizeTransferCode(code);
+  return c ? [c.slice(0,4), c.slice(4,8), c.slice(8,12), c.slice(12)].join('-') : '';
+}
+export function transferQrContent(code) {
+  return 'https://wail3010-ops.github.io/ittisalna/#transfer='
+    + formatTransferCode(code);
+}
+export function parseTransferQr(raw) {
+  const s = String(raw || '').trim();
+  const i = s.indexOf('#transfer=');
+  if (i >= 0) return normalizeTransferCode(s.slice(i + 10).split(/[&\s]/)[0]);
+  if (s.toLowerCase().startsWith('ittisalna-transfer:'))
+    return normalizeTransferCode(s.slice(19));
+  return normalizeTransferCode(s);
+}
+export function validTransferPin(pin) {
+  return typeof pin === 'string' && pin.length >= 8 && pin.length <= 64
+    && /^[\x21-\x7e]+$/.test(pin);
+}
+async function transferDocHash(codeNorm) {
+  return sha256Hex('ittisalna-transfer-doc-v1:' + codeNorm);
+}
+async function transferKey(pin, codeNorm, iterations) {
+  const saltFull = new Uint8Array(await subtle.digest('SHA-256',
+    enc.encode('ittisalna-transfer-salt-v1:' + codeNorm)));
+  const material = await subtle.importKey('raw', enc.encode(pin),
+    'PBKDF2', false, ['deriveKey']);
+  return subtle.deriveKey(
+    { name: 'PBKDF2', salt: saltFull.slice(0, 16),
+      iterations, hash: 'SHA-256' },
+    material, { name: 'AES-GCM', length: 256 }, false,
+    ['encrypt', 'decrypt']);
+}
+const b64encode = bytes => {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 8192)
+    bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  return btoa(bin);
+};
+const b64decode = s => {
+  const bin = atob(s);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+};
+function transferDocUrl(hash) {
+  return FIRESTORE_BASE + '/users/transfer_' + hash
+    + '/backup/account?key=' + FIRESTORE_API_KEY;
+}
+/** تشفير حمولة الحساب ورفعها. يعيد true عند النجاح. */
+export async function transferSave(codeNorm, pin, payload) {
+  const hash = await transferDocHash(codeNorm);
+  const iv = new Uint8Array(12);
+  globalThis.crypto.getRandomValues(iv);
+  const key = await transferKey(pin, codeNorm, TRANSFER_ITERATIONS);
+  const ct = new Uint8Array(await subtle.encrypt(
+    { name: 'AES-GCM', iv, tagLength: 128,
+      additionalData: enc.encode(hash) },
+    key, enc.encode(JSON.stringify(payload))));
+  const res = await fetch(transferDocUrl(hash), {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fields: {
+      v: { integerValue: '1' },
+      iter: { integerValue: String(TRANSFER_ITERATIONS) },
+      iv: { stringValue: b64encode(iv) },
+      ct: { stringValue: b64encode(ct) },
+      ts: { integerValue: String(Date.now()) },
+    } }),
+  });
+  return res.ok;
+}
+/** جلب النسخة وفكها؛ يعيد الحمولة أو null (رمز/سرّ خاطئ أو لا نسخة). */
+export async function transferFetch(codeNorm, pin) {
+  const hash = await transferDocHash(codeNorm);
+  const res = await fetch(transferDocUrl(hash));
+  if (!res.ok) return null;
+  const f = (await res.json()).fields || {};
+  const iter = Number(f.iter?.integerValue || TRANSFER_ITERATIONS);
+  const key = await transferKey(pin, codeNorm, iter);
+  const plain = await subtle.decrypt(
+    { name: 'AES-GCM', iv: b64decode(f.iv?.stringValue || ''),
+      tagLength: 128, additionalData: enc.encode(hash) },
+    key, b64decode(f.ct?.stringValue || ''));
+  return JSON.parse(dec.decode(plain));
+}
+export async function transferDelete(codeNorm) {
+  const hash = await transferDocHash(codeNorm);
+  const res = await fetch(transferDocUrl(hash), { method: 'DELETE' });
+  return res.ok;
 }
 
 // نفس الوسيط المجاني الذي يستخدمه أندرويد عبر TLS على 8883،

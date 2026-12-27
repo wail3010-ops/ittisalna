@@ -26,7 +26,7 @@ let S = JSON.parse(localStorage.getItem(LS) || 'null') || {
   pendingRejects:[], games:{}, gameScores:{}, gameSound:true,
   feedbackQueue:[], feedbackLast:0, feedbackDayStart:0, feedbackDayCount:0
 };
-const save = () => localStorage.setItem(LS, JSON.stringify(S));
+const save = () => { localStorage.setItem(LS, JSON.stringify(S)); if (typeof maybeTransferAuto === 'function') maybeTransferAuto(); };
 if (!S.code) { S.code = P.generateCode(); save(); }
 // موضوع ntfy السري لإشعارات آيفون عند إغلاق التطبيق (يُشارك مع الجهات
 // فقط داخل الحضور المشفر؛ انظر بطاقة الإشعارات في الإعدادات ⚙️)
@@ -3758,7 +3758,7 @@ function refreshContactsSettings() {
   if (ui.tab === 'settings') renderSettings();
 }
 // صفحة الإعدادات ⚙️: كل ما ليس جهاتٍ بذاتها، بتحذيراته كما هي.
-const WEB_VERSION = 'v48'; // يوافق كاش sw.js ittisalna-v48
+const WEB_VERSION = 'v49'; // يوافق كاش sw.js ittisalna-v49
 // ===== تحديثات الويب (v36): شريط «يوجد تحديث جديد» =====
 // Service Worker الجديد يبقى waiting (لا skipWaiting تلقائي في sw.js)
 // فنعرض شريطًا عربيًا؛ «تحديث الآن» يرسل skip-waiting ثم controllerchange
@@ -3856,6 +3856,258 @@ async function checkWebUpdateManual() {
     feedbackToast('تعذّر التحقق من التحديثات، تحقق من الإنترنت');
   }
 }
+// ---------- v49 «حساب قابل للنقل» ----------
+// نسخة مشفرة في Firebase (انظر protocol.js) تُفتح في أي جهاز برمز
+// نقل + رمز سري. التحديث التلقائي من الويب اختياري: يتطلب بقاء
+// الرمز السري في هذا المتصفح (localStorage، نفس مكان رمز الدعوة
+// نفسه أصلًا)؛ الافتراضي إيقافه وإعادة الحفظ يدويًا.
+function transferPayload() {
+  return {
+    v: 1, code: myCode(), name: S.name || '',
+    contacts: S.contacts.map(c => {
+      const r = presence[P.normalizeCode(c.code)] || {};
+      return { name: c.name, code: P.normalizeCode(c.code),
+        ntfyTopic: P.isValidNtfyTopic(r.ntfyTopic) ? r.ntfyTopic : '',
+        pushSub: r.pushSub ? JSON.stringify(P.normalizePushSub(r.pushSub)) : '' };
+    }),
+    blocked: (S.blocked || []).map(b =>
+      ({ name: b.name, code: P.normalizeCode(b.code), ts: b.ts || 0 })),
+    contactsOnly: !!S.contactsOnly,
+    ts: Date.now(),
+  };
+}
+const transferPayloadKey = () => {
+  const p = transferPayload(); delete p.ts; return JSON.stringify(p);
+};
+let transferAutoTimer = null;
+function maybeTransferAuto() {
+  if (!S.transferCode || !S.transferAuto || !S.transferPin || !S.name) return;
+  if (transferPayloadKey() === S.transferPayloadKey) return;
+  clearTimeout(transferAutoTimer);
+  transferAutoTimer = setTimeout(async () => {
+    try {
+      const key = transferPayloadKey();
+      if (key === S.transferPayloadKey) return;
+      if (await P.transferSave(S.transferCode, S.transferPin, transferPayload())) {
+        S.transferTs = Date.now(); S.transferPayloadKey = key; save();
+      }
+    } catch (_) {}
+  }, 5000);
+}
+function transferCardHtml() {
+  const code = P.normalizeTransferCode(S.transferCode || '');
+  const head = '<div class="card"><div><b>🔐 حسابي في أي جهاز</b></div>';
+  const openBtn = '<button class="btn small alt" id="transferOpen">📂 فتح حساب موجود</button>';
+  const note = '<div class="note">فتح الحساب نفسه في جهازين معًا ممكن، '
+    + 'وتصل الرسائل والمكالمات للجهازين غالبًا، لكن المحادثات تبقى '
+    + 'محلية في كل جهاز وقد تختلف بينهما.</div></div>';
+  if (!code) {
+    return head
+      + '<div class="muted">احفظ حسابك (اسمك ورمز دعوتك وجهات اتصالك) '
+      + 'مشفرًا في السحابة، وافتحه بعدها في أي جهاز: جوال آخر، آيفون، '
+      + 'أو متصفح — برمز نقل ورمز سري تختاره. المحادثات لا تُنسخ.</div>'
+      + '<div style="margin-top:8px"><button class="btn small" id="transferSave">'
+      + '💾 حفظ حسابي للنقل</button> ' + openBtn + '</div>' + note;
+  }
+  const when = S.transferTs
+    ? ' (آخر حفظ: ' + new Date(S.transferTs).toLocaleString('ar') + ')' : '';
+  return head
+    + '<div class="muted">✅ حسابك محفوظ مشفرًا' + when
+    + '.<br>رمز النقل: <b dir="ltr">' + P.formatTransferCode(code) + '</b>'
+    + '<br>⚠️ رمز النقل + رمزك السري معًا = حسابك كاملًا، فاحفظهما سرًا.</div>'
+    + '<div style="margin-top:8px">'
+    + '<button class="btn small" id="transferShow">📷 عرض الرمز والباركود</button> '
+    + '<button class="btn small alt" id="transferRegen">🔄 رمز نقل جديد</button> '
+    + '<button class="btn small alt" id="transferDelete">🗑️ حذف النسخة</button> '
+    + openBtn + '</div>'
+    + '<label class="muted" style="display:block;margin-top:8px">'
+    + '<input type="checkbox" id="transferAuto"'
+    + (S.transferAuto ? ' checked' : '')
+    + '> تحديث النسخة تلقائيًا من هذا المتصفح عند تغيّر جهاتي '
+    + '(يبقي رمزك السري محفوظًا في هذا المتصفح فقط)</label>'
+    + note;
+}
+function wireTransferCard() {
+  const on = (id, fn) => { const el = $(id); if (el) el.onclick = fn; };
+  on('#transferSave', () => showTransferSaveDialog(false));
+  on('#transferRegen', () => showTransferSaveDialog(true));
+  on('#transferShow', showTransferCodeDialog);
+  on('#transferOpen', () => showTransferRestoreDialog(''));
+  on('#transferDelete', async () => {
+    if (!confirm('حذف نسخة حسابك المشفرة من السحابة؟\nلن تستطيع فتحه '
+        + 'في جهاز آخر حتى تحفظه من جديد. حسابك هنا لا يتأثر.')) return;
+    try {
+      if (await P.transferDelete(S.transferCode)) {
+        S.transferCode = ''; S.transferPin = ''; S.transferAuto = false;
+        S.transferTs = 0; S.transferPayloadKey = ''; save();
+        alert('حُذفت النسخة المشفرة من السحابة'); renderSettings();
+      } else alert('تعذّر الحذف، تحقق من الإنترنت');
+    } catch (_) { alert('تعذّر الحذف، تحقق من الإنترنت'); }
+  });
+  const auto = $('#transferAuto');
+  if (auto) auto.onchange = () => {
+    if (auto.checked && !S.transferPin) {
+      auto.checked = false;
+      alert('احفظ حسابك أولًا من «رمز نقل جديد» أو أعد الحفظ حتى يُفعَّل '
+        + 'التحديث التلقائي في هذا المتصفح.');
+      return;
+    }
+    S.transferAuto = auto.checked;
+    if (!auto.checked) S.transferPin = '';
+    save(); maybeTransferAuto();
+  };
+}
+function showTransferSaveDialog(regenerate) {
+  openGroupModal(regenerate ? 'رمز نقل جديد' : 'حفظ حسابي للنقل',
+    '<p class="muted">اختر رمزًا سريًا (8 خانات على الأقل، حروف وأرقام '
+    + 'إنجليزية دون مسافات). به يُشفَّر حسابك، وبدونه لا يستطيع أحد '
+    + 'فتح النسخة — ولا نستطيع استرجاعه إن نسيته.</p>'
+    + '<input id="transferPin1" type="password" placeholder="الرمز السري" '
+    + 'autocomplete="new-password" style="width:100%;margin:6px 0">'
+    + '<input id="transferPin2" type="password" placeholder="أعد كتابة الرمز السري" '
+    + 'autocomplete="new-password" style="width:100%;margin:6px 0">'
+    + '<label class="muted"><input type="checkbox" id="transferAutoOpt"> '
+    + 'تحديث النسخة تلقائيًا من هذا المتصفح (يبقي الرمز السري محفوظًا '
+    + 'في هذا المتصفح فقط)</label>',
+    [{ label: 'حفظ مشفرًا', fn: async () => {
+      const pin = $('#transferPin1').value;
+      if (!P.validTransferPin(pin)) {
+        alert('الرمز السري: 8 خانات على الأقل، حروف وأرقام إنجليزية دون مسافات');
+        return;
+      }
+      if (pin !== $('#transferPin2').value) {
+        alert('الرمزان غير متطابقين'); return;
+      }
+      const old = P.normalizeTransferCode(S.transferCode || '');
+      const code = (!regenerate && old) ? old : P.generateTransferCode();
+      try {
+        if (!await P.transferSave(code, pin, transferPayload()))
+          throw new Error('save');
+      } catch (_) { alert('تعذّر الحفظ، تحقق من الإنترنت وحاول مرة أخرى'); return; }
+      if (regenerate && old && old !== code)
+        P.transferDelete(old).catch(() => {});
+      S.transferCode = code;
+      S.transferAuto = !!$('#transferAutoOpt')?.checked;
+      S.transferPin = S.transferAuto ? pin : '';
+      S.transferTs = Date.now();
+      S.transferPayloadKey = transferPayloadKey();
+      save(); closeGroupModal(); renderSettings();
+      showTransferCodeDialog();
+    } }]);
+}
+function showTransferCodeDialog() {
+  const code = P.normalizeTransferCode(S.transferCode || '');
+  if (!code) return;
+  let svg = '';
+  try {
+    const qr = qrcode(0, 'M');
+    qr.addData(P.transferQrContent(code)); qr.make();
+    svg = qr.createSvgTag({ cellSize: 6, margin: 24, scalable: true,
+      alt: 'باركود رمز نقل حساب اتصالنا' });
+  } catch (_) {}
+  openGroupModal('رمز نقل حسابي',
+    '<div style="text-align:center">' + svg
+    + '<div dir="ltr" style="font-size:22px;font-weight:bold">'
+    + P.formatTransferCode(code) + '</div></div>'
+    + '<p class="muted">في الجهاز الآخر: افتح «اتصالنا» ← الإعدادات ← '
+    + '«فتح حساب موجود»، وامسح هذا الباركود أو اكتب الرمز، ثم أدخل '
+    + 'رمزك السري. على آيفون امسحه بكاميرا الهاتف فيفتح نسخة الويب.'
+    + '<br>⚠️ لا تشارك هذا الرمز مع أحد: مع رمزك السري يفتح حسابك كاملًا.</p>',
+    [{ label: 'نسخ الرمز', fn: async () => {
+      try { await navigator.clipboard.writeText(P.formatTransferCode(code));
+        alert('تم نسخ رمز النقل'); } catch (_) {}
+    } }]);
+}
+function showTransferRestoreDialog(prefilled) {
+  openGroupModal('فتح حساب موجود',
+    '<p class="muted">أدخل رمز النقل والرمز السري اللذين حفظت بهما '
+    + 'حسابك في جهازك الآخر.</p>'
+    + '<input id="transferCodeIn" placeholder="XXXX-XXXX-XXXX-XXXX" '
+    + 'dir="ltr" style="width:100%;margin:6px 0;text-align:center" value="'
+    + esc(prefilled ? P.formatTransferCode(prefilled) : '') + '">'
+    + '<input id="transferPinIn" type="password" placeholder="الرمز السري" '
+    + 'autocomplete="current-password" style="width:100%;margin:6px 0">',
+    [{ label: 'فتح الحساب', fn: async () => {
+      const code = P.normalizeTransferCode($('#transferCodeIn').value);
+      const pin = $('#transferPinIn').value;
+      if (!code) { alert('رمز النقل غير صحيح الشكل (16 خانة)'); return; }
+      if (!P.validTransferPin(pin)) {
+        alert('أدخل رمزك السري كما حفظته (8 خانات فأكثر)'); return;
+      }
+      let payload = null;
+      try { payload = await P.transferFetch(code, pin); } catch (_) {}
+      if (!payload) {
+        alert('الرمز السري غير صحيح، أو لا توجد نسخة بهذا الرمز');
+        return;
+      }
+      confirmTransferRestore(payload, code, pin);
+    } },
+    { label: '📷 مسح الباركود', cls: 'alt', fn: () => {
+      closeGroupModal(); startScan();
+    } }]);
+}
+function confirmTransferRestore(payload, code, pin) {
+  const name = String(payload.name || '');
+  const count = Array.isArray(payload.contacts) ? payload.contacts.length : 0;
+  const same = P.normalizeCode(payload.code || '') === myCode();
+  openGroupModal('فتح حساب «' + name + '»؟',
+    '<p class="muted">وُجد حساب باسم «' + esc(name) + '» وفيه ' + count
+    + ' من جهات الاتصال.'
+    + (same ? '<br>هذا حسابك الحالي نفسه؛ ستُحدَّث جهاتك منه.'
+      : '<br>سيصبح هذا الجهاز بحساب «' + esc(name)
+        + '» بدل حسابك الحالي، وتبقى محادثات هذا الجهاز كما هي.')
+    + '<br>«دمج» يبقي جهات هذا الجهاز ويضيف جهات الحساب، و«استبدال» '
+    + 'يجعل جهاتك جهاتِ الحساب فقط.</p>',
+    [{ label: 'دمج الجهات', fn: () => applyTransferRestore(payload, code, pin, true) },
+     { label: 'استبدال الجهات', cls: 'alt',
+       fn: () => applyTransferRestore(payload, code, pin, false) }]);
+}
+function applyTransferRestore(payload, code, pin, merge) {
+  const newCode = P.normalizeCode(payload.code || '');
+  const name = String(payload.name || '').trim();
+  if (newCode.length !== 10 || !name) {
+    alert('النسخة غير صالحة'); return;
+  }
+  const byCode = new Map();
+  if (merge) for (const c of S.contacts) {
+    const cc = P.normalizeCode(c.code);
+    if (cc && cc !== newCode) byCode.set(cc, c);
+  }
+  for (const c of (Array.isArray(payload.contacts) ? payload.contacts : [])) {
+    const cc = P.normalizeCode(c?.code || '');
+    if (cc.length !== 10 || cc === newCode || byCode.has(cc)) continue;
+    byCode.set(cc, { name: String(c.name || 'متصل جديد'), code: cc });
+  }
+  const blockedByCode = new Map();
+  if (merge) for (const b of (S.blocked || []))
+    blockedByCode.set(P.normalizeCode(b.code), b);
+  for (const b of (Array.isArray(payload.blocked) ? payload.blocked : [])) {
+    const bc = P.normalizeCode(b?.code || '');
+    if (bc.length !== 10 || bc === newCode || blockedByCode.has(bc)) continue;
+    blockedByCode.set(bc, { name: String(b.name || ''), code: bc,
+      ts: Number(b.ts || b.time || 0) });
+  }
+  S.code = newCode;
+  S.name = name;
+  S.contacts = [...byCode.values()];
+  S.blocked = P.normalizeBlockedList([...blockedByCode.values()], newCode);
+  if (typeof payload.contactsOnly === 'boolean')
+    S.contactsOnly = payload.contactsOnly;
+  S.transferCode = code;
+  S.transferAuto = false; S.transferPin = '';
+  S.transferTs = Date.now();
+  S.transferPayloadKey = transferPayloadKey();
+  save();
+  closeGroupModal();
+  $('#setup').hidden = true;
+  // إعادة اتصال بهوية الحساب المفتوح واشتراك حضور جهاته
+  if (mqtt) { try { mqtt.close(); } catch (_) {} connected = false; }
+  setTimeout(connectMqtt, 300);
+  for (const c of S.contacts) subscribePresence(c.code);
+  ui.tab = 'contacts'; ui.chatPeer = null;
+  render();
+  alert('أهلًا بعودتك ' + name + ' 👋 فُتح حسابك في هذا الجهاز');
+}
 function renderSettings() {
   const el = $('#settingsList'); if (!el) return;
   // لا تُعد بناء الإعدادات أثناء الكتابة في «تواصل معنا» (تضيع الكتابة/التركيز)
@@ -3873,6 +4125,7 @@ function renderSettings() {
       <div class="note">إخفاء حالتك يخفي «متصل الآن/آخر ظهور» عن الجميع،
       ومن عنده رمز دعوتك يستطيع الاتصال بك ومراسلتك ما لم تفعّل «جهاتي فقط» أو تحظره.</div>
     </div>`
+    + transferCardHtml()
     + contactsOnlyCardHtml()
     + notificationsCardHtml()
     + familyCardHtml()
@@ -3906,6 +4159,7 @@ function renderSettings() {
   $('#presenceToggle').onclick = async () => { S.showPresence = !S.showPresence; save();
     if (mqtt) { await publishPresence(); mqtt.close(); connected = false; setTimeout(connectMqtt, 300); }
     refreshContactsSettings(); };
+  wireTransferCard();
   wireContactsOnlyCard();
   wireNotificationsCard();
   wireFamilyCard();
@@ -4069,6 +4323,8 @@ async function startScan() {
   try { await video.play(); } catch (_) {}
   let notedForeign = false;
   const onDecoded = raw => { // يعيد true إن انتهى المسح
+    const transfer = P.parseTransferQr(raw || '');
+    if (transfer) { stopScan(); showTransferRestoreDialog(transfer); return true; }
     const fam = P.parseFamilyLink(raw || '');
     if (fam) { stopScan(); promptJoinFamily(fam); return true; }
     const add = P.parseScannedQr(raw || '');
@@ -7615,6 +7871,16 @@ function battleshipAuto(game) {
 }
 
 // ---------- بدء ----------
+{ const b = $('#setupOpenExisting');
+  if (b) b.onclick = () => showTransferRestoreDialog(''); }
+// رابط نقل #transfer=CODE (باركود من جهاز آخر/كاميرا آيفون)
+function processTransferHash() {
+  const code = P.parseTransferQr(location.hash || '');
+  if (!code || !(location.hash || '').includes('transfer=')) return;
+  history.replaceState(null, '', location.pathname + location.search);
+  setTimeout(() => showTransferRestoreDialog(code), 300);
+}
+window.addEventListener('hashchange', processTransferHash);
 if (!S.name) {
   $('#setup').hidden = false;
   $('#setupBtn').onclick = () => {
@@ -7628,6 +7894,7 @@ if (!S.name) {
 applyTheme(); render();
 flushFeedbackQueue(false); // «تواصل معنا»: إعادة محاولة المنتظر
 maybeShowInviteLanding(); // دعوة على أندرويد: بطاقة التوجيه قبل أي طلب
+processTransferHash(); // v49 رابط فتح حساب منقول
 processPendingAdd();
 processPendingFamily();
 // ارتفاع المنطقة المرئية فعليًا (سفاري/PWA + لوحة المفاتيح) حتى لا يُقصّ شريط الكتابة أسفل الشاشة
