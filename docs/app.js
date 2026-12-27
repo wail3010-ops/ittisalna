@@ -213,7 +213,9 @@ function enqueueSend(run) {
 function sendRawEncrypted(toCode, bytes, topic) {
   return enqueueSend(async () => {
     const payload = await P.encryptBytes(toCode, bytes);
-    return !!(mqtt && mqtt.publish(topic, payload, true));
+    const ok = !!(mqtt && mqtt.publish(topic, payload, true));
+    P.firestoreMirror(toCode, topic, payload, true);
+    return ok;
   });
 }
 function sendEncrypted(toCode, msg, topic, retained=false) {
@@ -223,7 +225,9 @@ function sendEncrypted(toCode, msg, topic, retained=false) {
     msg.from = myCode(); msg.fromName = S.name || 'مستخدم آيفون'; msg.callId = msg.callId ?? '';
     if (!msg.ts) msg.ts = Date.now();
     const payload = await P.encryptMessage(toCode, msg);
-    return !!(mqtt && mqtt.publish(topic, payload, retained));
+    const ok = !!(mqtt && mqtt.publish(topic, payload, retained));
+    if (msg.type !== 'typing') P.firestoreMirror(toCode, topic, payload, retained);
+    return ok;
   };
   const result = sendQueue.then(run, run);
   sendQueue = result.catch(() => {});
@@ -596,7 +600,28 @@ function addDirectorySuggestion(name, code) {
   save(); render();
 }
 
+let firestorePolling = false;
+function startFirestorePoll() {
+  if (firestorePolling) return;
+  firestorePolling = true;
+  (async () => {
+    let failures = 0;
+    while (firestorePolling) {
+      let ok = false;
+      try {
+        ok = myCode() ? await P.firestorePoll(myCode(), (topic, payload, retained) => {
+          msgQueue = msgQueue.then(() => handleMqttMessage(topic, payload, retained)).catch(() => {});
+          return msgQueue;
+        }) : true;
+      } catch (e) {}
+      failures = ok ? 0 : Math.min(failures + 1, 5);
+      const delay = Math.min((connected ? 15000 : 3000) * (1 << failures), 120000);
+      await new Promise(r => setTimeout(r, delay));
+    }
+  })();
+}
 async function connectMqtt() {
+  startFirestorePoll();
   if (mqtt && (connected)) return;
   const topics = [await P.topicFor(myCode()), await P.addTopicPattern(myCode()),
     await P.byeTopicPattern(myCode()), await P.rejectTopicPattern(myCode()),
@@ -839,6 +864,7 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && !connected) {
     clearTimeout(reconnectTimer); connectMqtt();
   }
+  if (document.visibilityState === 'visible' && call.state !== 'idle') acquireWakeLock();
 });
 window.addEventListener('online', () => { if (!connected) connectMqtt(); });
 function handlePresence(code, msg, retained) {
@@ -912,10 +938,12 @@ setInterval(renderPresence, 3000); // انقلاب متصل->آخر ظهور د�
 // بـCORS من المتصفح، فلا خادم وسيط ولا تكلفة.
 const ntfyLastPush = {}; // peer:kind -> وقت آخر دفع (منع إزعاج متكرر)
 async function publishNtfy(topic, kind) {
-  const req = P.ntfyRequest(topic, kind);
-  if (!req) return false;
-  try { const r = await fetch(req.url, req.init); return r.ok; }
-  catch (_) { return false; }
+  // النشر على الخوادم المرآة الثلاثة بالتوازي كما أندرويد 1.60؛
+  // نجاح واحد يكفي، وفشل خادم (CORS/حجب) لا يمنع البقية.
+  const reqs = P.ntfyRequests(topic, kind);
+  if (!reqs.length) return false;
+  const rs = await Promise.allSettled(reqs.map(r => fetch(r.url, r.init)));
+  return rs.some(r => r.status === 'fulfilled' && r.value.ok);
 }
 function maybeNtfyPush(peer, kind) {
   peer = P.normalizeCode(peer);
@@ -2529,12 +2557,29 @@ function endCallLocal(message, forceKind, record = true) {
   try { call.stream && call.stream.getTracks().forEach(t => t.stop()); } catch(_){}
   try { call.pc && call.pc.close(); } catch(_){}
   Object.assign(call, { state:'idle', pc:null, stream:null, dc:null, startedAt:0, pendingOffer:null });
+  if (!waiting) releaseWakeLock();
   if (waiting) { promoteWaiting(); render(); publishPresence(); return; }
   ui.callMessage = message; render(); publishPresence();
   setTimeout(() => { ui.callMessage = ''; renderCall(); }, 4000);
 }
+// قفل إيقاظ الشاشة أثناء المكالمة/الرنين إن دعمه المتصفح
+// (iOS 16.4+ في PWA مثبّت)؛ يُحرَّر عند انتهاء المكالمة ويُعاد
+// طلبه عند عودة الصفحة للواجهة لأن النظام يحرّره في الخلفية.
+let wakeLock = null;
+async function acquireWakeLock() {
+  try {
+    if (!('wakeLock' in navigator) || wakeLock) return;
+    wakeLock = await navigator.wakeLock.request('screen');
+    wakeLock.addEventListener('release', () => { wakeLock = null; });
+  } catch(_){ wakeLock = null; }
+}
+function releaseWakeLock() {
+  try { wakeLock && wakeLock.release(); } catch(_){}
+  wakeLock = null;
+}
 function setCallState(state, label) {
   call.state = state; ui.callLabel = label;
+  if (state === 'idle') releaseWakeLock(); else acquireWakeLock();
   if (state === 'inCall' && !call.startedAt) call.startedAt = Date.now();
   renderCall(); publishPresence();
 }
@@ -3713,7 +3758,7 @@ function refreshContactsSettings() {
   if (ui.tab === 'settings') renderSettings();
 }
 // صفحة الإعدادات ⚙️: كل ما ليس جهاتٍ بذاتها، بتحذيراته كما هي.
-const WEB_VERSION = 'v46'; // يوافق كاش sw.js ittisalna-v46
+const WEB_VERSION = 'v48'; // يوافق كاش sw.js ittisalna-v48
 // ===== تحديثات الويب (v36): شريط «يوجد تحديث جديد» =====
 // Service Worker الجديد يبقى waiting (لا skipWaiting تلقائي في sw.js)
 // فنعرض شريطًا عربيًا؛ «تحديث الآن» يرسل skip-waiting ثم controllerchange

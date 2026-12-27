@@ -110,6 +110,15 @@ export class PacketParser {
   }
 }
 
+// «تواصل معنا» (v1.46/ويب): نفس وسيط أندرويد broker.mqttdashboard.com
+// (retained محقّق هناك؛ EMQX العام يُسقط retained فلا يُستخدم للملاحظات).
+// من المتصفح: wss://mqtt-dashboard.com:8884/mqtt — تحقّق حيًا أن
+// retained المنشور عبره يُقرأ من broker.mqttdashboard.com (نفس الوسيط)،
+// بينما ws://broker.mqttdashboard.com:8000/mqtt يُحجب من صفحة HTTPS
+// (mixed content) وwss على broker.mqttdashboard.com:8884 لا يرد.
+export const FEEDBACK_WSS_URL = 'wss://mqtt-dashboard.com:8884/mqtt';
+export const FEEDBACK_TOPIC_PREFIX = 'ahlalbayt/feedback/v1/';
+
 export class MqttWsClient {
   /**
    * @param {string} url  مثل wss://broker.emqx.io:8084/mqtt
@@ -127,6 +136,7 @@ export class MqttWsClient {
     this.subAcksNeeded = 0;
     this.topics = [];
     this.will = null;
+    this.pendingAcks = new Map(); // packetId -> resolve(bool) لـPUBACK
   }
 
   setWill(topic, payload, retained) { this.will = { topic, payload, retained: !!retained }; }
@@ -163,6 +173,7 @@ export class MqttWsClient {
     };
     ws.onerror = () => { /* يتبعه onclose عادة */ };
     ws.onclose = () => {
+      this.failPendingAcks();
       const was = this.connected || !this.closed;
       this.connected = false;
       this.stopPinger();
@@ -198,8 +209,12 @@ export class MqttWsClient {
         this.sendRaw(packet(0x40, new Uint8Array([(pid >> 8) & 0xff, pid & 0xff])));
       }
       this.listener.onMessage(topic, payload, (flags & 0x01) !== 0);
+    } else if (type === 4) { // PUBACK: أكمل publishWithAck المنتظر
+      const pid = body.length >= 2 ? (body[0] << 8) | body[1] : 0;
+      const resolve = this.pendingAcks.get(pid);
+      if (resolve) { this.pendingAcks.delete(pid); resolve(true); }
     }
-    // PUBACK وPINGRESP وغيرهما: لا إجراء (كما في أندرويد).
+    // PINGRESP وغيره: لا إجراء.
   }
 
   markConnected() {
@@ -217,6 +232,31 @@ export class MqttWsClient {
     } catch (e) {
       return false;
     }
+  }
+
+  /** نشر QoS1 ينتظر PUBACK؛ true فقط عند وصوله (نجاح «تواصل معنا»). */
+  publishWithAck(topic, payload, retained, timeoutMs = 10000) {
+    if (!this.connected || !this.ws || this.ws.readyState !== 1)
+      return Promise.resolve(false);
+    const pid = this.nextId();
+    return new Promise(resolve => {
+      const timer = setTimeout(() => {
+        this.pendingAcks.delete(pid); resolve(false);
+      }, timeoutMs);
+      this.pendingAcks.set(pid, ok => { clearTimeout(timer); resolve(ok); });
+      try {
+        this.sendRaw(buildPublishPacket(pid, topic,
+          payload instanceof Uint8Array ? payload : new Uint8Array(payload),
+          !!retained));
+      } catch (e) {
+        this.pendingAcks.delete(pid); clearTimeout(timer); resolve(false);
+      }
+    });
+  }
+
+  failPendingAcks() {
+    for (const resolve of this.pendingAcks.values()) resolve(false);
+    this.pendingAcks.clear();
   }
 
   nextId() {
@@ -255,6 +295,7 @@ export class MqttWsClient {
   }
 
   close() {
+    this.failPendingAcks();
     try { if (this.ws && this.ws.readyState === 1) this.sendRaw(packet(0xe0, new Uint8Array(0))); } catch (e) {}
     this.closed = true;
     this.connected = false;

@@ -136,6 +136,76 @@ export const STUN_SERVERS = [
   { urls: 'stun:stun1.l.google.com:19302' },
 ];
 
+// v1.58: TURN مجاني (Open Relay static auth) يُضاف فور حساب بياناته
+// عند التحميل؛ المكالمات بعده تستفيد منه خلف NAT الصارم، وقبله أو عند
+// فشله يبقى STUN كما كان. الوسائط DTLS-SRTP مشفرة طرفًا لطرف.
+(async () => {
+  try {
+    const username = (Math.floor(Date.now() / 1000) + 86400) + ':familycall';
+    const key = await crypto.subtle.importKey('raw',
+      new TextEncoder().encode('openrelayprojectsecret'),
+      { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']);
+    const sig = await crypto.subtle.sign('HMAC', key,
+      new TextEncoder().encode(username));
+    const credential = btoa(String.fromCharCode(...new Uint8Array(sig)));
+    STUN_SERVERS.push(
+      { urls: 'turn:staticauth.openrelay.metered.ca:80', username, credential },
+      { urls: 'turn:staticauth.openrelay.metered.ca:443?transport=tcp', username, credential },
+      { urls: 'turns:staticauth.openrelay.metered.ca:443?transport=tcp', username, credential });
+  } catch (e) { /* STUN فقط كما قبل */ }
+})();
+
+// v1.58: Firestore قناة موازية لوسيط MQTT (نفس بروتوكول أندرويد):
+// كل رسالة مشفرة تُكتب أيضًا في users/familycall_<hash>/inbox،
+// والمستقبل يستطلع بريده ويمررها لنفس معالج MQTT ثم يحذفها.
+export const FIRESTORE_BASE = 'https://firestore.googleapis.com/v1/projects/w-tv-d5849'
+  + '/databases/(default)/documents';
+export const FIRESTORE_API_KEY = 'AIzaSyCX0guLAbz6xlbM8fdkyItYPGRqMAV4_mk';
+export async function firestoreMirror(toCode, topic, payload, retained) {
+  try {
+    if (!payload || !payload.length || payload.length > 700 * 1024) return;
+    const hash = await sha256Hex(normalizeCode(toCode));
+    let bin = '';
+    for (let i = 0; i < payload.length; i += 8192)
+      bin += String.fromCharCode(...payload.subarray(i, i + 8192));
+    await fetch(FIRESTORE_BASE + '/users/familycall_' + hash + '/inbox'
+      + '?documentId=' + crypto.randomUUID() + '&key=' + FIRESTORE_API_KEY, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fields: {
+        topic: { stringValue: topic },
+        payload: { stringValue: btoa(bin) },
+        retained: { booleanValue: !!retained },
+        ts: { integerValue: String(Date.now()) },
+      } }),
+    });
+  } catch (e) { /* MQTT هو الأساس؛ هذه نسخة احتياطية */ }
+}
+export async function firestorePoll(myCodeValue, handler) {
+  const hash = await sha256Hex(normalizeCode(myCodeValue));
+  const res = await fetch(FIRESTORE_BASE + '/users/familycall_' + hash
+    + '/inbox?pageSize=50&key=' + FIRESTORE_API_KEY);
+  if (!res.ok) return false;
+  const root = await res.json();
+  const docs = (root.documents || []).sort((a, b) =>
+    Number(a.fields?.ts?.integerValue || 0) - Number(b.fields?.ts?.integerValue || 0));
+  for (const doc of docs) {
+    const f = doc.fields || {};
+    const topic = f.topic?.stringValue || '';
+    const payload = f.payload?.stringValue || '';
+    if (topic && payload) {
+      try {
+        const bin = atob(payload);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        await handler(topic, bytes, !!f.retained?.booleanValue);
+      } catch (e) {}
+    }
+    if (doc.name) fetch('https://firestore.googleapis.com/v1/' + doc.name
+      + '?key=' + FIRESTORE_API_KEY, { method: 'DELETE' }).catch(() => {});
+  }
+  return true;
+}
+
 // نفس الوسيط المجاني الذي يستخدمه أندرويد عبر TLS على 8883،
 // لكن عبر WebSocket آمن (wss) كما يلزم للمتصفح: المنفذ 8084 والمسار /mqtt.
 export const BROKER_WSS_URL = 'wss://broker.emqx.io:8084/mqtt';
@@ -452,6 +522,9 @@ export function isVideoSignal(msg) {
 // يقرأه. الموضوع بمثابة كلمة سر: من يعرفه يستطيع الإرسال إليه، لذا
 // جسم الإشعار عام تمامًا (لا اسم مرسل ولا محتوى رسالة).
 export const NTFY_BASE = 'https://ntfy.sh';
+// نفس خوادم أندرويد 1.60 المرآة: النشر عليها كلها حتى لا يُسكت
+// سقوط/حجب خادم واحد تنبيه الإيقاظ (المستقبِل يشترك على خادمه).
+export const NTFY_BASES = ['https://ntfy.sh','https://ntfy.envs.net','https://ntfy.adminforge.de'];
 export function generateNtfyTopic(bytes) {
   const buf = bytes ? new Uint8Array(bytes) : new Uint8Array(16);
   if (!bytes) globalThis.crypto.getRandomValues(buf);
@@ -484,6 +557,15 @@ export function ntfyRequest(topic, kind) {
     headers:{ 'Title':'Ittisalna', 'Priority':k.priority, 'Tags':k.tags,
       'Click':ADD_LINK_BASE },
     body:k.body } };
+}
+/** طلبات النشر على الخوادم المرآة كلها (أندرويد 1.60)، أو [] لغير الصالح. */
+export function ntfyRequests(topic, kind) {
+  const k = NTFY_KINDS[kind];
+  if (!isValidNtfyTopic(topic) || !k) return [];
+  return NTFY_BASES.map(base => ({ url: base + '/' + topic, init:{ method:'POST',
+    headers:{ 'Title':'Ittisalna', 'Priority':k.priority, 'Tags':k.tags,
+      'Click':ADD_LINK_BASE },
+    body:k.body } }));
 }
 /** ندفع عبر ntfy فقط إن عرفنا موضوع الطرف ولم يكن في واجهة التطبيق الآن. */
 export function shouldNtfyPush(topic, foregroundOnline) {
