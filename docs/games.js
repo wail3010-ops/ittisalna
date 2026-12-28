@@ -54,6 +54,17 @@
 // لليد، مشفرة لرمز المستقبِل، وتُمْسح عند quit/رفض الجولة الجديدة.
 // ألعاب المضيف الحاكم: quiz/wordguess/colorcards/okey (الحركات
 // للمضيف، يتحقق ويبث). الباقي يتحقق كل طرف بإعادة الحساب.
+// mathrace {answer} | numguess {guess} | highcard {draw:true}
+//   (حتمية من seed، يتحقق كل طرف: state.seed/qIndex/roundNo/
+//   guesses[{code,value,hint}]/draws/lastResult[/lastDraws/secret])
+// baloot (مضيف حاكم، 4 لاعبين شركاء متقابلون): {bid:'pass'|'sun'|
+//   'hokm', suit?} ثم {card:'S7'}؛ phase bid1|bid2|play، ويد خاصة
+//   نصوص 'S7'..'CA' (5 ثم 8)، flipCard/buyer/contract/trump/trick/
+//   trickCodes/counts/match0/match1 حتى 152 بنطًا.
+// carrom (مضيف حاكم، لاعبان): {strikerX,angle,power}؛ المضيف يحسب
+//   الفيزياء الحتمية ويبث state.discs[{id,t,x,y}] وlastShot{pre,
+//   actorIdx,strikerX,angle,power,seq} لإعادة التشغيل كحركة عند
+//   العملاء (t: 0 أبيض، 1 أسود، 2 ملكة؛ queenPending/shotCount).
 // huroof «حروف» (مضيف حاكم وحكم): فريقان 2-8 لاعبين يتناوبهم
 // المضيف (الأول أخضر=1 يصل الأعلى بالأسفل، والثاني أحمر=2 يصل
 // اليمين باليسار)، لوحة سداسية 5×5 بـ25 حرفًا عربيًا بلا تكرار
@@ -89,7 +100,7 @@ export const GAME_KINDS = {
     desc:'المضيف يختار كلمة والباقون يخمنون حروفها (6 أخطاء)' },
   dice: { label:'نرد', icon:'🎲', min:2, max:4, hostAuth:false,
     desc:'سباق إلى 50، ورمية 6 تمنح دورًا إضافيًا' },
-  colorcards: { label:'بطاقات الألوان', icon:'🃏', min:2, max:4, hostAuth:true,
+  colorcards: { label:'أونو', icon:'🃏', min:2, max:4, hostAuth:true,
     desc:'طابِق اللون أو الرقم، وتخلّص من بطاقاتك أولًا' },
   okey: { label:'أوكي التركية', icon:'🀄', min:2, max:4, hostAuth:true,
     desc:'رتّب قطعك مجموعات وسلاسل وأنهِ برمي قطعة أخيرة' },
@@ -117,6 +128,16 @@ export const GAME_KINDS = {
     hostAuth:true, desc:'كلمة سرية للجميع عدا واحد — اسأل وصوّت واكشفه' },
   huroof: { label:'حروف', icon:'⬢', min:2, max:8,
     hostAuth:true, desc:'فريقان أخضر وأحمر على لوحة حروف سداسية 5×5 — أجب صح واصِل طرفيك' },
+  mathrace: { label:'سباق الحساب', icon:'➗', min:2, max:2,
+    hostAuth:false, desc:'20 سؤال حساب بالتناوب' },
+  numguess: { label:'تخمين الرقم', icon:'🎯', min:2, max:2,
+    hostAuth:false, desc:'خمّن الرقم 1-100 بالتلميحات' },
+  highcard: { label:'الرقم الأكبر', icon:'🂡', min:2, max:2,
+    hostAuth:false, desc:'7 جولات، صاحب الرقم الأكبر يفوز' },
+  baloot: { label:'بلوت', icon:'♠️', min:4, max:4,
+    hostAuth:true, desc:'بلوت: صن وحكم ومشاريع حتى 152' },
+  carrom: { label:'كيرم', icon:'🎯', min:2, max:2,
+    hostAuth:true, desc:'كيرم: اضرب الأقراص نحو جيوب الزوايا' },
 };
 export const GAME_KIND_LIST = Object.keys(GAME_KINDS);
 export const isGameKind = k => Object.prototype.hasOwnProperty.call(GAME_KINDS, k);
@@ -154,6 +175,11 @@ export const GAME_RULES = {
   drawguess: "المضيف يرسم كلمة عربية سرية والباقون يكتبون تخمينهم، خلال دقيقتين.\nمن يخمّن صح أولًا يأخذ +100 والرسام +50، وانتهاء الوقت دون تخمين = تعادل.",
   outsider: "كلمة سرية تصل الجميع عدا واحد «برا السالفة» يعرف القسم فقط.\nاسألوا بعضكم دون كشف الكلمة، ثم صوّتوا سرًا على من برا. إن كُشف خمّن الكلمة من 4 خيارات: إن أصاب +100 له، وإن أخطأ +50 للباقين. وإن لم يُكشف فاز بـ+100.",
   huroof: "فريقان على لوحة حروف 5×5: 🟢 الأخضر يوصّل أعلى اللوحة بأسفلها، و🔴 الأحمر يوصّل يمينها بيسارها. الأخضر يبدأ.\nفي دور فريقك اختر حرفًا غير مأخوذ فيظهر سؤال إجابته تبدأ بذلك الحرف غالبًا، ولكم 30 ثانية. أي لاعب من الفريق يستطيع الاختيار والإجابة، والمضيف حكم للإجابات الصوتية.\nالإجابة الصحيحة تلوّن الخلية بلون فريقك ويبقى الدور لكم؛ الخاطئة أو انتهاء الوقت ينقلان الدور للفريق الآخر. أول فريق يصل جهتَيه بسلسلة خلايا متجاورة من لونه يفوز.",
+  mathrace: "20 سؤال حساب (جمع وطرح وضرب) بالتناوب، 10 أسئلة لكل لاعب.\nاختر الإجابة الصحيحة من أربعة خيارات: الصحيحة +10 نقاط. صاحب النقاط الأكثر يفوز.",
+  numguess: "رقم سري من 1 إلى 100.\nخمّنا بالتناوب، وبعد كل تخمين يظهر تلميح: الرقم أكبر أو أصغر، ويضيق النطاق. من يخمّن الرقم بالضبط يفوز.",
+  highcard: "7 جولات. في كل جولة يسحب كل لاعب بطاقة من 1 إلى 13.\nصاحب الرقم الأكبر يكسب الجولة، وصاحب جولات أكثر في النهاية يفوز.",
+  baloot: "4 لاعبين، شريكك يقابلك. 32 ورقة (7 إلى آس).\nالشراء: تُكشف ورقة، وبالتناوب: حكم (نوع المكشوفة) أو صن أو بس، ثم جولة ثانية حكم بنوع آخر. المشتري يأخذ المكشوفة وتُكمل الأوراق إلى 8.\nاللعب: اتبع النوع إن استطعت، وإلا اقطع بالحكم إن عندك. في الحكم الولد أقوى ثم 9.\nالمشاريع تُحسب تلقائيًا: سرا 20، خمسين 50، مية 100، أربع مية 400 في الصن، وبلوت (شيخ وبنت الحكم) 20.\nالحساب بالأبناط حتى 152، وإن خسر المشتري النشرة أخذ الخصم كل شيء (خسران).",
+  carrom: "لوحة مربعة وجيوب في الزوايا الأربع.\nحرّك المضرب على خطك الأسفل بالسحب، ثم اسحب على اللوحة لتحديد الاتجاه والقوة، واضغط «اضرب».\nالقرص الأبيض أو الأسود في الجيب = 10 نقاط ويستمر دورك. الملكة الحمراء = 50 لكن يجب «تغطيتها» بإسقاط قرص آخر في ضربتك التالية وإلا عادت للوسط.\nإن سقط مضربك في الجيب فهو خطأ: −10 ويمر الدور. تنتهي اللعبة بانتهاء الأقراص وصاحب النقاط الأكثر يفوز.",
   chess: "أُزيلت لعبة الشطرنج من «اتصالنا» ولم تعد متاحة للعب.",
 };
 
@@ -362,6 +388,8 @@ const okeyHandPoints = (hand, okeyFace) =>
 /** يد خاصة: نصوص وكائنات معًا (المخطط الموحد). */
 export function handStrings(kind, hand) {
   return (hand || []).map(x => kind === 'okey' ? tileFaceStr(x)
+    : kind === 'baloot' ? (typeof x === 'object'
+        ? (x.card || (x.suit || '') + (x.rank || '')) : x)
     : kind === 'dominoes' ? (typeof x === 'object' ? x.a + '-' + x.b : x)
     : kind === 'sudoku' ? (typeof x === 'object'
         ? x.cell + ':' + x.digit : x)
@@ -372,6 +400,11 @@ export function handStrings(kind, hand) {
 export function handObjects(kind, hand) {
   return (hand || []).map((x, i) => {
     if (x && typeof x === 'object' && x.id) return x;
+    if (kind === 'baloot') {
+      const card = handStrings(kind, [x])[0];
+      return { id:'h' + i + '-' + card, card,
+        suit: card.slice(0, 1), rank: card.slice(1) };
+    }
     if (kind === 'dominoes' || kind === 'sudoku' || kind === 'outsider') return x;
     const f = kind === 'okey' ? tileFaceStr(x) : cardFace(x);
     return kind === 'okey' ? tileObject(f, 'h' + i + '-' + f)
@@ -984,7 +1017,7 @@ export function canonicalizeState(kind, stateIn, players, gameId) {
     s.commit = s.commit || null;
     s.lastRoll = s.lastRoll || null;
   }
-  if (kind === 'colorcards' || kind === 'okey') {
+  if (kind === 'colorcards' || kind === 'okey' || kind === 'baloot') {
     let counts = {};
     if (s.counts && !Array.isArray(s.counts)) counts = { ...s.counts };
     else if (Array.isArray(s.countsList))
@@ -1135,6 +1168,55 @@ export function canonicalizeState(kind, stateIn, players, gameId) {
       s.turn = s.turnCode;
     }
   }
+  if (kind === 'mathrace' || kind === 'numguess'
+      || kind === 'highcard') {
+    s.seed = s.seed || '';
+    s.qIndex = s.qIndex || 0;
+    s.roundNo = s.roundNo || 1;
+    s.guesses = Array.isArray(s.guesses) ? s.guesses : [];
+    s.draws = (s.draws && typeof s.draws === 'object') ? s.draws : {};
+    s.lastDraws = (s.lastDraws && typeof s.lastDraws === 'object')
+      ? s.lastDraws : null;
+    s.lastResult = s.lastResult || '';
+    if (kind !== 'numguess' || s.status !== 'finished')
+      delete s.secret;
+  }
+  if (kind === 'baloot') {
+    s.seed = s.seed || '';
+    s.dealer = Number.isInteger(s.dealer) ? s.dealer : 0;
+    s.handNo = s.handNo || 1;
+    s.flipCard = s.flipCard || '';
+    s.bidPasses = s.bidPasses || 0;
+    s.buyer = s.buyer || '';
+    s.contract = s.contract || '';
+    s.trump = s.trump || '';
+    s.trick = Array.isArray(s.trick) ? s.trick : [];
+    s.trickCodes = Array.isArray(s.trickCodes) ? s.trickCodes : [];
+    s.trickNo = s.trickNo || 0;
+    s.handPoints0 = s.handPoints0 || 0;
+    s.handPoints1 = s.handPoints1 || 0;
+    s.lastTrick = s.lastTrick || '';
+    s.project0 = s.project0 || 0;
+    s.project1 = s.project1 || 0;
+    s.projectName = s.projectName || '';
+    s.balootTeam = Number.isInteger(s.balootTeam) ? s.balootTeam : -1;
+    s.match0 = s.match0 || 0;
+    s.match1 = s.match1 || 0;
+    s.lastHandScore = s.lastHandScore || '';
+    s.lastHandBuyerWon = !!s.lastHandBuyerWon;
+  }
+  if (kind === 'carrom') {
+    s.discs = (Array.isArray(s.discs) ? s.discs : [])
+      .filter(d => d && typeof d === 'object')
+      .map((d, i) => ({ id: Number.isInteger(d.id) ? d.id : i,
+        t: Number.isInteger(d.t) ? d.t : 0,
+        x: Number(d.x) || 0, y: Number(d.y) || 0 }));
+    s.queenPending = Number.isInteger(s.queenPending)
+      ? s.queenPending : -1;
+    s.shotCount = s.shotCount || 0;
+    s.lastShot = (s.lastShot && typeof s.lastShot === 'object')
+      ? s.lastShot : null;
+  }
   return s;
 }
 
@@ -1166,6 +1248,8 @@ export function canonicalMove(kind, moveIn, myHand) {
   }
   if (move.hash && !move.commit) move.commit = move.hash;
   if (move.commit && !move.hash) move.hash = move.commit;
+  if (kind === 'baloot' && move.card && typeof move.card === 'object')
+    move.card = handStrings('baloot', [move.card])[0];
   if (kind === 'colorcards' && move.play) {
     const card = (myHand || []).find(c =>
       c.id === move.play || cardFace(c) === move.play);
@@ -1204,7 +1288,8 @@ export function canonicalMove(kind, moveIn, myHand) {
 export function createGameState(kind, players, opts = {}) {
   const codes = playerCodes(players);
   const seed = opts.seed || randomSeed();
-  const starterIndex = ((opts.starterIdx || 0) % codes.length
+  const starterIndex = (((opts.starterIdx != null
+      ? opts.starterIdx : opts.starterIndex) || 0) % codes.length
     + codes.length) % codes.length;
   const state = {
     v:2, gameId: opts.gameId || '', kind,
@@ -1813,6 +1898,376 @@ export function applyGameMove(kind, stateIn, players, actor, moveIn,
     action, done, setTurn, players });
 }
 
+// ---------- سباق الحساب / تخمين الرقم / الرقم الأكبر ----------
+// حتمية من seed بنفس Rng أندرويد (FNV-1a + mulberry32) حرفيًا.
+export const MATH_QUESTIONS = 20; // 10 لكل لاعب بالتناوب
+export const HIGHCARD_ROUNDS = 7;
+const rngNextInt = (rng, bound) => Math.floor(rng() * bound);
+/** سؤال i: {a, op(0=+,1=-,2=×), b, answer, choices[4]}. */
+export function mathQuestion(seed, i) {
+  const rng = seededRng(seed + ':math:' + i);
+  const op = rngNextInt(rng, 3);
+  let a, b, ans;
+  if (op === 2) {
+    a = 2 + rngNextInt(rng, 8); b = 2 + rngNextInt(rng, 8); ans = a * b;
+  } else if (op === 1) {
+    a = 5 + rngNextInt(rng, 40); b = 1 + rngNextInt(rng, a - 1);
+    ans = a - b;
+  } else {
+    a = 3 + rngNextInt(rng, 60); b = 3 + rngNextInt(rng, 60); ans = a + b;
+  }
+  const ch = [ans];
+  const offs = [1, -1, 2, -2, 10, -10, 5, -5];
+  for (let k = 0; k < offs.length && ch.length < 4; k++) {
+    const v = ans + offs[(k + rngNextInt(rng, 3)) % offs.length];
+    if (v < 0) continue;
+    if (!ch.includes(v)) ch.push(v);
+  }
+  while (ch.length < 4) ch.push(ans + 3 + ch.length);
+  for (let k = 3; k > 0; k--) {
+    const j = rngNextInt(rng, k + 1);
+    [ch[k], ch[j]] = [ch[j], ch[k]];
+  }
+  return { a, op, b, answer: ans, choices: ch };
+}
+export const mathOpSymbol = op => op === 2 ? '×' : op === 1 ? '−' : '+';
+/** الرقم السري 1..100 (ثقة عائلية، التلميحات علنية). */
+export const numSecret = seed =>
+  1 + rngNextInt(seededRng(seed + ':numguess'), 100);
+/** بطاقة 1..13 للاعب idx في الجولة r (تبدأ من 1). */
+export const highCardValue = (seed, round, idx) =>
+  1 + rngNextInt(seededRng(seed + ':high:' + round + ':' + idx), 13);
+
+// ---------- بلوت (مضيف حاكم، 4 لاعبين، شركاء متقابلون) ----------
+// 32 ورقة 'S7'..'CA'؛ شراء حكم/صن/بس بجولتين، مشاريع تلقائية،
+// بلوت K+Q الحكم، والمباراة بالأبناط حتى 152 (BalootLogic.java).
+export const BALOOT_SUITS = ['S', 'H', 'D', 'C'];
+export const BALOOT_RANKS = ['7', '8', '9', '10', 'J', 'Q', 'K', 'A'];
+export const BALOOT_TARGET = 152;
+export const balootSuit = card => card ? String(card).slice(0, 1) : '';
+export const balootRank = card =>
+  card && String(card).length >= 2 ? String(card).slice(1) : '';
+export function balootStrength(card, trump) {
+  const r = balootRank(card);
+  if (balootSuit(card) === trump)
+    return { J:8, '9':7, A:6, '10':5, K:4, Q:3, '8':2 }[r] || 1;
+  return { A:8, '10':7, K:6, Q:5, J:4, '9':3, '8':2 }[r] || 1;
+}
+export function balootPoints(card, trump) {
+  const r = balootRank(card);
+  if (balootSuit(card) === trump && r === 'J') return 20;
+  if (balootSuit(card) === trump && r === '9') return 14;
+  return { A:11, '10':10, K:4, Q:3, J:2 }[r] || 0;
+}
+/** الأوراق القانونية: اتبع النوع، وإلا اقطع بالحكم إن عندك. */
+export function balootLegal(hand, trick, trump) {
+  if (!trick || !trick.length) return [...hand];
+  const lead = balootSuit(trick[0]);
+  const follow = hand.filter(c => balootSuit(c) === lead);
+  if (follow.length) return follow;
+  if (trump) {
+    const cut = hand.filter(c => balootSuit(c) === trump);
+    if (cut.length) return cut;
+  }
+  return [...hand];
+}
+/** قيمة أعلى مشروع باليد: سرا 20، خمسين 50، مية 100، أربع مية 400. */
+export function balootProjectValue(hand, sun) {
+  let best = 0;
+  for (const s of BALOOT_SUITS) {
+    const has = BALOOT_RANKS.map(r => hand.includes(s + r));
+    let run = 0;
+    for (let i = 0; i <= 8; i++) {
+      if (i < 8 && has[i]) { run++; continue; }
+      if (run === 3) best = Math.max(best, 20);
+      if (run === 4) best = Math.max(best, 50);
+      if (run >= 5) best = Math.max(best, 100);
+      run = 0;
+    }
+  }
+  for (const r of BALOOT_RANKS) {
+    const n = hand.filter(c => balootRank(c) === r).length;
+    if (n === 4) {
+      if (sun && r === 'A') best = Math.max(best, 400);
+      else if (r !== '7' && r !== '8') best = Math.max(best, 100);
+    }
+  }
+  return best;
+}
+const balootPrivHand = (priv, code) =>
+  handStrings('baloot', (priv.hands && priv.hands[code]) || []);
+function balootDeal(state, priv, codes, seed, handNo, dealer) {
+  let deck = [];
+  for (const s of BALOOT_SUITS)
+    for (const r of BALOOT_RANKS) deck.push(s + r);
+  deck = shuffled(deck, seededRng(seed + ':baloot:' + handNo));
+  priv.hands = {};
+  for (const code of codes) priv.hands[code] = deck.splice(0, 5);
+  const flip = deck.shift();
+  priv.deck = deck;
+  state.phase = 'bid1';
+  state.dealer = dealer;
+  state.handNo = handNo;
+  state.flipCard = flip;
+  state.bidPasses = 0;
+  state.buyer = '';
+  state.contract = '';
+  state.trump = '';
+  state.trick = [];
+  state.trickCodes = [];
+  state.trickNo = 0;
+  state.handPoints0 = 0;
+  state.handPoints1 = 0;
+  state.lastTrick = '';
+  state.counts = Object.fromEntries(codes.map(c => [c, 5]));
+  state.turnIndex = (dealer + 1) % 4;
+}
+function balootStartPlay(state, priv, codes, buyer, contract, trump) {
+  const deck = [...(priv.deck || [])];
+  for (const code of codes) {
+    const hand = balootPrivHand(priv, code);
+    if (code === buyer) hand.push(state.flipCard);
+    while (hand.length < 8) hand.push(deck.shift());
+    priv.hands[code] = hand;
+  }
+  priv.deck = deck;
+  const sun = contract === 'sun';
+  const proj = [0, 0], projName = ['', ''];
+  codes.forEach((code, i) => {
+    const v = balootProjectValue(balootPrivHand(priv, code), sun);
+    if (v > proj[i % 2]) {
+      proj[i % 2] = v;
+      projName[i % 2] = v >= 400 ? 'أربع مية' : v >= 100 ? 'مية'
+        : v >= 50 ? 'خمسين' : v >= 20 ? 'سرا' : '';
+    }
+  });
+  if (proj[0] === proj[1]) { proj[0] = 0; proj[1] = 0; }
+  else if (proj[0] > proj[1]) proj[1] = 0;
+  else proj[0] = 0;
+  state.project0 = proj[0];
+  state.project1 = proj[1];
+  state.projectName = proj[0] > 0 ? projName[0] : projName[1];
+  let balootTeam = -1;
+  if (!sun) codes.forEach((code, i) => {
+    const h = balootPrivHand(priv, code);
+    if (h.includes(trump + 'K') && h.includes(trump + 'Q'))
+      balootTeam = i % 2;
+  });
+  state.balootTeam = balootTeam;
+  state.phase = 'play';
+  state.buyer = buyer;
+  state.contract = contract;
+  state.trump = trump;
+  state.counts = Object.fromEntries(codes.map(c => [c, 8]));
+  state.turnIndex = ((state.dealer || 0) + 1) % 4;
+}
+
+// ---------- كيرم (مضيف حاكم، فيزياء حتمية CarromLogic.java) ----------
+// إحداثيات 0..100 (y للأسفل). اللاعب 0 يضرب من الأسفل (y=84)
+// للأعلى، واللاعب 1 من الأعلى (y=16) للأسفل. t: 0 أبيض، 1 أسود
+// (10)، 2 ملكة (50 وتُغطّى بقرص في الضربة التالية). إسقاط قرص
+// يُبقي الدور، وسقوط المضرب خطأ (−10 ويمر الدور).
+export const CARROM = {
+  board: 100, coinR: 1.9, strikerR: 2.6, pocketR: 5.2,
+  baseY0: 84, baseY1: 16, minX: 22, maxX: 78,
+  queenPoints: 50, coinPoints: 10, foulPenalty: 10,
+};
+const carromRound2 = v => Math.round(v * 100) / 100;
+const carromClamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+export function carromInitialDiscs() {
+  const out = [{ id:0, t:2, x:50, y:50 }]; // الملكة
+  let id = 1;
+  for (let ring = 0; ring < 2; ring++) {
+    const r = ring === 0 ? 4.6 : 9.0;
+    for (let i = 0; i < 6; i++) {
+      const a = Math.PI * 2 * i / 6 + ring * Math.PI / 6;
+      out.push({ id: id++, t: (i + ring) % 2,
+        x: carromRound2(50 + r * Math.cos(a)),
+        y: carromRound2(50 + r * Math.sin(a)) });
+    }
+  }
+  return out;
+}
+/**
+ * محاكاة حتمية (dt ثابت، احتكاك، تصادم مرن، ارتداد جدران، جيوب
+ * الزوايا). angle بالدرجات (0=+x، ‏-90=للأعلى).
+ * تعيد {discs:[{id,t,x,y}] الباقية، pocketed:[أنواع المسقطة]،
+ * strikerPocketed، frames:[[x,y,...]...]} — إطارات الحركة للمضرب
+ * ثم الأقراص بترتيب الإدخال، و-999 للمسقط.
+ */
+export function carromSimulate(coins, playerIdx, strikerX, angleDeg,
+    power) {
+  const radius = d => d.t === 3 ? CARROM.strikerR : CARROM.coinR;
+  const mass = d => d.t === 3 ? 1.6 : 1.0;
+  const striker = { id:-1, t:3,
+    x: carromClamp(strikerX, CARROM.minX, CARROM.maxX),
+    y: playerIdx === 0 ? CARROM.baseY0 : CARROM.baseY1,
+    vx:0, vy:0, pocketed:false };
+  const speed = 30 + carromClamp(power, 0, 100) * 1.05;
+  const rad = angleDeg * Math.PI / 180;
+  striker.vx = speed * Math.cos(rad);
+  striker.vy = speed * Math.sin(rad);
+  const all = [striker, ...coins.map(c => ({
+    id:c.id, t:c.t, x:c.x, y:c.y, vx:0, vy:0, pocketed:false }))];
+  const frameOf = () => all.flatMap(d =>
+    d.pocketed ? [-999, -999] : [d.x, d.y]);
+  const frames = [];
+  const dt = 1 / 240, friction = 26;
+  const corners = [[0,0], [100,0], [0,100], [100,100]];
+  for (let step = 0; step < 240 * 14; step++) {
+    const moving = all.some(d => !d.pocketed
+      && Math.hypot(d.vx, d.vy) > 0.01);
+    if (!moving && step > 0) break;
+    if (step % 6 === 0) frames.push(frameOf());
+    for (const d of all) {
+      if (d.pocketed) continue;
+      d.x += d.vx * dt;
+      d.y += d.vy * dt;
+      const sp = Math.hypot(d.vx, d.vy);
+      if (sp > 0) {
+        const ns = Math.max(0, sp - friction * dt);
+        d.vx *= ns / sp; d.vy *= ns / sp;
+        if (ns < 0.6) { d.vx = 0; d.vy = 0; }
+      }
+      for (const [cx, cy] of corners) {
+        if (Math.hypot(d.x - cx, d.y - cy) < CARROM.pocketR) {
+          d.pocketed = true; d.vx = 0; d.vy = 0; break;
+        }
+      }
+      if (d.pocketed) continue;
+      const r = radius(d);
+      if (d.x < r) { d.x = r; d.vx = Math.abs(d.vx) * 0.75; }
+      if (d.x > CARROM.board - r) {
+        d.x = CARROM.board - r; d.vx = -Math.abs(d.vx) * 0.75;
+      }
+      if (d.y < r) { d.y = r; d.vy = Math.abs(d.vy) * 0.75; }
+      if (d.y > CARROM.board - r) {
+        d.y = CARROM.board - r; d.vy = -Math.abs(d.vy) * 0.75;
+      }
+    }
+    for (let i = 0; i < all.length; i++) {
+      const a = all[i];
+      if (a.pocketed) continue;
+      for (let j = i + 1; j < all.length; j++) {
+        const b = all[j];
+        if (b.pocketed) continue;
+        const dx = b.x - a.x, dy = b.y - a.y;
+        const dist = Math.hypot(dx, dy);
+        const min = radius(a) + radius(b);
+        if (dist === 0 || dist >= min) continue;
+        const nx = dx / dist, ny = dy / dist;
+        const overlap = (min - dist) / 2;
+        a.x -= nx * overlap; a.y -= ny * overlap;
+        b.x += nx * overlap; b.y += ny * overlap;
+        const vn = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
+        if (vn >= 0) continue;
+        const imp = -(1 + 0.92) * vn / (1 / mass(a) + 1 / mass(b));
+        a.vx -= imp / mass(a) * nx;
+        a.vy -= imp / mass(a) * ny;
+        b.vx += imp / mass(b) * nx;
+        b.vy += imp / mass(b) * ny;
+      }
+    }
+  }
+  frames.push(frameOf());
+  const pocketed = [], discs = [];
+  let strikerPocketed = false;
+  for (const d of all) {
+    if (d.t === 3) strikerPocketed = d.pocketed;
+    else if (d.pocketed) pocketed.push(d.t);
+    else discs.push({ id:d.id, t:d.t,
+      x: carromRound2(d.x), y: carromRound2(d.y) });
+  }
+  return { discs, pocketed, strikerPocketed, frames };
+}
+function carromSearchAim(coins, playerIdx, fallback) {
+  const baseY = playerIdx === 0 ? CARROM.baseY0 : CARROM.baseY1;
+  const pockets = [[2,2], [98,2], [2,98], [98,98]];
+  const candidates = [fallback];
+  for (const coin of coins) for (const [px, py] of pockets) {
+    const dx = coin.x - px, dy = coin.y - py;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 1) continue;
+    const gx = coin.x + dx / dist * (CARROM.coinR + CARROM.strikerR);
+    const gy = coin.y + dy / dist * (CARROM.coinR + CARROM.strikerR);
+    if (playerIdx === 0 && gy > baseY - 4) continue;
+    if (playerIdx === 1 && gy < baseY + 4) continue;
+    for (const sxOff of [0, -6, 6]) {
+      const sx = carromClamp(gx + sxOff, CARROM.minX, CARROM.maxX);
+      const ang = Math.atan2(gy - baseY, gx - sx) * 180 / Math.PI;
+      const sin = Math.sin(ang * Math.PI / 180);
+      if (playerIdx === 0 && sin > -0.2) continue;
+      if (playerIdx === 1 && sin < 0.2) continue;
+      const travel = Math.hypot(gx - sx, gy - baseY);
+      for (const pf of [0.85, 1.15]) {
+        const power = carromClamp(
+          (28 + travel * 0.85 + dist * 0.35) * pf, 25, 98);
+        candidates.push([sx, ang, power]);
+      }
+    }
+  }
+  let best = null, bestScore = -1e18;
+  for (const cand of candidates) {
+    const shot = carromSimulate(coins, playerIdx,
+      cand[0], cand[1], cand[2]);
+    let score = 0;
+    for (const t of shot.pocketed) score += t === 2 ? 45 : 100;
+    if (shot.strikerPocketed) score -= 160;
+    for (const d of shot.discs) {
+      const nearest = Math.min(...pockets.map(([px, py]) =>
+        Math.hypot(d.x - px, d.y - py)));
+      score -= nearest * 0.15;
+    }
+    if (score > bestScore) { bestScore = score; best = cand; }
+  }
+  return best;
+}
+/** تصويب الروبوت: {strikerX, angle, power} مع خطأ حسب الصعوبة. */
+export function carromBotAim(coins, playerIdx, medium, rng) {
+  const baseY = playerIdx === 0 ? CARROM.baseY0 : CARROM.baseY1;
+  const pockets = [[2,2], [98,2], [2,98], [98,98]];
+  let bestScore = -1e18;
+  let best = [50, playerIdx === 0 ? -90 : 90, 55];
+  for (const coin of coins) for (const [px, py] of pockets) {
+    const dx = coin.x - px, dy = coin.y - py;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 1) continue;
+    const gx = coin.x + dx / dist * (CARROM.coinR + CARROM.strikerR);
+    const gy = coin.y + dy / dist * (CARROM.coinR + CARROM.strikerR);
+    if (playerIdx === 0 && gy > baseY - 4) continue;
+    if (playerIdx === 1 && gy < baseY + 4) continue;
+    const sx = carromClamp(gx, CARROM.minX, CARROM.maxX);
+    const ang = Math.atan2(gy - baseY, gx - sx) * 180 / Math.PI;
+    const sin = Math.sin(ang * Math.PI / 180);
+    if (playerIdx === 0 && sin > -0.2) continue;
+    if (playerIdx === 1 && sin < 0.2) continue;
+    const travel = Math.hypot(gx - sx, gy - baseY);
+    const score = -dist - travel * 0.4 + (coin.t === 2 ? 18 : 0)
+      - Math.abs(gx - sx) * 1.2;
+    if (score > bestScore) {
+      bestScore = score;
+      best = [sx, ang,
+        carromClamp(28 + travel * 0.85 + dist * 0.35, 30, 95)];
+    }
+  }
+  const searched = carromSearchAim(coins, playerIdx, best);
+  if (searched) {
+    const err = medium ? 0.9 : 2.6;
+    searched[1] += (rng() * 2 - 1) * err;
+    searched[2] = carromClamp(searched[2]
+      * (1 + (rng() * 2 - 1) * (medium ? 0.05 : 0.18)), 10, 100);
+    return { strikerX: searched[0], angle: searched[1],
+      power: searched[2] };
+  }
+  best[1] += (rng() * 2 - 1) * (medium ? 1.4 : 3.2);
+  best[2] = carromClamp(best[2]
+    * (1 + (rng() * 2 - 1) * (medium ? 0.08 : 0.3)), 10, 100);
+  best[0] = carromClamp(best[0]
+    + (rng() * 2 - 1) * (medium ? 0.6 : 2.5),
+    CARROM.minX, CARROM.maxX);
+  return { strikerX: best[0], angle: best[1], power: best[2] };
+}
+
 // ---------- ألعاب إضافية (نفس المخطط الموحد v2) ----------
 // gomoku/snakes/checkers/chess/ludo/race2048/battleship: يتحقق كل
 // طرف. dominoes/sudoku/crossword/drawguess: مضيف حاكم (أيدٍ/حلول
@@ -2006,6 +2461,33 @@ function createNewGame(kind, state, priv, codes, opts, rng, seed) {
       state.starterIndex = 0;
       state.turnIndex = 0;
       priv.seed = seed;
+      break;
+    }
+    case 'mathrace': case 'numguess': case 'highcard':
+      // حتمية من seed، يتحقق كل طرف (لا يد خاصة)
+      state.seed = seed;
+      state.qIndex = 0;
+      state.roundNo = 1;
+      state.guesses = [];
+      state.draws = {};
+      state.lastResult = '';
+      break;
+    case 'baloot': {
+      if (codes.length !== 4) return false;
+      state.seed = seed;
+      state.match0 = 0;
+      state.match1 = 0;
+      state.lastHandScore = '';
+      balootDeal(state, priv, codes, seed, 1, state.starterIndex % 4);
+      break;
+    }
+    case 'carrom': {
+      if (codes.length !== 2) return false;
+      state.discs = carromInitialDiscs();
+      state.queenPending = -1;
+      state.shotCount = 0;
+      state.lastShot = null;
+      state.message = '🎯 اضرب الأقراص نحو الجيوب في الزوايا';
       break;
     }
     default: return false;
@@ -2720,6 +3202,268 @@ function applyNewGame(kind, ctx) {
     }
     return null;
   }
+  if (kind === 'mathrace' || kind === 'numguess'
+      || kind === 'highcard') {
+    if (state.turnCode !== actor) return null;
+    const actorIdx = codes.indexOf(actor);
+    const bestOfScores = () => {
+      const best = Math.max(...codes.map(c => state.scores[c] || 0));
+      const winners = codes.filter(c => (state.scores[c] || 0) === best);
+      return winners.length === 1 ? winners[0] : 'draw';
+    };
+    if (kind === 'mathrace') {
+      const qi = state.qIndex || 0;
+      if (qi >= MATH_QUESTIONS) return null;
+      const q = mathQuestion(state.seed, qi);
+      if (!q.choices.includes(move.answer)) return null;
+      const correct = move.answer === q.answer;
+      if (correct) state.scores[actor] = (state.scores[actor] || 0) + 10;
+      state.lastResult = (correct ? '✅ ' : '❌ ') + q.a + ' '
+        + mathOpSymbol(q.op) + ' ' + q.b + ' = ' + q.answer;
+      state.qIndex = qi + 1;
+      if (qi + 1 >= MATH_QUESTIONS)
+        return done(finish(state, bestOfScores(),
+          'انتهى سباق الحساب ➗'));
+    } else if (kind === 'numguess') {
+      const guess = move.guess;
+      if (!Number.isInteger(guess) || guess < 1 || guess > 100)
+        return null;
+      const secret = numSecret(state.seed);
+      const hint = guess === secret ? '='
+        : guess < secret ? 'أكبر ⬆️' : 'أصغر ⬇️';
+      state.guesses = [...(state.guesses || []),
+        { code: actor, value: guess, hint }];
+      state.lastResult = guess + ' ← ' + hint;
+      if (guess === secret) {
+        state.scores[actor] = (state.scores[actor] || 0) + 100;
+        state.secret = secret;
+        return done(finish(state, actor, 'خمّن الرقم 🎯'));
+      }
+    } else { // highcard: كلٌّ يسحب، الأكبر يكسب الجولة
+      const round = state.roundNo || 1;
+      const draws = { ...(state.draws || {}) };
+      if (draws[actor] != null) return null;
+      draws[actor] = highCardValue(state.seed, round, actorIdx);
+      state.draws = draws;
+      state.lastResult = '';
+      if (Object.keys(draws).length < codes.length) {
+        state.turnIndex = (actorIdx + 1) % codes.length;
+        return done();
+      }
+      const best = Math.max(...codes.map(c => draws[c] || 0));
+      const winners = codes.filter(c => draws[c] === best);
+      const tie = winners.length !== 1;
+      if (!tie)
+        state.scores[winners[0]] = (state.scores[winners[0]] || 0) + 1;
+      state.lastResult = tie ? 'تعادل في الجولة 🤝'
+        : 'فاز بالجولة صاحب ' + best;
+      state.lastDraws = { ...draws };
+      state.draws = {};
+      if (round >= HIGHCARD_ROUNDS)
+        return done(finish(state, bestOfScores(),
+          'انتهت جولات الرقم الأكبر 🂡'));
+      state.roundNo = round + 1;
+      state.turnIndex = round % codes.length;
+      return done();
+    }
+    state.turnIndex = (actorIdx + 1) % codes.length;
+    return done();
+  }
+  if (kind === 'baloot') {
+    if (codes.length !== 4 || !priv.hands) return null;
+    if (actor !== state.turnCode) return null;
+    const idx = codes.indexOf(actor);
+    if (state.phase === 'bid1' || state.phase === 'bid2') {
+      const flipSuit = balootSuit(state.flipCard);
+      if (move.bid === 'sun') {
+        balootStartPlay(state, priv, codes, actor, 'sun', '');
+        return done();
+      }
+      if (move.bid === 'hokm') {
+        const s = state.phase === 'bid1' ? flipSuit : move.suit;
+        if (!BALOOT_SUITS.includes(s)
+            || (state.phase === 'bid2' && s === flipSuit)) return null;
+        balootStartPlay(state, priv, codes, actor, 'hokm', s);
+        return done();
+      }
+      if (move.bid !== 'pass') return null;
+      const passes = (state.bidPasses || 0) + 1;
+      if (passes >= 4) {
+        if (state.phase === 'bid1') {
+          state.phase = 'bid2';
+          state.bidPasses = 0;
+          state.turnIndex = ((state.dealer || 0) + 1) % 4;
+        } else {
+          balootDeal(state, priv, codes, state.seed,
+            (state.handNo || 1) + 1, ((state.dealer || 0) + 1) % 4);
+        }
+        return done();
+      }
+      state.bidPasses = passes;
+      state.turnIndex = (idx + 1) % 4;
+      return done();
+    }
+    if (state.phase !== 'play') return null;
+    const card = move.card;
+    const hand = balootPrivHand(priv, actor);
+    if (!hand.includes(card)) return null;
+    const trick = [...(state.trick || [])];
+    const trickCodes = [...(state.trickCodes || [])];
+    const trump = state.trump || '';
+    if (!balootLegal(hand, trick, trump).includes(card)) return null;
+    hand.splice(hand.indexOf(card), 1);
+    priv.hands[actor] = hand;
+    state.counts = { ...(state.counts || {}), [actor]: hand.length };
+    trick.push(card);
+    trickCodes.push(actor);
+    if (trick.length < 4) {
+      state.trick = trick;
+      state.trickCodes = trickCodes;
+      state.turnIndex = (idx + 1) % 4;
+      return done();
+    }
+    const lead = balootSuit(trick[0]);
+    let win = 0;
+    for (let i = 1; i < 4; i++) {
+      const c = trick[i], w = trick[win];
+      const cT = !!trump && balootSuit(c) === trump;
+      const wT = !!trump && balootSuit(w) === trump;
+      if (cT && !wT) win = i;
+      else if (cT === wT && (balootSuit(c) === lead || cT)
+          && balootStrength(c, trump) > balootStrength(w, trump))
+        win = i;
+    }
+    const winner = trickCodes[win];
+    const winTeam = codes.indexOf(winner) % 2;
+    let pts = trick.reduce((s, c) => s + balootPoints(c, trump), 0);
+    const trickNo = (state.trickNo || 0) + 1;
+    if (trickNo === 8) pts += 10; // آخر أكلة
+    state['handPoints' + winTeam] =
+      (state['handPoints' + winTeam] || 0) + pts;
+    state.trickNo = trickNo;
+    state.lastTrick = winner;
+    state.trick = [];
+    state.trickCodes = [];
+    if (trickNo < 8) {
+      state.turnIndex = codes.indexOf(winner);
+      return done();
+    }
+    const sun = state.contract === 'sun';
+    const buyerTeam = codes.indexOf(state.buyer) % 2;
+    const hp = [state.handPoints0 || 0, state.handPoints1 || 0];
+    const proj = [state.project0 || 0, state.project1 || 0];
+    if ((state.balootTeam ?? -1) >= 0) proj[state.balootTeam] += 20;
+    const total = sun ? 130 : 162;
+    const score = [0, 1].map(t =>
+      Math.round((hp[t] + proj[t]) / (sun ? 5 : 10)));
+    const buyerWon = hp[buyerTeam] + proj[buyerTeam]
+      > (total + proj[0] + proj[1]) / 2;
+    if (!buyerWon) { // خسران: الخصم يأخذ كل شيء
+      const all = score[0] + score[1];
+      score[buyerTeam] = 0;
+      score[1 - buyerTeam] = all;
+    }
+    const match = [(state.match0 || 0) + score[0],
+      (state.match1 || 0) + score[1]];
+    const lastScore = score[0] + '-' + score[1];
+    if ((match[0] >= BALOOT_TARGET || match[1] >= BALOOT_TARGET)
+        && match[0] !== match[1]) {
+      const wt = match[0] > match[1] ? 0 : 1;
+      state.match0 = match[0];
+      state.match1 = match[1];
+      state.lastHandScore = lastScore;
+      state.lastHandBuyerWon = buyerWon;
+      return done(finish(state, codes[wt],
+        'فاز فريق ' + (wt + 1) + ' بالبلوت ♠️ '
+        + match[0] + '-' + match[1]));
+    }
+    balootDeal(state, priv, codes, state.seed,
+      (state.handNo || 1) + 1, ((state.dealer || 0) + 1) % 4);
+    state.match0 = match[0];
+    state.match1 = match[1];
+    state.lastHandScore = lastScore;
+    state.lastHandBuyerWon = buyerWon;
+    return done();
+  }
+  if (kind === 'carrom') {
+    if (codes.length !== 2) return null;
+    const actorIdx = codes.indexOf(actor);
+    if (actorIdx !== state.turnIndex) return null;
+    const strikerX = move.strikerX != null ? Number(move.strikerX) : 50;
+    const angle = move.angle != null ? Number(move.angle)
+      : actorIdx === 0 ? -90 : 90;
+    const power = move.power != null ? Number(move.power) : 50;
+    if (![strikerX, angle, power].every(Number.isFinite)) return null;
+    if (strikerX < CARROM.minX - 0.01 || strikerX > CARROM.maxX + 0.01
+        || power < 5 || power > 100) return null;
+    const sin = Math.sin(angle * Math.PI / 180);
+    if (actorIdx === 0 && sin > -0.2) return null;
+    if (actorIdx === 1 && sin < 0.2) return null;
+    const coins = (state.discs || []).map(d => ({ ...d }));
+    const pre = coins.map(d => ({ ...d }));
+    const shot = carromSimulate(coins, actorIdx, strikerX, angle, power);
+    let gained = 0, queenIn = false;
+    for (const t of shot.pocketed) {
+      if (t === 2) { queenIn = true; gained += CARROM.queenPoints; }
+      else gained += CARROM.coinPoints;
+    }
+    let msg = '';
+    if (state.queenPending === actorIdx) {
+      const coinIn = shot.pocketed.some(t => t !== 2);
+      if (coinIn && !shot.strikerPocketed) {
+        msg += '👑 غطّيت الملكة! ';
+      } else {
+        state.scores[actor] = Math.max(0,
+          (state.scores[actor] || 0) - CARROM.queenPoints);
+        const q = { id:0, t:2, x:50, y:50 };
+        if (shot.discs.some(d => Math.hypot(d.x - 50, d.y - 50) < 4))
+          q.y = 42;
+        shot.discs.push(q);
+        msg += '👑 لم تُغطَّ الملكة فعادت للوسط. ';
+      }
+      state.queenPending = -1;
+    }
+    if (queenIn) {
+      if (shot.strikerPocketed) {
+        gained -= CARROM.queenPoints;
+        shot.discs.push({ id:0, t:2, x:50, y:50 });
+        msg += '👑 الملكة عادت بسبب الخطأ. ';
+      } else {
+        state.queenPending = actorIdx;
+        msg += '👑 أسقطت الملكة! غطِّها بقرص في ضربتك التالية. ';
+      }
+    }
+    state.scores[actor] = (state.scores[actor] || 0) + gained;
+    if (shot.strikerPocketed) {
+      state.scores[actor] = Math.max(0,
+        state.scores[actor] - CARROM.foulPenalty);
+      msg += '⚠️ خطأ: سقط المضرب في الجيب (−'
+        + CARROM.foulPenalty + '). ';
+    }
+    if (shot.pocketed.length)
+      msg += '🎯 أسقطت ' + shot.pocketed.length
+        + ' (+' + gained + '). ';
+    else if (!shot.strikerPocketed) msg += 'لم يسقط شيء. ';
+    state.discs = shot.discs;
+    state.shotCount = (state.shotCount || 0) + 1;
+    state.lastShot = { pre, actorIdx,
+      strikerX: carromRound2(strikerX), angle: carromRound2(angle),
+      power: carromRound2(power), seq: (state.seq || 1) + 1 };
+    let keepTurn = shot.pocketed.length > 0 && !shot.strikerPocketed;
+    if (state.queenPending === actorIdx) keepTurn = true;
+    if (!shot.discs.length) {
+      state.queenPending = -1;
+      const s0 = state.scores[codes[0]] || 0;
+      const s1 = state.scores[codes[1]] || 0;
+      msg += 'انتهت الأقراص 🏁';
+      return done(finish(state,
+        s0 === s1 ? 'draw' : codes[s0 > s1 ? 0 : 1], msg));
+    }
+    if (!keepTurn) state.turnIndex = (actorIdx + 1) % 2;
+    else msg += 'دورك من جديد ▶️';
+    state.message = msg;
+    return done();
+  }
   return null;
 }
 function slide2048(grid, dir) {
@@ -2759,8 +3503,9 @@ export const SOLO_DIFFICULTIES = {
   medium: { label:'متوسط 🙂', skill:0.62 },
   hard:   { label:'صعب 🔥', skill:0.92 },
 };
-// كل الألعاب الـ21 متاحة وحدك؛ «برا السالفة» بروبوتين، و«تخمين
-// الكلمة» الروبوت صاحب الكلمة، و«رسم وتخمين» أنت ترسم وهو يخمّن.
+// كل الألعاب الـ26 متاحة وحدك؛ «برا السالفة» بروبوتين، و«بلوت»
+// بثلاثة روبوتات (4 لاعبين)، و«تخمين الكلمة» الروبوت صاحب
+// الكلمة، و«رسم وتخمين» أنت ترسم وهو يخمّن.
 export const SOLO_GAME_KINDS = [...GAME_KIND_LIST];
 export const isSoloGameKind = k => SOLO_GAME_KINDS.includes(k);
 
@@ -3219,6 +3964,70 @@ export function botNextAction(kind, stateIn, players, bot, priv = {},
           choice: knows() ? correct : pick(wrong) });
       }
       return null;
+    }
+    case 'mathrace': {
+      if (!myTurn) return null;
+      const q = mathQuestion(st.seed, st.qIndex || 0);
+      const wrong = q.choices.filter(c => c !== q.answer);
+      return act({ answer: knows() ? q.answer : pick(wrong) });
+    }
+    case 'numguess': {
+      if (!myTurn) return null;
+      let lo = 1, hi = 100;
+      for (const e of st.guesses || []) {
+        if (String(e.hint).startsWith('أكبر')) lo = Math.max(lo, e.value + 1);
+        else if (String(e.hint).startsWith('أصغر'))
+          hi = Math.min(hi, e.value - 1);
+      }
+      if (lo > hi) { lo = 1; hi = 100; }
+      return act({ guess: difficulty === 'easy'
+        ? lo + Math.floor(rng() * (hi - lo + 1))
+        : Math.floor((lo + hi) / 2) });
+    }
+    case 'highcard': {
+      if (!myTurn) return null;
+      return act({ draw: true });
+    }
+    case 'baloot': {
+      if (!myTurn) return null;
+      const myHand = handStrings('baloot', hand);
+      if (st.phase === 'bid1' || st.phase === 'bid2') {
+        const flipSuit = balootSuit(st.flipCard);
+        let sunScore = 0, hokmScore = 0;
+        for (const c of myHand) {
+          sunScore += balootPoints(c, '');
+          if (balootSuit(c) === flipSuit)
+            hokmScore += balootPoints(c, flipSuit);
+        }
+        const bar = difficulty === 'easy' ? 30 : 22;
+        if (sunScore >= bar + 8) return act({ bid:'sun' });
+        if (st.phase === 'bid1' && hokmScore >= bar)
+          return act({ bid:'hokm' });
+        if (st.phase === 'bid2') {
+          for (const suit of BALOOT_SUITS) {
+            if (suit === flipSuit) continue;
+            const sc = myHand.filter(c => balootSuit(c) === suit)
+              .reduce((s, c) => s + balootPoints(c, suit), 0);
+            if (sc >= bar) return act({ bid:'hokm', suit });
+          }
+        }
+        return act({ bid:'pass' });
+      }
+      const legal = balootLegal(myHand, st.trick || [], st.trump || '');
+      if (!legal.length) return null;
+      // أرخص ورقة قانونية (يحتفظ بالشرف)
+      const card = legal.reduce((best, c) => {
+        const cost = balootPoints(c, st.trump || '') * 10
+          + balootStrength(c, st.trump || '')
+          + (difficulty === 'easy' ? rng() * 30 : 0);
+        return cost < best.cost ? { card:c, cost } : best;
+      }, { card: legal[0], cost: Infinity }).card;
+      return act({ card });
+    }
+    case 'carrom': {
+      if (!myTurn) return null;
+      return act(carromBotAim(st.discs || [], codes.indexOf(bot),
+        difficulty !== 'easy', rng));
     }
     default: return null;
   }
