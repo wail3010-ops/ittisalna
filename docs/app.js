@@ -2691,6 +2691,7 @@ function stopWaitingBeep() { if (waitingBeep) { clearInterval(waitingBeep); wait
 const gcall = { state:'idle', groupId:'', groupName:'', callId:'',
   initiator:'', video:false, peers:new Map(), localStream:null,
   videoStream:null, videoFacing:'user', muted:false, speaker:false,
+  hostMuted:false, raised:false, modSeq:0, lastModSeq:0,
   startedAt:0, ringTimer:null, joinTimer:null, pendingOffer:null,
   outgoing:false };
 const knownGroupCalls = {}; // groupId -> {callId,groupName,from,fromName,participants,video,ts}
@@ -2704,7 +2705,7 @@ function sendGroupSignal(to, type, extra = {}) {
     fromName:S.name || 'مستخدم آيفون', groupName:gcall.groupName,
     members: group ? group.members : [],
     participants: gcallParticipants(),
-    createdBy: group ? group.createdBy : '',
+    createdBy: group ? group.createdBy : '', host:gcall.initiator,
     video:gcall.video, ts:Date.now(), ...extra }));
 }
 function groupPeerEntry(code, name, status) {
@@ -2713,7 +2714,9 @@ function groupPeerEntry(code, name, status) {
   if (!peer) {
     peer = { code, name:name || contactName(code), status:status || 'invited',
       pc:null, pendingIce:[], remoteSet:false, audioStream:null,
-      videoStream:null, videoSender:null, offerSent:false };
+      videoStream:null, videoSender:null, offerSent:false,
+      hostMuted:false, raised:false, micMuted:false,
+      remoteAudioTrack:null };
     const early = gEarlyIce.get(gcall.callId + ':' + code);
     if (early) { peer.pendingIce.push(...early);
       gEarlyIce.delete(gcall.callId + ':' + code); }
@@ -2729,6 +2732,8 @@ function attachGroupAudio(peer) {
     box.appendChild(a); }
   if (peer.audioStream && a.srcObject !== peer.audioStream)
     a.srcObject = peer.audioStream;
+  // بوابة المستقبِل: المكتوم من المضيف لا يُسمع هنا ولو تجاهل جهازه
+  a.muted = !!peer.hostMuted;
   a.play().catch(() => {});
 }
 function newGroupPc(peer) {
@@ -2745,7 +2750,9 @@ function newGroupPc(peer) {
       e.track.onended = () => { peer.videoStream = null; renderGroupStage(); };
       e.track.onmute = () => renderGroupStage();
     } else {
-      peer.audioStream = stream; attachGroupAudio(peer);
+      peer.audioStream = stream; peer.remoteAudioTrack = e.track;
+      e.track.enabled = !peer.hostMuted;
+      attachGroupAudio(peer);
     }
     renderGroupStage();
   };
@@ -2784,6 +2791,13 @@ function dropGroupPeer(code, status) {
   if (!peer) return;
   dropGroupPeerPc(peer);
   peer.status = status || 'left';
+  if (peer.code === gcall.initiator) {
+    // غادر المضيف: لا يبقى أحد مكتومًا بلا مضيف يسمح له
+    gcall.hostMuted = false; gcall.raised = false; applyGroupMic();
+    for (const x of gcall.peers.values()) {
+      x.hostMuted = false; x.raised = false; gateGroupPeer(x);
+    }
+  }
   renderGroupStage(); checkGroupCallEnd();
 }
 async function offerToGroupPeer(peer, flags) {
@@ -2815,7 +2829,8 @@ async function answerGroupPeer(peer, sdp) {
 }
 async function ensureGroupLocalStream(withVideo) {
   if (!gcall.localStream) gcall.localStream = await getMic();
-  gcall.localStream.getAudioTracks().forEach(t => { t.enabled = !gcall.muted; });
+  gcall.localStream.getAudioTracks().forEach(t => {
+    t.enabled = !gcall.muted && !gcall.hostMuted; });
   if (withVideo && !gcall.videoStream) {
     try { gcall.videoStream = await getCamera(gcall.videoFacing); }
     catch (e) { ui.callMessage = cameraErrorMessage(e); }
@@ -2830,7 +2845,8 @@ function resetGroupCall() {
   try { gcall.videoStream?.getTracks().forEach(t => t.stop()); } catch (_) {}
   Object.assign(gcall, { state:'idle', groupId:'', groupName:'', callId:'',
     initiator:'', video:false, peers:new Map(), localStream:null,
-    videoStream:null, muted:false, startedAt:0, pendingOffer:null,
+    videoStream:null, muted:false, hostMuted:false, raised:false,
+    modSeq:0, lastModSeq:0, startedAt:0, pendingOffer:null,
     outgoing:false });
   renderGroupStage(); renderCall(); publishPresence();
 }
@@ -2865,7 +2881,8 @@ async function startGroupCall(group, selectedCodes, withVideo) {
   unlockAudio();
   Object.assign(gcall, { state:'active', groupId:group.groupId,
     groupName:group.name, callId:newMsgId(), initiator:myCode(),
-    video:!!withVideo, peers:new Map(), muted:false, startedAt:0,
+    video:!!withVideo, peers:new Map(), muted:false, hostMuted:false,
+    raised:false, modSeq:0, lastModSeq:0, startedAt:0,
     outgoing:true, pendingOffer:null });
   for (const m of chosen) groupPeerEntry(m.code, m.name, 'ringing');
   try {
@@ -2897,7 +2914,8 @@ function storeKnownGroupCall(msg, from, fromName) {
   knownGroupCalls[String(msg.groupId).toLowerCase()] = {
     callId:msg.callId, groupId:String(msg.groupId).toLowerCase(),
     groupName:msg.groupName || (groupById(msg.groupId) || {}).name || 'مجموعة',
-    from, fromName, participants, video:msg.video === true, ts:Date.now() };
+    from, fromName, host:msg.host || from, participants,
+    video:msg.video === true, ts:Date.now() };
   renderCall(); renderChatList();
 }
 async function acceptGroupCall(withVideo) {
@@ -2905,6 +2923,8 @@ async function acceptGroupCall(withVideo) {
   const pending = gcall.pendingOffer;
   unlockAudio(); stopRingtone(); clearTimeout(gcall.ringTimer);
   gcall.state = 'active'; gcall.outgoing = false;
+  gcall.hostMuted = false; gcall.raised = false;
+  gcall.modSeq = 0; gcall.lastModSeq = 0;
   gcall.peers = new Map();
   for (const m of pending.participants)
     if (m.code !== myCode() && !isBlocked(m.code))
@@ -2925,6 +2945,7 @@ async function acceptGroupCall(withVideo) {
       && !(pending.sdp || '').includes('m=video'))
     await offerToGroupPeer(initiatorPeer, { renegotiate:true });
   gcall.pendingOffer = null;
+  announceGroupMicState();
   // شبكة mesh: اعرض الانضمام على بقية المشاركين فيردّون تلقائيًا
   for (const peer of [...gcall.peers.values()])
     if (peer.code !== pending.from && peer.status === 'invited')
@@ -2959,8 +2980,9 @@ async function joinKnownGroupCall(groupId, withVideo) {
   }
   unlockAudio();
   Object.assign(gcall, { state:'active', groupId, groupName:known.groupName,
-    callId:known.callId, initiator:known.from, video:!!withVideo,
-    peers:new Map(), muted:false, startedAt:0, outgoing:false,
+    callId:known.callId, initiator:known.host || known.from,
+    video:!!withVideo, peers:new Map(), muted:false, hostMuted:false,
+    raised:false, modSeq:0, lastModSeq:0, startedAt:0, outgoing:false,
     pendingOffer:null });
   for (const m of known.participants)
     groupPeerEntry(m.code, m.name, 'connecting');
@@ -2994,9 +3016,156 @@ function leaveGroupCall() {
     gcall.outgoing ? 'outgoing' : 'incoming');
 }
 async function toggleGroupMute() {
+  if (gcall.hostMuted) { raiseGroupHand(!gcall.raised); return; }
   gcall.muted = !gcall.muted;
-  gcall.localStream?.getAudioTracks()
-    .forEach(t => { t.enabled = !gcall.muted; });
+  applyGroupMic();
+  announceGroupMicState();
+  renderGroupStage();
+}
+// ---------- v1.75 تحكّم المضيف بالمايك ----------
+const isGroupHost = () => !!gcall.initiator
+  && gcall.initiator === myCode();
+function applyGroupMic() {
+  gcall.localStream?.getAudioTracks().forEach(t => {
+    t.enabled = !gcall.muted && !gcall.hostMuted; });
+}
+function gateGroupPeer(peer) {
+  if (peer.remoteAudioTrack) peer.remoteAudioTrack.enabled = !peer.hostMuted;
+  const a = document.querySelector(
+    '#groupAudios audio[data-gpeer="' + peer.code + '"]');
+  if (a) a.muted = !!peer.hostMuted;
+}
+function broadcastGroupMod(extra) {
+  for (const peer of gcall.peers.values())
+    if (['joined', 'connecting', 'ringing', 'invited'].includes(peer.status))
+      sendGroupSignal(peer.code, 'group_mod', extra);
+}
+function hostSetGroupMuted(code, m) {
+  if (!isGroupHost() || gcall.state !== 'active') return;
+  const peer = gcall.peers.get(P.normalizeCode(code));
+  if (!peer) return;
+  peer.hostMuted = m;
+  if (!m) peer.raised = false;
+  gateGroupPeer(peer);
+  broadcastGroupMod({ action:m ? 'mute' : 'unmute', target:peer.code,
+    muted:m, seq:++gcall.modSeq });
+  ui.callMessage = m ? '🔇 كتمت ' + peer.name
+    : '🎤 سمحت لـ' + peer.name + ' بالكلام';
+  renderCall(); renderGroupStage();
+}
+function hostMuteAllGroup() {
+  if (!isGroupHost() || gcall.state !== 'active') return;
+  for (const peer of gcall.peers.values()) {
+    peer.hostMuted = true; gateGroupPeer(peer);
+  }
+  broadcastGroupMod({ action:'mute_all', seq:++gcall.modSeq });
+  ui.callMessage = '🔇 كتمت الجميع — أنت المتحدث';
+  renderCall(); renderGroupStage();
+}
+function hostOnlyGroupSpeaker(code) {
+  if (!isGroupHost() || gcall.state !== 'active') return;
+  const target = P.normalizeCode(code);
+  let name = target === myCode() ? 'أنت' : target;
+  for (const peer of gcall.peers.values()) {
+    peer.hostMuted = peer.code !== target;
+    if (!peer.hostMuted) { peer.raised = false; name = peer.name; }
+    gateGroupPeer(peer);
+  }
+  broadcastGroupMod({ action:'only', target, seq:++gcall.modSeq });
+  ui.callMessage = '🎤 المتحدث الآن: ' + name;
+  renderCall(); renderGroupStage();
+}
+function raiseGroupHand(raise) {
+  if (isGroupHost() || gcall.state !== 'active') return;
+  gcall.raised = raise;
+  broadcastGroupMod({ action:raise ? 'raise' : 'lower' });
+  ui.callMessage = raise ? '✋ رفعت يدك — بانتظار سماح المضيف'
+    : 'أنزلت يدك';
+  renderCall(); renderGroupStage();
+}
+function announceGroupMicState() {
+  if (gcall.state !== 'active') return;
+  broadcastGroupMod({ action:'mic_state',
+    muted:gcall.muted || gcall.hostMuted, selfMuted:gcall.muted,
+    hostMuted:gcall.hostMuted, raised:gcall.raised });
+}
+function maybeSendModSnapshot(peer) {
+  if (!isGroupHost() || gcall.state !== 'active') return;
+  const peers = [...gcall.peers.values()];
+  sendGroupSignal(peer.code, 'group_mod', { action:'snapshot',
+    seq:gcall.modSeq,
+    mutedCodes:peers.filter(x => x.hostMuted).map(x => x.code),
+    raisedCodes:peers.filter(x => x.raised).map(x => x.code) });
+}
+function handleGroupMod(msg, from, fromName) {
+  const action = msg.action;
+  const sender = gcall.peers.get(from);
+  if (!sender) return;
+  if (action === 'raise' || action === 'lower') {
+    sender.raised = action === 'raise';
+    if (sender.raised && isGroupHost()) {
+      ui.callMessage = '✋ ' + sender.name + ' يطلب الكلام';
+      renderCall();
+    }
+    renderGroupStage(); return;
+  }
+  if (action === 'mic_state') {
+    sender.micMuted = msg.muted === true;
+    sender.raised = msg.raised === true;
+    if (msg.hostMuted === true && !sender.hostMuted) {
+      sender.hostMuted = true; gateGroupPeer(sender);
+    }
+    renderGroupStage(); return;
+  }
+  if (!P.isHostModCommand(action, gcall.initiator, from)) return;
+  const seq = typeof msg.seq === 'number' ? msg.seq : 0;
+  if (seq > 0 && seq < gcall.lastModSeq) return;
+  if (seq > 0 && seq === gcall.lastModSeq && action !== 'snapshot') return;
+  if (seq > gcall.lastModSeq) gcall.lastModSeq = seq;
+  const target = P.normalizeCode(msg.target || '');
+  const setMe = m => {
+    gcall.hostMuted = m;
+    if (!m) gcall.raised = false;
+    applyGroupMic(); announceGroupMicState();
+  };
+  if (action === 'mute' || action === 'unmute') {
+    const m = action === 'mute';
+    if (target === myCode()) {
+      setMe(m);
+      ui.callMessage = m ? '🔇 كتمك المضيف — ارفع يدك ✋ لطلب الكلام'
+        : '🎤 سمح لك المضيف بالكلام';
+      renderCall();
+    } else {
+      const peer = gcall.peers.get(target);
+      if (peer) { peer.hostMuted = m;
+        if (!m) peer.raised = false; gateGroupPeer(peer); }
+    }
+  } else if (action === 'mute_all') {
+    for (const peer of gcall.peers.values())
+      if (peer.code !== gcall.initiator) {
+        peer.hostMuted = true; gateGroupPeer(peer); }
+    if (!isGroupHost()) { setMe(true);
+      ui.callMessage = '🔇 كتم المضيف الجميع'; renderCall(); }
+  } else if (action === 'only') {
+    for (const peer of gcall.peers.values())
+      if (peer.code !== gcall.initiator) {
+        peer.hostMuted = peer.code !== target;
+        if (!peer.hostMuted) peer.raised = false;
+        gateGroupPeer(peer); }
+    if (!isGroupHost()) { setMe(target !== myCode());
+      ui.callMessage = gcall.hostMuted
+        ? '🔇 المضيف حدّد متحدثًا آخر' : '🎤 أنت المتحدث الآن';
+      renderCall(); }
+  } else if (action === 'snapshot') {
+    const mutedSet = new Set((msg.mutedCodes || []).map(P.normalizeCode));
+    for (const peer of gcall.peers.values())
+      if (peer.code !== gcall.initiator) {
+        peer.hostMuted = mutedSet.has(peer.code); gateGroupPeer(peer); }
+    if (!isGroupHost()) { setMe(mutedSet.has(myCode()));
+      if (gcall.hostMuted) {
+        ui.callMessage = '🔇 كتمك المضيف — ارفع يدك ✋ لطلب الكلام';
+        renderCall(); } }
+  }
   renderGroupStage();
 }
 async function toggleGroupCamera() {
@@ -3095,6 +3264,13 @@ async function handleGroupCallSignal(msg, from, fromName) {
 
   const sameCall = gcall.state !== 'idle' && gcall.callId === msg.callId
     && gcall.groupId === groupId;
+  if (sameCall && !gcall.initiator && msg.host)
+    gcall.initiator = P.normalizeCode(msg.host);
+  if (msg.type === 'group_mod') {
+    if (sameCall && gcall.state === 'active')
+      handleGroupMod(msg, from, fromName);
+    return;
+  }
   if (msg.type === 'group_offer') {
     if (sameCall && gcall.state === 'active') {
       // انضمام مشارك جديد أو إعادة تفاوض كاميرا: ردّ تلقائي
@@ -3108,7 +3284,8 @@ async function handleGroupCallSignal(msg, from, fromName) {
         catch (_) { return; }
         peer.offerSent = false;
       }
-      try { await answerGroupPeer(peer, msg.sdp); }
+      try { await answerGroupPeer(peer, msg.sdp);
+        maybeSendModSnapshot(peer); }
       catch (_) { peer.status = 'failed'; renderGroupStage(); }
       return;
     }
@@ -3122,7 +3299,8 @@ async function handleGroupCallSignal(msg, from, fromName) {
       }
       Object.assign(gcall, { state:'ringing', groupId,
         groupName:msg.groupName || group.name, callId:msg.callId,
-        initiator:from, video:msg.video === true, peers:new Map(),
+        initiator:msg.host || from, video:msg.video === true,
+        peers:new Map(),
         outgoing:false, pendingOffer:{ from, fromName, sdp:msg.sdp,
           participants:P.normalizeGroupMembers(msg.participants),
           video:msg.video === true } });
@@ -3152,6 +3330,7 @@ async function handleGroupCallSignal(msg, from, fromName) {
     try {
       await peer.pc.setRemoteDescription({ type:'answer', sdp:msg.sdp });
       peer.remoteSet = true; peer.offerSent = false; peer.status = 'joined';
+      maybeSendModSnapshot(peer);
       if (!gcall.startedAt) gcall.startedAt = Date.now();
       for (const c of peer.pendingIce) peer.pc.addIceCandidate(c).catch(() => {});
       peer.pendingIce = [];
@@ -3225,25 +3404,59 @@ function renderGroupStage() {
   stage.hidden = false;
   $('#groupStageTitle').textContent = '👥 ' + gcall.groupName;
   const peers = [...gcall.peers.values()];
-  const tiles = [{ code:myCode(), name:(S.name || 'أنا') + ' (أنا)',
-      stream:gcall.videoStream, status:'joined', mine:true },
+  const modLabel = x => x.hostMuted ? ' • 🔇 كتمه المضيف'
+    : x.raised ? ' • ✋ يطلب الكلام' : x.micMuted ? ' • 🔇' : '';
+  const tiles = [{ code:myCode(),
+      name:(S.name || 'أنا') + ' (أنا)' + (isGroupHost() ? ' 👑 المضيف' : ''),
+      stream:gcall.videoStream, status:'joined', mine:true,
+      extra:gcall.hostMuted ? ' • 🔇 كتمك المضيف'
+        : gcall.raised ? ' • ✋ طلبت الكلام'
+        : gcall.muted ? ' • 🔇' : ' • 🎤' },
     ...peers.map(p => ({ code:p.code, name:p.name, stream:p.videoStream,
-      status:p.status, mine:false }))];
+      status:p.status, mine:false, extra:modLabel(p) }))];
   $('#groupGrid').innerHTML = tiles.map(t => `<div class="gtile">
     ${t.stream ? `<video autoplay playsinline muted data-gtile="${t.code}"${t.mine && gcall.videoFacing === 'user' ? ' class="mirror"' : ''}></video>`
       : '<div class="gavatar">👤</div>'}
-    <div class="gname">${esc(t.name)} — ${esc(P.groupMemberStatusLabel(t.status))}</div>
+    <div class="gname">${esc(t.name)} — ${esc(P.groupMemberStatusLabel(t.status))}${esc(t.extra || '')}</div>
   </div>`).join('');
   for (const t of tiles) {
     if (!t.stream) continue;
     const v = document.querySelector('video[data-gtile="' + t.code + '"]');
     if (v && v.srcObject !== t.stream) { v.srcObject = t.stream; v.play().catch(() => {}); }
   }
-  $('#groupMembers').innerHTML = peers.map(p =>
-    `<div class="row"><b>${esc(p.name)}</b><span class="muted">${esc(P.groupMemberStatusLabel(p.status))}</span></div>`).join('');
+  const host = isGroupHost();
+  $('#groupMembers').innerHTML =
+    (host ? '<div class="row"><b>🎛️ تحكّم المضيف — أنت تحدّد من يتكلم</b></div>'
+      + '<div class="row"><button class="btn danger" id="gMuteAllBtn">🔇 كتم الجميع</button>'
+      + '<button class="btn alt" id="gOnlyMeBtn">🎤 أنا فقط أتحدث</button></div>' : '')
+    + (!host && gcall.hostMuted
+      ? '<div class="row"><button class="btn alt" id="gRaiseBtn">'
+        + (gcall.raised ? '✋ طلبك وصل للمضيف — اضغط للإلغاء'
+                        : '✋ اطلب الكلام من المضيف') + '</button></div>' : '')
+    + peers.map(p =>
+    `<div class="row"><b>${p.raised ? '✋ ' : ''}${esc(p.name)}${p.hostMuted ? ' 🔇' : ' 🎤'}</b><span class="muted">${esc(P.groupMemberStatusLabel(p.status))}${esc(modLabel(p))}</span>`
+    + (host && ['joined', 'ringing', 'connecting', 'invited'].includes(p.status)
+      ? `<button class="btn ${p.hostMuted ? 'alt' : 'danger'}" data-gmod-toggle="${p.code}">${p.hostMuted ? (p.raised ? '✅ سماح' : '🎤 سماح') : '🔇 كتم'}</button>`
+        + `<button class="btn alt" data-gmod-only="${p.code}">🎤 هو فقط</button>` : '')
+    + '</div>').join('');
+  const muteAllBtn = $('#gMuteAllBtn');
+  if (muteAllBtn) muteAllBtn.onclick = hostMuteAllGroup;
+  const onlyMeBtn = $('#gOnlyMeBtn');
+  if (onlyMeBtn) onlyMeBtn.onclick = () => hostOnlyGroupSpeaker(myCode());
+  const raiseBtn = $('#gRaiseBtn');
+  if (raiseBtn) raiseBtn.onclick = () => raiseGroupHand(!gcall.raised);
+  document.querySelectorAll('[data-gmod-toggle]').forEach(b => {
+    b.onclick = () => {
+      const peer = gcall.peers.get(b.dataset.gmodToggle);
+      if (peer) hostSetGroupMuted(peer.code, !peer.hostMuted);
+    };
+  });
+  document.querySelectorAll('[data-gmod-only]').forEach(b => {
+    b.onclick = () => hostOnlyGroupSpeaker(b.dataset.gmodOnly);
+  });
   $('#groupStageNote').textContent = P.GROUP_CALL_LIMITS_TEXT;
   $('#groupControls').innerHTML =
-    `<button class="btn alt" id="gMuteBtn">${gcall.muted ? '🔊 إلغاء الكتم' : '🔇 كتم'}</button>`
+    `<button class="btn alt" id="gMuteBtn">${gcall.hostMuted ? '✋ اطلب الكلام' : gcall.muted ? '🔊 إلغاء الكتم' : '🔇 كتم'}</button>`
     + `<button class="btn alt" id="gCamBtn">${gcall.videoStream ? '📹 إيقاف الكاميرا' : '📹 تشغيل الكاميرا'}</button>`
     + '<button class="btn alt" id="gSpeakerBtn">🔊 مكبر الصوت</button>'
     + '<button class="btn danger" id="gLeaveBtn">📵 مغادرة</button>';
@@ -3815,7 +4028,7 @@ function refreshContactsSettings() {
   if (ui.tab === 'settings') renderSettings();
 }
 // صفحة الإعدادات ⚙️: كل ما ليس جهاتٍ بذاتها، بتحذيراته كما هي.
-const WEB_VERSION = 'v53'; // يوافق كاش sw.js ittisalna-v53
+const WEB_VERSION = 'v54'; // يوافق كاش sw.js ittisalna-v54
 // ===== تحديثات الويب (v36): شريط «يوجد تحديث جديد» =====
 // Service Worker الجديد يبقى waiting (لا skipWaiting تلقائي في sw.js)
 // فنعرض شريطًا عربيًا؛ «تحديث الآن» يرسل skip-waiting ثم controllerchange

@@ -1941,10 +1941,22 @@ export function upsertGroupInvite(list, invite, myCode = '') {
 // ممن هم داخل المكالمة نفسها). الصوت Opus ~12kbps والفيديو 320x240
 // بسقف ~250kbps لكل زوج كما في 1:1 (mungeSdp).
 export const GROUP_CALL_SIGNAL_TYPES =
-  ['group_offer', 'group_answer', 'group_ice', 'group_bye', 'group_reject'];
+  ['group_offer', 'group_answer', 'group_ice', 'group_bye', 'group_reject',
+   'group_mod'];
+// v1.75 تحكّم المضيف (group_mod): البادئ (المضيف) يكتم/يسمح لمشارك،
+// يكتم الجميع، أو يحدّد متحدثًا واحدًا؛ والمكتوم يرفع يده ✋ طالبًا
+// الكلام فيوافق المضيف. النسخ القديمة تتجاهل النوع الجديد.
+export const GROUP_MOD_ACTIONS = ['mute', 'unmute', 'mute_all', 'only',
+  'snapshot', 'raise', 'lower', 'mic_state'];
+export const isHostModCommand = (action, hostCode, fromCode) =>
+  ['mute', 'unmute', 'mute_all', 'only', 'snapshot'].includes(action)
+  && !!normalizeCode(hostCode)
+  && normalizeCode(hostCode) === normalizeCode(fromCode);
 export function groupCallSignal(type, { groupId, callId, from, fromName,
     groupName, members, participants, sdp, candidate, mid, mline,
-    video, invite, join, renegotiate, reason, createdBy, cameraOff, ts }) {
+    video, invite, join, renegotiate, reason, createdBy, cameraOff, ts,
+    host, action, target, muted, seq, mutedCodes, raisedCodes,
+    selfMuted, hostMuted, raised }) {
   const m = { type, groupId:String(groupId || '').toLowerCase(),
     callId:String(callId || ''), from:normalizeCode(from),
     fromName:fromName || '', groupName:String(groupName || '').slice(0, 60),
@@ -1960,6 +1972,16 @@ export function groupCallSignal(type, { groupId, callId, from, fromName,
   if (reason) m.reason = String(reason);
   if (createdBy) m.createdBy = normalizeCode(createdBy);
   if (cameraOff) m.cameraOff = true;
+  if (host) m.host = normalizeCode(host);
+  if (action) m.action = String(action);
+  if (target) m.target = normalizeCode(target);
+  if (muted != null) m.muted = muted === true;
+  if (typeof seq === 'number') m.seq = seq;
+  if (Array.isArray(mutedCodes)) m.mutedCodes = mutedCodes.map(normalizeCode);
+  if (Array.isArray(raisedCodes)) m.raisedCodes = raisedCodes.map(normalizeCode);
+  if (selfMuted != null) m.selfMuted = selfMuted === true;
+  if (hostMuted != null) m.hostMuted = hostMuted === true;
+  if (raised != null) m.raised = raised === true;
   return m;
 }
 export function isGroupCallSignal(msg) {
@@ -1968,6 +1990,8 @@ export function isGroupCallSignal(msg) {
   if (msg.type === 'group_offer' || msg.type === 'group_answer')
     return typeof msg.sdp === 'string' && msg.sdp.includes('m=audio');
   if (msg.type === 'group_ice') return typeof msg.candidate === 'string';
+  if (msg.type === 'group_mod')
+    return GROUP_MOD_ACTIONS.includes(msg.action);
   return true;
 }
 /**
